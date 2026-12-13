@@ -31,7 +31,7 @@ from just_prs.ancestry._projection import (
     project_samples,
 )
 from just_prs.models import AncestryInference
-from just_prs.vcf import compute_dosage_expr
+from just_prs.vcf import compute_dosage_expr, gt_no_call_expr
 
 __all__ = [
     "build_ancestry_model",
@@ -371,15 +371,25 @@ def _sample_dosage_vector(
         gt_col="GT", ref_col="ref_s", alt_col="alt_s", effect_allele_col="effect_allele"
     )
     present = pl.col("GT").is_not_null()
-    allele_match = present & (
-        ((pl.col("ref") == pl.col("ref_s")) & (pl.col("alt") == pl.col("alt_s")))
-        | ((pl.col("ref") == pl.col("alt_s")) & (pl.col("alt") == pl.col("ref_s")))
+    called = present & ~gt_no_call_expr("GT")
+    # Normalized consumer arrays encode homozygous calls as ref=alt=a, GT="1/1"
+    # (just_prs.arrays); accept that encoding when the called base is ref or alt.
+    hom_array_match = (pl.col("ref_s") == pl.col("alt_s")) & (
+        (pl.col("ref_s") == pl.col("ref")) | (pl.col("ref_s") == pl.col("alt"))
     )
+    allele_match = (
+        called
+        & (
+            ((pl.col("ref") == pl.col("ref_s")) & (pl.col("alt") == pl.col("alt_s")))
+            | ((pl.col("ref") == pl.col("alt_s")) & (pl.col("alt") == pl.col("ref_s")))
+            | hom_array_match
+        )
+    ).fill_null(False)
     absent_value = 0.0 if assume_homref_absent else DEFAULT_MISSING
     joined = joined.with_columns(
         pl.when(allele_match).then(dose)
         .when(~present).then(absent_value)  # absent in variant-only VCF -> hom-ref
-        .otherwise(DEFAULT_MISSING)          # present but allele mismatch -> missing
+        .otherwise(DEFAULT_MISSING)          # no-call or allele mismatch -> missing
         .alias("_dose")
     )
     return joined["_dose"].cast(pl.Float64).to_numpy()

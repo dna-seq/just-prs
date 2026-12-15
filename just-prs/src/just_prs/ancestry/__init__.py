@@ -31,7 +31,7 @@ from just_prs.ancestry._projection import (
     project_samples,
 )
 from just_prs.models import AncestryInference
-from just_prs.vcf import compute_dosage_expr, gt_no_call_expr
+from just_prs.vcf import compute_dosage_expr, site_allele_match_expr
 
 __all__ = [
     "build_ancestry_model",
@@ -341,7 +341,10 @@ def _sample_dosage_vector(
     orientations). Site handling:
 
     - present & alleles match -> observed ALT dosage (0/1/2);
-    - present but allele-set mismatch -> missing (``DEFAULT_MISSING``);
+    - present but a no-call (``./.``, ``./1``) -> missing (``DEFAULT_MISSING``), never
+      hom-ref: ``compute_dosage_expr`` alone gives a no-call dosage 0;
+    - present but allele-set mismatch -> missing. A multi-allelic VCF ``alt`` (``G|T``)
+      counts as a mismatch;
     - **absent from the sample** -> hom-ref (ALT dosage 0) when ``assume_homref_absent``
       (the correct default for a **variant-only VCF**, where a common site the sample is
       hom-ref at is simply not emitted — the F15 hom-ref theme), else missing.
@@ -351,6 +354,9 @@ def _sample_dosage_vector(
     American) cluster — so hom-ref imputation of absent sites is essential here. (For a
     genotyping *array*, absent means untyped, not hom-ref; pass
     ``assume_homref_absent=False`` for array input.)
+
+    Which records match, including the ``ref=alt`` form of a homozygous array call, is
+    :func:`just_prs.vcf.site_allele_match_expr`.
     """
     sample = (
         genotypes_lf.select(
@@ -371,20 +377,7 @@ def _sample_dosage_vector(
         gt_col="GT", ref_col="ref_s", alt_col="alt_s", effect_allele_col="effect_allele"
     )
     present = pl.col("GT").is_not_null()
-    called = present & ~gt_no_call_expr("GT")
-    # Normalized consumer arrays encode homozygous calls as ref=alt=a, GT="1/1"
-    # (just_prs.arrays); accept that encoding when the called base is ref or alt.
-    hom_array_match = (pl.col("ref_s") == pl.col("alt_s")) & (
-        (pl.col("ref_s") == pl.col("ref")) | (pl.col("ref_s") == pl.col("alt"))
-    )
-    allele_match = (
-        called
-        & (
-            ((pl.col("ref") == pl.col("ref_s")) & (pl.col("alt") == pl.col("alt_s")))
-            | ((pl.col("ref") == pl.col("alt_s")) & (pl.col("alt") == pl.col("ref_s")))
-            | hom_array_match
-        )
-    ).fill_null(False)
+    allele_match = site_allele_match_expr("ref", "alt", ref_col="ref_s", alt_col="alt_s")
     absent_value = 0.0 if assume_homref_absent else DEFAULT_MISSING
     joined = joined.with_columns(
         pl.when(allele_match).then(dose)

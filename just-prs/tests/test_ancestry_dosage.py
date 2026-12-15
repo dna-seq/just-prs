@@ -16,6 +16,7 @@ from just_prs.ancestry import (
 )
 from just_prs.ancestry.prive import build_prive_reference, estimate_prive_proportions
 from just_prs.arrays import normalize_array
+from just_prs.vcf import site_allele_match_expr
 
 
 def _synthetic_ancestry_model(model_dir: Path, seed: int = 11) -> tuple[pl.DataFrame, np.ndarray, np.random.Generator]:
@@ -72,6 +73,38 @@ def test_normalized_array_homozygous_sites_scored_and_classified(tmp_path: Path)
     assert res.coverage == pytest.approx((sites.height - 1) / sites.height)
     assert res.confidence >= 0.9
     assert res.mixture is not None and res.mixture["EAS"] > 0.8
+
+
+def test_site_allele_match_expr_truth_table() -> None:
+    """Every record form at an A/G site, beside whether it is a usable call there."""
+    cases = [
+        ("A", "G", "0/1", True),    # same orientation
+        ("G", "A", "0/1", True),    # swapped
+        ("A", "A", "1/1", True),    # homozygous array call, site REF
+        ("G", "G", "1/1", True),    # homozygous array call, site ALT
+        ("A", "G", "1", True),      # haploid call
+        ("T", "T", "1/1", False),   # homozygous array call of a third base
+        ("A", "T", "0/1", False),   # another ALT
+        ("A", "G|T", "0/1", False),  # multi-allelic ALT: whole strings are compared
+        ("A", "G", "./.", False),
+        ("A", "G", "./1", False),
+        ("G", "G", "./.", False),   # a no-call outranks the array form
+        ("A", None, "0/1", False),
+        ("A", "G", None, False),
+        (None, None, None, False),  # absent from the sample after a left join
+    ]
+    df = pl.DataFrame(
+        {
+            "site_ref": ["A"] * len(cases),
+            "site_alt": ["G"] * len(cases),
+            "ref": [c[0] for c in cases],
+            "alt": [c[1] for c in cases],
+            "GT": [c[2] for c in cases],
+        },
+        schema_overrides={"ref": pl.Utf8, "alt": pl.Utf8, "GT": pl.Utf8},
+    )
+    got = df.select(m=site_allele_match_expr("site_ref", "site_alt"))["m"].to_list()
+    assert got == [c[3] for c in cases]
 
 
 def test_homozygous_array_wrong_allele_is_missing() -> None:

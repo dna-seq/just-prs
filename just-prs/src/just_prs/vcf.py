@@ -360,6 +360,35 @@ def biallelic_dosage_expr(
     )
 
 
+def site_allele_match_expr(
+    site_ref_col: str,
+    site_alt_col: str,
+    ref_col: str = "ref",
+    alt_col: str = "alt",
+    gt_col: str = "GT",
+) -> pl.Expr:
+    """Whether a sample record is a usable call at a biallelic reference site.
+
+    For panels whose sites are biallelic SNVs (the ancestry models). True when the
+    GT is called and the record's alleles are the site's, in one of three forms:
+
+    - the same orientation (``ref``/``alt`` equal the site's);
+    - swapped (``ref`` is the site's ALT and the reverse);
+    - a homozygous consumer-array call, which ``just_prs.arrays`` writes as
+      ``ref=alt=a``, ``GT="1/1"``, when ``a`` is one of the site's two alleles.
+
+    Never null: a no-call, another allele set or a missing column value is False.
+    Alleles are compared as whole strings, so a multi-allelic ``alt`` (``G|T``)
+    does not match even when the sample carries only the site's alleles.
+    """
+    site_ref, site_alt = pl.col(site_ref_col), pl.col(site_alt_col)
+    ref, alt = pl.col(ref_col), pl.col(alt_col)
+    same = (ref == site_ref) & (alt == site_alt)
+    swapped = (ref == site_alt) & (alt == site_ref)
+    hom_array = (ref == alt) & ((ref == site_ref) | (ref == site_alt))
+    return (~gt_no_call_expr(gt_col) & (same | swapped | hom_array)).fill_null(False)
+
+
 def compute_dosage_expr(
     gt_col: str = "GT",
     ref_col: str = "ref",

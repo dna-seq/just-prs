@@ -29,7 +29,7 @@ from eliot import start_action
 
 from just_prs.ancestry._projection import DEFAULT_MISSING  # noqa: F401  (kept for parity)
 from just_prs.ancestry import _simplex_lstsq
-from just_prs.vcf import compute_dosage_expr, gt_no_call_expr
+from just_prs.vcf import compute_dosage_expr, site_allele_match_expr
 
 PRIVE_FREQ_URL = "https://figshare.com/ndownloader/files/31620968"
 PRIVE_PROJ_URL = "https://figshare.com/ndownloader/files/31620953"
@@ -177,21 +177,11 @@ def estimate_prive_proportions(
             .unique(subset=["chr", "pos"], keep="first")
             .collect()
         )
-        # Match by (chr,pos) + biallelic allele set (or homozygous array ref=alt); orient to a1.
+        # Match by (chr,pos) + biallelic allele set (site_allele_match_expr); orient to a1.
         joined = ref.join(sample, on=["chr", "pos"], how="inner").with_columns(
             effect_allele=pl.col("a1")
         )
-        hom_array_ok = (pl.col("ref_s") == pl.col("alt_s")) & (
-            (pl.col("ref_s") == pl.col("a0")) | (pl.col("ref_s") == pl.col("a1"))
-        )
-        allele_ok = (
-            ~gt_no_call_expr("GT")
-            & (
-                ((pl.col("a0") == pl.col("ref_s")) & (pl.col("a1") == pl.col("alt_s")))
-                | ((pl.col("a0") == pl.col("alt_s")) & (pl.col("a1") == pl.col("ref_s")))
-                | hom_array_ok
-            )
-        ).fill_null(False)
+        allele_ok = site_allele_match_expr("a0", "a1", ref_col="ref_s", alt_col="alt_s")
         dose_a1 = compute_dosage_expr(
             gt_col="GT", ref_col="ref_s", alt_col="alt_s", effect_allele_col="effect_allele"
         )

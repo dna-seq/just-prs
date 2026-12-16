@@ -5,15 +5,14 @@ from pathlib import Path
 import numpy as np
 import polars as pl
 import pytest
-from just_vcf.ancestry.sites import facet_of, panel_sites, site_dosages
-from just_vcf.schema import BLOCKS, CALLS, FACETS
 
 from just_prs import PRSCatalog, normalize_array
-from just_prs.ancestry_adapter import build_pca_panel, load_pca_panel, loaded_from_genotypes
 from just_prs.hf import pull_ancestry_model
 
 
 def _synthetic_ancestry_model(model_dir: Path, seed: int = 11) -> tuple[pl.DataFrame, np.ndarray, np.random.Generator]:
+    from just_prs.ancestry_adapter import build_pca_panel
+
     rng = np.random.default_rng(seed)
     p, na, nb = 1500, 250, 250
     freq_eur = rng.uniform(0.05, 0.5, p)
@@ -41,6 +40,10 @@ def _synthetic_ancestry_model(model_dir: Path, seed: int = 11) -> tuple[pl.DataF
 
 def test_normalized_array_homozygous_sites_scored_and_classified(tmp_path: Path) -> None:
     """Normalized consumer-array homozygous calls (ref=alt, GT='1/1') keep true 0/2 dosages."""
+    from just_vcf.ancestry.sites import facet_of, panel_sites, site_dosages
+    from just_vcf.schema import BLOCKS, CALLS, FACETS
+    from just_prs.ancestry_adapter import loaded_from_genotypes
+
     model_dir = tmp_path / "ancestry"
     sites, freq_eas, rng = _synthetic_ancestry_model(model_dir)
     true_dosage = rng.binomial(2, freq_eas[:, None]).astype(np.int8).flatten()
@@ -72,7 +75,11 @@ def test_normalized_array_homozygous_sites_scored_and_classified(tmp_path: Path)
     assert result.coverage == pytest.approx((sites.height - 1) / sites.height)
 
 
-def test_no_calls_and_wrong_alleles_are_unknown_even_on_wgs() -> None:
+@pytest.mark.parametrize("array", [False, True])
+def test_no_calls_and_wrong_alleles_are_unknown(array: bool) -> None:
+    from just_vcf.ancestry.sites import facet_of, panel_sites, site_dosages
+    from just_prs.ancestry_adapter import loaded_from_genotypes
+
     frame = pl.LazyFrame({
         "chrom": ["1"] * 5, "pos": [1, 2, 3, 4, 5],
         "ref": ["A", "G", "A", "A", "T"], "alt": ["A", "G", "G", "G", "T"],
@@ -83,19 +90,30 @@ def test_no_calls_and_wrong_alleles_are_unknown_even_on_wgs() -> None:
         "chrom": ["1"] * 6, "pos": [1, 2, 3, 4, 5, 6],
         "ref_allele": ["A"] * 6, "effect_allele": ["G"] * 6,
     }))
+    if not array:
+        frame = frame.with_columns(
+            ref=pl.lit("A"),
+            alt=pl.Series(["G", "G", "G", "G", "T"]),
+            GT=pl.Series(["0/0", "1/1", "./.", "./1", "1/1"]),
+        )
     loaded = loaded_from_genotypes(frame, "GRCh38")
     facet = facet_of(loaded)
-    assert facet.absence_means == "weak_reference"
+    assert facet.absence_means == ("unknown" if array else "weak_reference")
     counts = site_dosages(loaded, facet, sites)
     assert counts.dosage[:2].tolist() == [0, 2]
     assert counts.n_unusable == 3
     assert (counts.dosage[2:5] < 0).all()
-    assert counts.n_absent_as_reference == 1 and counts.dosage[5] == 0
+    if array:
+        assert counts.n_absent_as_reference == 0 and counts.dosage[5] < 0
+    else:
+        assert counts.n_absent_as_reference == 1 and counts.dosage[5] == 0
 
 
 @pytest.mark.network
 @pytest.mark.parametrize("panel", ["1000g", "hgdp_1kg"])
 def test_published_panel_loads(tmp_path: Path, panel: str) -> None:
+    from just_prs.ancestry_adapter import load_pca_panel
+
     assert pull_ancestry_model(tmp_path, panel, "GRCh38") == tmp_path
     model = load_pca_panel(tmp_path, panel, "GRCh38")
     assert model.assembly == "GRCh38" and model.name == panel

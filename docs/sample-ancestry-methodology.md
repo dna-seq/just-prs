@@ -36,15 +36,22 @@ Cohorts describe proximity in the reference data. They do not establish
 nationality. Publication uses 1000G alone and records `1000g-knn-v2`.
 Republishing the sample table is a separate operation.
 
+The separate raw VCF check includes filtered records. Both readers gave
+EUR with vote fraction 1.00 on 1000G. They used the same 52,756 of 53,526
+sites for Anton and 53,112 of 53,526 for Livia. DeepVariant `RefCall` rows
+do not change the facet's variant-only absence semantics.
+
 ## Reading panel sites
 
 A present diploid call contributes the count of the panel's effect allele.
-For an array, homozygotes encoded as `ref=alt` therefore count as zero or
-two. A missing or partial call stays unknown, as do incompatible alleles
+For a WGS call the record must describe the panel's allele pair in either
+orientation. A matching homozygous genotype alone cannot establish this.
+The adapter recognizes arrays by their `ref=alt` homozygotes, which count
+as zero or two. Compact WGS frames can have exactly the same columns. A missing or partial call stays unknown, as do incompatible alleles
 and ambiguous duplicate records. A missing row in a variant-only WGS
 sample can support reference dosage zero (`weak_reference`) if the sample
-carries SNVs. Untyped array positions remain unknown. The normalized
-gVCF does not preserve block intervals, so its absent positions stay unknown.
+carries SNVs. Untyped array positions remain unknown. The gVCF adapter
+does not extend a block start across its interval. Absent sites stay unknown.
 Coverage counts sites used, including sites read as reference by absence.
 Below the panel coverage floor the call is `UNKNOWN`.
 
@@ -70,7 +77,8 @@ are built locally with `just_vcf.ancestry.build_prive_reference` and
 Use `PRSCatalog.infer_ancestry` for one panel, `infer_ancestry_consensus`
 for pooled support, and `infer_sample_ancestry` for the summary. Resolution
 `population` keeps the nearest cohort in `fine_population` and its
-continental group in `superpopulation`. The summary obtains its broad
+panel-native group in `superpopulation`, including HGDP's `MID` and `CSA`.
+The continental mapping applies to consensus. The summary obtains its broad
 result separately and uses the finest available panel for the cohort.
 For closely related groups the leading cohort can vary with panel
 composition. Read the distribution alongside the leading label.

@@ -1,16 +1,17 @@
 """Bridge normalized just-prs genotypes and results to just-vcf's ancestry API."""
 
+from __future__ import annotations
+
 from functools import cache
 from pathlib import Path
+from typing import TYPE_CHECKING
 
 import polars as pl
 from eliot import start_action
-from just_vcf import Loaded, ancestry
-from just_vcf.ancestry import AncestryEstimate, build_pca_panel, load_pca_panel
-from just_vcf.ancestry.pca import panel_paths
-from just_vcf.ancestry.prive import META_FILE, REFERENCE_FILE
-from just_vcf.callset import counted_classes, variant_class_counts
-from just_vcf.schema import BLOCKS, CALLS, FACETS, conform, empty
+
+if TYPE_CHECKING:
+    from just_vcf import Loaded
+    from just_vcf.ancestry import AncestryEstimate, build_pca_panel, load_pca_panel
 
 from just_prs.models import AncestryConsensus, AncestryInference
 from just_prs.vcf import (
@@ -28,6 +29,21 @@ __all__ = [
     "infer_panels", "infer_prive", "frame_for_build", "load_pca_panel", "loaded_from_genotypes", "panel_paths", "project", "prive_available",
     "prive_estimate", "prive_result",
 ]
+
+
+def __getattr__(name: str):
+    """Resolve panel builders only on demand, after the UI server fork."""
+    if name in {"build_pca_panel", "load_pca_panel"}:
+        from just_vcf import ancestry
+
+        return getattr(ancestry, name)
+    raise AttributeError(name)
+
+
+def panel_paths(panel_dir: Path, panel: str, assembly: str) -> dict[str, Path]:
+    from just_vcf.ancestry.pca import panel_paths as paths
+
+    return paths(panel_dir, panel, assembly)
 
 
 def ancestry_input(
@@ -55,14 +71,20 @@ def loaded_from_genotypes(
 ) -> Loaded:
     """Build one in-memory facet. Only discovery calls can imply weak reference.
 
-    Normalized arrays have the compact seven-column schema. Their ref/alt
-    are observed letters, so neither is a statement about the assembly.
-    A normalized gVCF has lost the block intervals. Its gaps stay unknown.
+    On an array the two observed letters are stored as ref/alt, so a
+    homozygote has identical ref and alt. WGS inputs may be just as narrow.
+    Gaps between explicit gVCF observations stay unknown.
     """
+    from just_vcf import Loaded
+    from just_vcf.callset import counted_classes, variant_class_counts
+    from just_vcf.schema import BLOCKS, CALLS, FACETS, conform, empty
+
     from just_prs.prs import GenotypeInputMode, _infer_genotype_input_mode
 
     cols = set(frame.collect_schema().names())
-    array = {"genotype", "rsid"} <= cols and not cols.intersection({"start", "filter", "qual"})
+    array = frame.select(
+        ((pl.col("ref") == pl.col("alt")) & pl.col("GT").is_in(["1/1", "1|1", "1"])).any()
+    ).collect().item()
     if assume_homref_absent is None:
         assume_homref_absent = not array and _infer_genotype_input_mode(frame) == GenotypeInputMode.VARIANT_ONLY
     weak = assume_homref_absent and not array and BLOCKS_MARKER not in cols
@@ -93,18 +115,60 @@ def loaded_from_genotypes(
     return Loaded(facets=conform(facets, FACETS), calls=conform(calls, CALLS), blocks=empty(BLOCKS))
 
 
+def _panel_input(loaded: Loaded, model_dir: Path, panel: str) -> Loaded:
+    """Keep incompatible WGS records present as unknowns, even for a matching hom-ref GT.
+
+    just-vcf reads the observed letters. For a sequence call we also require
+    the full biallelic record to describe the panel site in either orientation.
+    Arrays supply only observed letters and have no such record.
+    """
+    assembly, family = loaded.facets.select("assembly_label", "family").collect().row(0)
+    sites_path = panel_paths(model_dir, panel, assembly)["sites"]
+    if family == "genotype_table" or not sites_path.exists():
+        return loaded
+    sites = pl.scan_parquet(sites_path).select(
+        "chrom", pl.col("pos").cast(pl.UInt32),
+        pl.col("ref").alias("_ref"), pl.col("effect_allele").alias("_alt"),
+    )
+    ref, alt = pl.col("source_ref"), pl.col("alts").list.first()
+    compatible = (pl.col("alts").list.len() == 1) & (
+        ((ref == pl.col("_ref")) & (alt == pl.col("_alt")))
+        | ((ref == pl.col("_alt")) & (alt == pl.col("_ref")))
+    )
+    calls = (
+        loaded.calls.join(sites, on=["chrom", "pos"], how="inner")
+        .with_columns(pl.when(compatible).then(pl.col("gt_alleles")).alias("gt_alleles"))
+        .drop("_ref", "_alt")
+    )
+    return loaded.model_copy(update={"calls": calls})
+
+
 def project(loaded: Loaded, model_dir: Path, panel: str, resolution: str,
-            coverage_floor: float = ancestry.DEFAULT_COVERAGE_FLOOR) -> AncestryEstimate:
+            coverage_floor: float | None = None) -> AncestryEstimate:
+    from just_vcf import ancestry
+
+    if coverage_floor is None:
+        coverage_floor = ancestry.DEFAULT_COVERAGE_FLOOR
     with start_action(action_type="ancestry:infer", panel=panel, resolution=resolution):
         return ancestry.infer_ancestry(
-            loaded, model_dir, panel, resolution=resolution, coverage_floor=coverage_floor,
+            _panel_input(loaded, model_dir, panel), model_dir, panel, resolution=resolution, coverage_floor=coverage_floor,
         )
 
 
-def inference_result(estimate: AncestryEstimate, resolution: str) -> AncestryInference:
+def inference_result(estimate: AncestryEstimate, resolution: str, model_dir: Path) -> AncestryInference:
     label = estimate.estimate
     fine = label if resolution == "population" else None
-    broad = estimate.group_to_continental.get(fine) if fine else label
+    broad = label
+    if fine:
+        # The continental rollup used for consensus remaps CSA and drops MID.
+        # Recover the panel's own label from its small reference PC table.
+        paths = panel_paths(model_dir, estimate.panel, estimate.panel_assembly)
+        broad = (
+            pl.scan_parquet(paths["refpcs"])
+            .filter(pl.col("population") == fine)
+            .select(pl.col("superpop").first())
+            .collect().item()
+        )
     return AncestryInference(
         panel=estimate.panel,
         genome_build=estimate.panel_assembly or estimate.facet_assembly or "unknown",
@@ -123,16 +187,18 @@ def inference_result(estimate: AncestryEstimate, resolution: str) -> AncestryInf
 
 def infer_ancestry(
     model_dir: Path, genotypes_lf: pl.LazyFrame, *, panel: str, build: str,
-    coverage_floor: float = ancestry.DEFAULT_COVERAGE_FLOOR,
+    coverage_floor: float | None = None,
     assume_homref_absent: bool | None = None, resolution: str = "superpop",
 ) -> AncestryInference:
     """Single-panel entry point retained for callers outside PRSCatalog."""
     loaded = loaded_from_genotypes(genotypes_lf, build, assume_homref_absent=assume_homref_absent)
-    return inference_result(project(loaded, model_dir, panel, resolution, coverage_floor), resolution)
+    return inference_result(project(loaded, model_dir, panel, resolution, coverage_floor), resolution, model_dir)
 
 
-def combined_result(estimates: list[AncestryEstimate], resolution: str) -> AncestryConsensus:
+def combined_result(estimates: list[AncestryEstimate], resolution: str, model_dir: Path) -> AncestryConsensus:
     """Keep each reading for display. Delegate pooling of overlapping panels to just-vcf."""
+    from just_vcf import ancestry
+
     combined = ancestry.consensus(estimates)
     label = combined.estimate or "UNKNOWN"
     methods = []
@@ -147,19 +213,25 @@ def combined_result(estimates: list[AncestryEstimate], resolution: str) -> Ances
     return AncestryConsensus(
         consensus_superpopulation=label, posterior=combined.probabilities,
         confidence=combined.probabilities.get(label, 0.0), methods=methods,
-        per_panel={e.panel: inference_result(e, resolution) for e in estimates if e.method == "pca_knn"},
+        per_panel={e.panel: inference_result(e, resolution, model_dir) for e in estimates if e.method == "pca_knn"},
     )
 
 
 def prive_available(directory: Path) -> bool:
+    from just_vcf.ancestry.prive import META_FILE, REFERENCE_FILE
+
     return all((directory / name).is_file() for name in (REFERENCE_FILE, META_FILE))
 
 
 def prive_estimate(loaded: Loaded, directory: Path) -> AncestryEstimate:
+    from just_vcf import ancestry
+
     return ancestry.prive_proportions(loaded, directory)
 
 
 def prive_result(estimate: AncestryEstimate) -> dict[str, object]:
+    from just_vcf import ancestry
+
     proportions = estimate.proportions or {}
     return {
         "proportions": proportions,
@@ -181,6 +253,8 @@ def infer_panels(
     frame: pl.LazyFrame, build: str, directory: Path, panels: dict[str, str],
     resolution: str, include_prive: bool,
 ) -> AncestryConsensus:
+    from just_vcf import ancestry
+
     @cache
     def sample(assembly: str) -> Loaded:
         return loaded_from_genotypes(frame_for_build(frame, build, assembly), assembly)
@@ -188,10 +262,12 @@ def infer_panels(
     estimates = [project(sample(assembly), directory, panel, resolution) for panel, assembly in panels.items()]
     if include_prive and prive_available(directory / "prive"):
         estimates.append(prive_estimate(sample(ancestry.PRIVE_ASSEMBLY), directory / "prive"))
-    return combined_result(estimates, resolution)
+    return combined_result(estimates, resolution, directory)
 
 
 def infer_prive(frame: pl.LazyFrame, build: str, directory: Path) -> dict[str, object]:
+    from just_vcf import ancestry
+
     assembly = ancestry.PRIVE_ASSEMBLY
     loaded = loaded_from_genotypes(frame_for_build(frame, build, assembly), assembly)
     return prive_result(prive_estimate(loaded, directory))

@@ -15,7 +15,6 @@ import polars as pl
 import pytest
 
 from just_prs import PRSCatalog
-from just_prs.ancestry_adapter import build_pca_panel, infer_ancestry
 from just_prs.prs_catalog import _broad_to_superpop
 
 RNG = np.random.default_rng(7)
@@ -47,6 +46,8 @@ def _genotypes_lf(dosage: np.ndarray, p: int) -> pl.LazyFrame:
 
 
 def _build_synthetic_model(model_dir: Path, panel="1000g", build="GRCh38"):
+    from just_prs.ancestry_adapter import build_pca_panel
+
     p, na, nb = 1500, 250, 250
     X, freqA, freqB = _two_pop_panel(p=p, na=na, nb=nb)
     sites = pl.DataFrame({"chrom": ["1"] * p, "pos": list(range(1, p + 1)),
@@ -67,6 +68,8 @@ def test_variant_only_vcf_imputes_homref_absent(tmp_path):
     toward the centroid and collapses every sparse WGS sample onto the central (AMR)
     cluster. Absent sites must be imputed hom-ref (ALT dosage 0).
     """
+    from just_prs.ancestry_adapter import infer_ancestry
+
     md = tmp_path / "ancestry"
     _info, freqB, p = _build_synthetic_model(md)
     eas = RNG.binomial(2, freqB[:, None]).astype(np.int8).flatten()
@@ -133,6 +136,8 @@ def test_infer_sample_ancestry_summary(tmp_path):
 
 
 def test_coverage_floor_returns_unknown(tmp_path):
+    from just_prs.ancestry_adapter import infer_ancestry
+
     md = tmp_path / "ancestry"
     _info, freqB, p = _build_synthetic_model(md)
     eas = RNG.binomial(2, freqB[:, None]).astype(np.int8).flatten()
@@ -146,6 +151,8 @@ def test_coverage_floor_returns_unknown(tmp_path):
 
 def test_allele_swap_is_matched(tmp_path):
     """A sample with ref/alt swapped relative to the model still scores (orientation-aware)."""
+    from just_prs.ancestry_adapter import infer_ancestry
+
     md = tmp_path / "ancestry"
     _info, freqB, p = _build_synthetic_model(md)
     eas = RNG.binomial(2, freqB[:, None]).astype(np.int8).flatten()
@@ -238,6 +245,8 @@ def test_prscatalog_infer_defaults_grch38(tmp_path):
 
 def test_population_resolution(tmp_path):
     """resolution='population' classifies fine pops + keeps the broad super-pop rollup."""
+    from just_prs.ancestry_adapter import build_pca_panel, infer_ancestry
+
     md = tmp_path / "ancestry"
     p, na, nb = 1200, 200, 200
     X, freqA, freqB = _two_pop_panel(p=p, na=na, nb=nb)
@@ -268,3 +277,49 @@ def test_aadr_panel_lifts_to_grch37():
     from just_prs.prs_catalog import _ANCESTRY_PANEL_BUILD
     assert _ANCESTRY_PANEL_BUILD.get("aadr_ho") == "GRCh37"
     assert _ANCESTRY_PANEL_BUILD.get("1000g", "GRCh38") == "GRCh38"
+
+
+def test_compact_wgs_keeps_absent_reference_sites(tmp_path: Path) -> None:
+    _, freq, p = _build_synthetic_model(tmp_path / "ancestry")
+    gt = _genotypes_lf(RNG.binomial(2, freq), p).filter(pl.col("GT") != "0/0")
+    compact = gt.with_columns(
+        rsid=pl.lit(""),
+        genotype=pl.when(pl.col("GT") == "1/1").then(pl.lit(["G", "G"])).otherwise(pl.lit(["A", "G"])),
+    )
+    answer = PRSCatalog(cache_dir=tmp_path).infer_ancestry(genotypes_lf=compact)
+    assert answer.coverage == 1.0
+
+
+@pytest.mark.parametrize(("group", "population"), [("CSA", "Pathan"), ("MID", "Druze")])
+def test_panel_native_superpopulation(tmp_path: Path, group: str, population: str) -> None:
+    from just_prs.ancestry_adapter import build_pca_panel
+
+    p, n = 1500, 200
+    X, _, freq = _two_pop_panel(p=p, na=n, nb=n)
+    sites = pl.DataFrame({"chrom": ["1"] * p, "pos": list(range(1, p + 1)),
+                          "ref": ["A"] * p, "alt": ["G"] * p})
+    labels = pl.DataFrame({"iid": [f"s{i}" for i in range(2 * n)],
+                           "superpop": ["EUR"] * n + [group] * n,
+                           "population": ["French"] * n + [population] * n})
+    build_pca_panel(X, sites, labels, panel="hgdp_1kg", assembly="GRCh38", panel_dir=tmp_path / "ancestry")
+    sample = _genotypes_lf(RNG.binomial(2, freq), p)
+    cat = PRSCatalog(cache_dir=tmp_path)
+    fine = cat.infer_ancestry(genotypes_lf=sample, panel="hgdp_1kg", resolution="population")
+    assert fine.fine_population == population
+    assert fine.superpopulation == group
+    pooled = cat.infer_ancestry_consensus(genotypes_lf=sample, panels=("hgdp_1kg",), resolution="population")
+    assert pooled.per_panel["hgdp_1kg"].superpopulation == group
+
+
+def test_discordant_wgs_alleles_do_not_inflate_panel_coverage(tmp_path: Path) -> None:
+    from just_prs.ancestry_adapter import infer_ancestry
+
+    _, _, n = _build_synthetic_model(tmp_path)
+    # Both calls spell A/A, but neither record describes the panel's A/G site.
+    frame = _genotypes_lf(np.zeros(n, dtype=int), n).with_columns(
+        pl.when(pl.col("pos") == 1).then(pl.lit("T"))
+        .when(pl.col("pos") == 2).then(pl.lit("G|T"))
+        .otherwise(pl.col("alt")).alias("alt")
+    )
+    result = infer_ancestry(tmp_path, frame, panel="1000g", build="GRCh38")
+    assert result.n_variants_used == n - 2

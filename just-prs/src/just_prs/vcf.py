@@ -9,6 +9,7 @@ pool's threads, so every later Polars call in the server would wait forever.
 from __future__ import annotations
 
 import os
+import re
 from functools import lru_cache
 from pathlib import Path
 from typing import TYPE_CHECKING
@@ -16,30 +17,60 @@ from typing import TYPE_CHECKING
 import polars as pl
 from eliot import start_action
 
-from just_prs.io_utils import open_maybe_compressed
-
 if TYPE_CHECKING:
     import just_vcf
+    from just_vcf.loaders.vcf import Header
 
 # A scan-only marker works even for a gVCF with zero calls after filtering.
 BLOCKS_MARKER = "_just_prs_blocks"
+VARIANT_ONLY_MARKER = "_just_prs_variant_only"
+
+
+def _vcf_header(path: Path) -> tuple[just_vcf.Sniffed, Header, str | None]:
+    """Require the same VCF formats as the loader. Never load calls to detect a build."""
+    import just_vcf
+    from just_vcf.assembly import infer_assembly
+    from just_vcf.loaders.vcf import FORMATS, read_bcf_header, read_header
+
+    source = just_vcf.sniff(path)
+    if source.format not in FORMATS:
+        raise ValueError(f"Expected VCF or gVCF, got {source.format or source.outcome.value}. "
+                         "Use normalize_array for a consumer genotype export.")
+    with just_vcf.open_payload(source) as stream:
+        header, _ = (read_bcf_header if source.format == "bcf" else read_header)(stream)
+    build = source.build
+    if not build:
+        for line in header.meta:
+            if not line.startswith(("##source=", "##DRAGENCommandLine=", "##reference=", "##assembly=")):
+                continue
+            if re.search(r"GRCh38|hg38", line, re.IGNORECASE):
+                build = "GRCh38"
+                break
+            if re.search(r"GRCh37|hg19|\bb37\b", line, re.IGNORECASE):
+                build = "GRCh37"
+                break
+    return source, header, build or infer_assembly(header.contigs).label
 
 
 @lru_cache(maxsize=2)
 def _load_version(
     path: Path, version: tuple[int, int, int], spill_dir: str | None, extra: tuple[str, ...],
-) -> just_vcf.Loaded:
-    """Share lazy spill scans across build detection, normalization and repeated scoring.
+) -> tuple[just_vcf.Loaded, Header, str | None]:
+    """Share lazy spill scans across normalization and repeated scoring.
 
     A just-vcf load writes the whole genome even on a stats-cache hit. Key
     by source version and spill root so replacements and test caches isolate.
     """
     import just_vcf
 
-    return just_vcf.load(path, keep_fields=extra)
+    source, header, build = _vcf_header(path)
+    if "GT" not in header.format:
+        raise ValueError("VCF must declare FORMAT/GT to read sample genotypes")
+    keep = [f"format.{key}" for key in extra if key in header.format]
+    return just_vcf.load(source, keep_fields=keep), header, build
 
 
-def _load(path: Path, extra: tuple[str, ...] = ()) -> just_vcf.Loaded:
+def _load(path: Path, extra: tuple[str, ...] = ()) -> tuple[just_vcf.Loaded, Header, str | None]:
     stat = path.stat()
     version = stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns
     return _load_version(path.resolve(), version, os.getenv("JUST_VCF_CACHE_DIR"), extra)
@@ -52,17 +83,7 @@ def detect_genome_build(vcf_path: Path | str) -> str | None:
         from just_prs.normalize import read_genotype_provenance
 
         return read_genotype_provenance(path).get("genome_build")
-    import just_vcf
-    from just_vcf.assembly import infer_assembly
-    from just_vcf.loaders.vcf import read_header
-
-    # The header alone decides, from the two sources a load's facet uses: the build it
-    # states, else its contig lengths. A load reads the whole genome (47 s on a WGS VCF),
-    # and web apps call this from an event handler.
-    source = just_vcf.sniff(path)
-    with just_vcf.open_payload(source) as stream:
-        header, _ = read_header(stream)
-    return source.build or infer_assembly(header.contigs).label
+    return _vcf_header(path)[2]
 
 
 def _gt_text() -> pl.Expr:
@@ -86,11 +107,52 @@ _FORMAT = {
 }
 
 
-def load_vcf_frame(path: Path, format_fields: list[str]) -> tuple[pl.LazyFrame, dict[str, str]]:
+def _block_starts(
+    path: Path, blocks: pl.LazyFrame, schema: pl.Schema, format_fields: list[str],
+) -> pl.LazyFrame:
+    """Recover the original single-sample records at block starts only.
+
+    The wheel's blocks omit REF, ploidy, FILTER, QUAL and FORMAT/DP. MIN_DP
+    is a different measurement. Use its source scan only for files with blocks,
+    restricting to the block alleles so a variant at the same POS stays separate.
+    """
+    from just_vcf.loaders.vcf import scan
+    from just_vcf.schema import canonical_chrom_expr
+
+    records = scan(path, info_fields=[], format_fields=format_fields, sample=None)
+    candidates = records.filter(
+        pl.col("alt").fill_null("").is_in(["<NON_REF>", "<*>", "<CGA_NOCALL>", ".", ""])
+    ).with_columns(canonical_chrom_expr("chrom"), pl.col("start").alias("pos"))
+    starts = candidates.join(blocks.select("chrom", "pos", "end_pos", "kind"),
+                             on=["chrom", "pos"], how="inner")
+    called = (pl.col("kind") == "ref") & pl.col("GT").is_in(["0", "0/0", "0|0"])
+    ref = pl.col("ref")
+    genotype = (
+        pl.when(~called.fill_null(False)).then(pl.lit([], dtype=pl.List(pl.String)))
+        .when(pl.col("GT") == "0").then(pl.concat_list(ref))
+        .otherwise(pl.concat_list(ref, ref))
+    )
+    return starts.with_columns(
+        pl.col("chrom").str.replace("(?i)^chr", ""),
+        pl.col("id").alias("rsid"),
+        pl.col("end_pos").alias("end"),
+        pl.when((pl.col("kind") == "no_call") & ~gt_no_call_expr()).then(pl.lit("./."))
+        .otherwise(pl.col("GT")).alias("GT"),
+        genotype.alias("genotype"),
+    ).select(pl.col(name).cast(dtype) for name, dtype in schema.items())
+
+
+def load_vcf_frame(path: Path, format_fields: list[str], *, raw: bool = False) -> tuple[pl.LazyFrame, dict[str, str]]:
     """Project the called sites once for both raw scoring and parquet normalization."""
-    extra = [f"format.{field}" for field in format_fields if field not in _FORMAT]
-    loaded = _load(path, tuple(extra))
-    if loaded.calls.select(pl.col("split_signal").is_not_null().any()).collect().item():
+    extra = tuple(field for field in format_fields if field not in _FORMAT)
+    loaded, header, build = _load(path, extra)
+    # The wheel always creates typed columns, even for undeclared FORMAT fields.
+    format_fields = [field for field in format_fields if field in header.format]
+    split, symbolic = loaded.calls.select(
+        pl.col("split_signal").is_not_null().any(),
+        pl.col("alts").list.contains("<*>").any(),
+    ).collect().row(0)
+    if split:
         import just_vcf
 
         loaded = just_vcf.rejoin_split(loaded)
@@ -99,7 +161,9 @@ def load_vcf_frame(path: Path, format_fields: list[str]) -> tuple[pl.LazyFrame, 
     ).collect()
     if facet.height != 1:
         raise ValueError("Expected a single VCF caller facet for PRS scoring")
-    provenance = _provenance(path, facet.row(0, named=True))
+    provenance = _provenance(header, facet.row(0, named=True))
+    if build:
+        provenance["genome_build"] = build
     if "PL" in format_fields:
         source = loaded.facets.select("gl_source").collect().item()
         if source == "gl_over_pl":
@@ -115,7 +179,7 @@ def load_vcf_frame(path: Path, format_fields: list[str]) -> tuple[pl.LazyFrame, 
         (_FORMAT[field] if field in _FORMAT else pl.col("extra").struct.field(f"format.{field}")).alias(field)
         for field in format_fields
     ]
-    return loaded.calls.select(
+    frame = loaded.calls.select(
         pl.col("chrom").str.replace("(?i)^chr", ""),
         pl.col("pos").cast(pl.Int64).alias("start"),
         pl.col("end_pos").cast(pl.Int64).alias("end"),
@@ -127,26 +191,32 @@ def load_vcf_frame(path: Path, format_fields: list[str]) -> tuple[pl.LazyFrame, 
         pl.col("filters").list.join(";").fill_null("").alias("filter"),
         *fields,
         genotype.alias("genotype"),
-    ), provenance
+    )
+    if provenance.get("absence_means") == "blocks":
+        starts = _block_starts(path, loaded.blocks, frame.collect_schema(), format_fields)
+        frame = pl.concat([frame, starts]).sort(["chrom", "pos"])
+    if raw:
+        frame = frame.select("chrom", "pos", "ref", "alt", "GT")
+        # A mixed ALT can contain <*> without a single reference block.
+        if symbolic and provenance.get("absence_means") != "blocks":
+            frame = frame.with_columns(pl.lit(True).alias(VARIANT_ONLY_MARKER))
+    return frame, provenance
 
 
-def _provenance(path: Path, facet: dict[str, str | None]) -> dict[str, str]:
+def _provenance(header: Header, facet: dict[str, str | None]) -> dict[str, str]:
     keys = {"vcf_version": "vcf_format", "assembly_label": "genome_build"}
     found = {keys.get(k, k): v for k, v in facet.items() if v}
     # The facet omits these header fields and keeps only the SW portion of DRAGEN Version.
     fields = {"##source": "source", "##source_version": "source_version",
               "##referenceSexKaryotype": "declared_karyotype"}
-    with open_maybe_compressed(path, "rb") as stream:
-        for raw in stream:
-            if not raw.startswith(b"##"):
-                break
-            key, _, value = raw.decode(errors="replace").rstrip().partition("=")
-            if key in fields:
-                found.setdefault(fields[key], value)
-            if key == "##DRAGENCommandLine" and found.get("caller") == "DRAGEN":
-                version = value.partition('Version="')[2].partition('"')[0]
-                if version.startswith("SW:"):
-                    found["caller_version"] = version
+    for line in header.meta:
+        key, _, value = line.partition("=")
+        if key in fields:
+            found.setdefault(fields[key], value)
+        if key == "##DRAGENCommandLine" and found.get("caller") == "DRAGEN":
+            version = value.partition('Version="')[2].partition('"')[0]
+            if version.startswith("SW:"):
+                found["caller_version"] = version
     if "caller" not in found and "source" in found:
         found["caller"] = found["source"]
         if "source_version" in found:
@@ -172,9 +242,11 @@ def read_genotypes(vcf_path: Path | str) -> pl.LazyFrame:
                 lf = lf.rename({"start": "pos"})
             provenance = read_genotype_provenance(path)
         else:
-            lf, provenance = load_vcf_frame(path, ["GT", "DP"])
+            lf, provenance = load_vcf_frame(path, ["GT"], raw=True)
         if provenance.get("absence_means") == "blocks":
             return lf.with_columns(pl.lit(True).alias(BLOCKS_MARKER))
+        if path.suffix == ".parquet" and provenance.get("absence_means"):
+            return lf.with_columns(pl.lit(True).alias(VARIANT_ONLY_MARKER))
         return lf
 
 

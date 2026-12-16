@@ -57,12 +57,12 @@ def test_detect_genome_build_reads_gzip_by_magic_bytes(tmp_path: Path) -> None:
     assert detect_genome_build(src) == "GRCh38"
 
 
-def test_dragen_command_line_alone_is_not_a_facet_label(tmp_path: Path) -> None:
-    """A command line plus one contig is insufficient for just-vcf."""
+def test_dragen_command_line_names_the_build(tmp_path: Path) -> None:
+    """Keep the DRAGEN build hint even with too few contigs to infer it."""
     src = tmp_path / "dragen.vcf"
     src.write_text(_DRAGEN_HEADER, encoding="utf-8")
 
-    assert detect_genome_build(src) is None
+    assert detect_genome_build(src) == "GRCh38"
 
 
 def test_detect_genome_build_from_contig_assembly_attribute(tmp_path: Path) -> None:
@@ -91,8 +91,8 @@ def test_detect_genome_build_ignores_b37_substring(tmp_path: Path) -> None:
         encoding="utf-8",
     )
 
-    # Neither substring in a command-line path establishes the build.
-    assert detect_genome_build(src) is None
+    # The hg38 path wins. The lib37 substring is not a build hint.
+    assert detect_genome_build(src) == "GRCh38"
 
 
 def test_read_genotypes_same_vcf_is_thread_safe(tmp_path: Path) -> None:

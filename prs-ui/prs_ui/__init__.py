@@ -22,7 +22,7 @@ from prs_ui.components.prs_section import (
 )
 from prs_ui.components.vcf_source import vcf_source_section
 from prs_ui.components.vega_chart import VegaLiteChart, vega_chart
-from prs_ui.mixin import PRSComputeStateMixin
+from prs_ui.mixin import PRSComputeStateMixin, build_results_grid, build_trait_summary_rows
 
 _meta = metadata("prs-ui")
 __version__: str = _meta["Version"]
@@ -31,6 +31,8 @@ __package_name__: str = _meta["Name"]
 __all__ = [
     "PRSComputeStateMixin",
     "VegaLiteChart",
+    "build_results_grid",
+    "build_trait_summary_rows",
     "prs_ancestry_selector",
     "prs_build_selector",
     "prs_compute_button",

@@ -129,6 +129,10 @@ CACHE_MANIFEST: dict[str, ManifestEntry] = {
         artifact_class=ArtifactClass.RUNTIME,
         note="UCSC chain files",
     ),
+    ".scores.locks": ManifestEntry(
+        artifact_class=ArtifactClass.RUNTIME,
+        note="Per-score file locks for concurrent scoring file conversion",
+    ),
     "scores": ManifestEntry(
         artifact_class=ArtifactClass.WARM_CATALOG,
         note="Scoring files — classified per file by build and extension",

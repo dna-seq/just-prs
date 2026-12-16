@@ -1,5 +1,6 @@
 """PRS UI: Reflex app for computing polygenic risk scores by PRS or trait."""
 
+import asyncio
 import traceback
 
 import reflex as rx
@@ -9,6 +10,7 @@ import reflex_mui_datagrid.datagrid as mui_datagrid
 from rich.markup import escape
 
 from prs_ui.grid_style import data_grid_scroll_css
+from prs_ui.mixin import warm_prs_ui_caches
 from prs_ui.pages.compute import by_prs_panel, by_trait_panel, shared_genotype_source
 from prs_ui.pages.curation import curation_panel
 from prs_ui.pages.faq import faq_panel
@@ -200,6 +202,14 @@ def index() -> rx.Component:
 
 
 app = rx.App(backend_exception_handler=_safe_backend_exception_handler)
+
+
+@app.register_lifespan_task
+async def _warm_selectors() -> None:
+    """Start once in the backend, without delaying startup or frontend compilation."""
+    await asyncio.get_running_loop().run_in_executor(None, warm_prs_ui_caches, None, ("GRCh38", "GRCh37"))
+
+
 app.add_page(
     index,
     title="just-prs",

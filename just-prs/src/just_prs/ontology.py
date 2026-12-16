@@ -300,7 +300,7 @@ def enrich_with_trait_aliases(
     return combined.unique(maintain_order=True)
 
 
-def _icd10_to_efo_map(efo_mappings_df: pl.DataFrame) -> dict[str, str]:
+def icd10_to_efo_map(efo_mappings_df: pl.DataFrame) -> dict[str, str]:
     """Build ICD10 -> EFO lookup from the EBISPOT EFO-UKB mapping table."""
     result: dict[str, str] = {}
     if efo_mappings_df.height == 0 or {"ukb_code", "efo_id"} - set(efo_mappings_df.columns):
@@ -345,11 +345,10 @@ def enrich_with_requested_trait_aliases(
     if not available_efo_ids:
         return base
 
-    icd_to_efo = _icd10_to_efo_map(efo_mappings_df)
+    icd_to_efo = icd10_to_efo_map(efo_mappings_df)
     if not icd_to_efo:
         return base
 
-    alias_to_efo: dict[str, str] = {}
     raw_ids: list[str] = []
     for value in requested_traits_df.get_column(requested_id_col).drop_nulls().to_list():
         for part in str(value).split(","):
@@ -357,6 +356,21 @@ def enrich_with_requested_trait_aliases(
             if normalized is not None and normalized not in raw_ids:
                 raw_ids.append(normalized)
 
+    aliases = requested_icd_aliases(raw_ids, available_efo_ids, icd_to_efo, cache_dir, allow_network)
+    return add_icd_aliases(base, aliases, id_col)
+
+
+def requested_icd_aliases(
+    raw_ids: list[str],
+    available_efo_ids: set[str],
+    icd_to_efo: dict[str, str],
+    cache_dir: Path | None,
+    allow_network: bool,
+) -> dict[str, str]:
+    """Resolve just the requested IDs against an already indexed ICD mapping."""
+    if not available_efo_ids or not icd_to_efo:
+        return {}
+    alias_to_efo: dict[str, str] = {}
     for trait_id in raw_ids:
         if trait_id.startswith("EFO_"):
             continue
@@ -386,6 +400,13 @@ def enrich_with_requested_trait_aliases(
             if trait_id in alias_to_efo:
                 break
 
+    return alias_to_efo
+
+
+def add_icd_aliases(
+    base: pl.DataFrame, alias_to_efo: dict[str, str], id_col: str = "efo_id",
+) -> pl.DataFrame:
+    """Append resolved ICD aliases to a table with provenance columns."""
     if not alias_to_efo:
         return base
 
@@ -410,38 +431,52 @@ def enrich_with_requested_trait_aliases(
     return pl.concat([base, aliases], how="vertical_relaxed").unique(maintain_order=True)
 
 
+class TraitMetadataIndex:
+    """Index one materialized metadata snapshot, retaining parquet order for ties."""
+
+    def __init__(self, frame: pl.DataFrame, id_col: str = "efo_id") -> None:
+        self.frame = ensure_ontology_alias_columns(frame, id_col)
+        self._id_col = id_col
+        self._rows = self.frame.to_dicts()
+        self._direct: dict[str, list[int]] = {}
+        self._canonical: dict[str, list[int]] = {}
+        self.efo_ids: set[str] = set()
+        for index, row in enumerate(self._rows):
+            self._direct.setdefault(row[id_col], []).append(index)
+            self._canonical.setdefault(row["canonical_efo_id"], []).append(index)
+            normalized = normalize_trait_id(row[id_col])
+            if normalized and normalized.startswith("EFO_"):
+                self.efo_ids.add(normalized)
+
+    def rows(self, ids: list[str], *, canonical: bool = False) -> list[dict[str, Any]]:
+        index = self._canonical if canonical else self._direct
+        positions = sorted(i for key in dict.fromkeys(ids) for i in index.get(key, ()))
+        return [self._rows[i] for i in positions]
+
+    def expand(self, requested: list[str]) -> list[str]:
+        """Expand normalized IDs by one hop, in the original column and row order."""
+        expanded = dict.fromkeys(requested)
+        direct = self.rows(requested)
+        for column in (self._id_col, "canonical_efo_id", "mapped_from_id"):
+            for row in direct:
+                if (value := normalize_trait_id(row[column])) is not None:
+                    expanded[value] = None
+        for row in self.rows(requested, canonical=True):
+            if (value := normalize_trait_id(row[self._id_col])) is not None:
+                expanded[value] = None
+        return list(expanded)
+
+
 def expand_trait_ids_from_alias_columns(
     trait_ids: list[str],
     metadata_df: pl.DataFrame,
     id_col: str = "efo_id",
 ) -> list[str]:
     """Expand requested trait IDs using alias provenance columns already in metadata."""
-    requested = [
-        normalized
-        for raw_id in trait_ids
-        if (normalized := normalize_trait_id(raw_id)) is not None
-    ]
-    expanded: list[str] = list(dict.fromkeys(requested))
-    if metadata_df.height == 0 or id_col not in metadata_df.columns:
-        return expanded
-
-    df = ensure_ontology_alias_columns(metadata_df, id_col=id_col)
-    aliases = df.filter(pl.col(id_col).is_in(requested))
-    if aliases.height > 0:
-        for col_name in (id_col, "canonical_efo_id", "mapped_from_id"):
-            for value in aliases.get_column(col_name).drop_nulls().to_list():
-                normalized = normalize_trait_id(value)
-                if normalized is not None and normalized not in expanded:
-                    expanded.append(normalized)
-
-    canonical_hits = df.filter(pl.col("canonical_efo_id").is_in(requested))
-    if canonical_hits.height > 0:
-        for value in canonical_hits.get_column(id_col).drop_nulls().to_list():
-            normalized = normalize_trait_id(value)
-            if normalized is not None and normalized not in expanded:
-                expanded.append(normalized)
-
-    return expanded
+    requested = [value for raw in trait_ids if (value := normalize_trait_id(raw)) is not None]
+    if metadata_df.is_empty() or id_col not in metadata_df.columns:
+        return list(dict.fromkeys(requested))
+    return TraitMetadataIndex(metadata_df, id_col).expand(requested)
 
 
 def alias_coverage_metadata(df: pl.DataFrame, id_col: str = "efo_id", prefix: str = "alias") -> dict[str, int | str]:

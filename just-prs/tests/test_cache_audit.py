@@ -227,7 +227,7 @@ def test_manifest_covers_documented_cache_layout() -> None:
     """
     documented = {
         "metadata", "percentiles", "reference", "ancestry", "chip_manifests",
-        "liftover", "scores", "reference_panel", "reference_fasta",
+        "liftover", "scores", ".scores.locks", "reference_panel", "reference_fasta",
         "reference_scores", "normalized", "genomes", "test-data", "results",
         "annotation_lookups", "sample_scores", "plink2", "scoring",
         "sumstats", "prscs", "custom_scores",

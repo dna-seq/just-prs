@@ -142,7 +142,7 @@ running. A 301 GB dev cache and a disk-full server crash traced to five of them:
 
 **Invariants to preserve** (all three are asserted by `prs cache report`):
 
-1. `<cache>/scores` holds **parquet only**.
+1. `<cache>/scores` holds **parquet only**. On a miss, `ensure_scoring_file` takes a per-score and build file lock in `<cache>/.scores.locks`, rechecks the parquet and holds the lock through gzip cleanup.
 2. **No `data/` directory anywhere under the cache.** `hf_hub_download` replicates
    the repo layout under `local_dir` and offers no flat option (`subfolder` is
    merged into `filename`), so pulls must **move** the file to the flat name via
@@ -196,6 +196,10 @@ Published individual PRS for registered public genomes live in `just-dna-seq/prs
 
 ### UI architecture notes
 
+- **One catalog per backend process.** Each `PRSCatalog` shares materialized scores by build, harmonization and exclusion settings, plus curated directions, search terms and searchable text. The same instance owns the enriched score grid, audit columns and trait groups. An RLock serializes cold builds and refreshes. Cache hits read the snapshot without waiting for the lock. Curation and reference refreshes, metadata rebuilds and `reload()` invalidate derived frames together.
+- **Keep catalog work off the event loop.** The standalone Reflex lifespan task calls `warm_prs_ui_caches` in an executor for both builds. Event handlers read cached frames, filter in memory and count via `height`. A cold grid load defers to a worker and resumes after warm-up. Never cache visitor queries, genotypes, selections or result rows in the catalog.
+
+- **Dashboard risk lookup.** One catalog indexes score traits, prevalence, heritability, best performance and publications. It remembers local alias enrichment even if zero rows were added and checks the ICD fallback once per missing ID and table. Summary cards and charts still recompute risk for each visitor’s percentile and ancestry. Only the open trait report renders immediately. Other reports render on first selection and are keyed to that summary.
 - **Single Compute PRS tab with two sub-tabs.** The top-level tabs are `Compute PRS`, `Metadata Sheets`, `Scoring File` (the old separate `Browse by Trait` top-level tab was removed). The Compute PRS tab is a unified workbench (`prs_workbench`): one shared, compact, **detachable** genotype source (VCF upload) at the top, then native `rx.tabs` sub-tabs `Select by PRS` (individual scores) and `Select by Trait` (trait groups). Results are shown for the **active** sub-tab only — By PRS renders the individual `prs_results_table`, By Trait renders the trait-grouped `trait_summary_table`. The sub-tab is bound to `AppState.compute_mode` (`"prs"` / `"trait"`) via `set_compute_mode`.
 - **Loose-coupling contract (genotype source ⇄ consumer).** The source never lives in the mixin; it pushes normalized genotypes into each consumer via the additive `load_genotypes(path)` hook (and optionally `set_genome_build(build)`). This keeps `PRSComputeStateMixin` swappable: a host app such as just-dna-lite can supply its own source (public genome, consumer-array file, pre-normalized parquet) without touching the consumers or the mixin. **Multi-sample comparison:** the mixin also exposes `load_samples([{"label", "path"}, ...])` — a registry of several normalized genomes (each gets a stable color from `just_prs.viz.SAMPLE_COLORS`, matching the CLI `--vcf Label=path` palette). With >1 sample loaded, `compute_selected_prs` scores every selected PGS ID once per sample, result rows carry `sample`/`sample_color`, the results grid adds a colored Sample badge column and overlays every sample's percentile on each row's bell curve, and the trait summary shows per-sample median cards + sample-colored model dots (diamond = sample median). `GenomicGridState.handle_vcf_upload` accepts multiple dropped VCFs (`max_files=8` in `vcf_source_section`), keeps a `vcf_samples` registry with per-sample chips/remove buttons, warns on mixed detected builds, and fans out via `load_samples` (a single upload is just a registry of one). **Ancestry autodetection (UI):** after each sample normalizes, `GenomicGridState._infer_sample_ancestry` mirrors the CLI's `_infer_vcf_ancestry` two-pass logic — `PRSCatalog.infer_ancestry` on the normalized parquet at super-population resolution (label + confidence that drive percentiles) and again at `resolution="population"` (closest 1000G cohort + its own posterior). Each sample row shows a green `European (EUR) 97%` badge plus the closest 1000G cohort as a **clickable IGSR population-page link** with its confidence (e.g. `Northern/Western European (CEU) 55%`, cohort description as tooltip); when any sample has a cohort call, a footnote explains the cohort is a reference point, not a nationality (many populations, e.g. Slavic, have no dedicated 1000G cohort). The **majority** detected super-population across loaded samples is auto-selected as each consumer's `selected_ancestry` (fallback when a score has no native evaluation panel, and for heritability ordering). There is no toolbar population dropdown — sample rows already show the call, and the trait dashboard Population control is the override for card numbers. `load_samples` payload entries optionally carry `ancestry`/`ancestry_confidence`/`fine_population`/`fine_confidence` so host-app sources can supply their own detection. Inference degrades to a no-op (empty result + status message) when the ancestry model cannot be pulled or the call is UNKNOWN, so uploads never fail on it. **Auto-rendered chart:** after `compute_selected_prs`, the chart panel renders without a row click — individual mode auto-selects the current (or first) PGS result (`_auto_select_prs_chart`), grouped mode auto-selects the current (or first) trait group (`_auto_select_trait_chart` at the end of `build_trait_summary`). The embedded trait report gets **no** `sample_files` legend table — samples (with build + ancestry) are already shown in the source rows above the workbench, so the report would only duplicate them.
 - **State classes** with independent MUI DataGrids via `LazyFrameGridMixin` (which uses `mixin=True`). Each concrete mixin subclass gets its own independent set of reactive grid vars:
@@ -564,6 +568,9 @@ def prs_page() -> rx.Component:
 ```
 
 Key integration points:
+
+- **Warm the same instance the handlers use.** After configuring `prs_ui.mixin._catalog`, run `await asyncio.get_running_loop().run_in_executor(None, warm_prs_ui_caches)` in a backend lifespan task. Import `warm_prs_ui_caches` from `prs_ui.mixin`. It reads the current module catalog at call time or accepts an explicit catalog. Defaults cover GRCh38 with and without harmonized scores. Pass `genome_builds=("GRCh38", "GRCh37")` to cover both builds. Repeat after a refresh. `catalog.warm_ui_caches()` prepares the core frames alone. Local risk tables are indexed during warm-up. Missing risk data and previously unresolved ontology IDs can still require a first lookup when activating a dashboard.
+- **Reuse the selector logic in a worker.** `prs_ui.mixin.compute_scores_grid_frame(catalog, genome_build, include_harmonized, query="")` and `trait_group_frame(catalog, genome_build, include_harmonized, group_by, query="")` return Polars DataFrames without touching Reflex state. A trait match includes every model in the group. Warm before invoking synchronous event-loop handlers so they only read caches.
 - **`load_genotypes(path)` is the loose-coupling contract.** Any source pushes a normalized genotypes parquet into a consumer with `consumer.load_genotypes(path)` (it sets `prs_genotypes_path`, rescans the LazyFrame, and resets stale results). Mutate consumers directly via `await self.get_state(...)` from the source handler — do NOT yield cross-state `EventSpec`s after a long blocking normalize (causes the "EventFuture already done" error and stalls the event queue).
 - **LazyFrame is still the in-state input** -- `load_genotypes` resolves the path to a `pl.scan_parquet()` LazyFrame internally; you can also call `set_prs_genotypes_lf(lf)` directly. Memory-efficient and avoids re-reading on each computation.
 - The host app's state must provide `genome_build`, `cache_dir`, and `status_message` vars (inherited from a shared parent or defined directly). For `prs_workbench`, the `mode_state` must provide `compute_mode` + `set_compute_mode`.
@@ -571,6 +578,57 @@ Key integration points:
 - **`prs_workbench` is the whole reusable layout** (shared source + By PRS / By Trait sub-tabs via `rx.tabs`, per-mode controls, compute button, per-mode results). Individual sub-components (`prs_scores_selector`, `prs_results_table`, `trait_summary_table`, `prs_compute_button`, `prs_shared_build_bar`, etc.) can still be used independently for custom layouts, and the single-state `prs_section(state)` remains available. Host apps with their own genotype source can pass `normalizing=<state_var>` to `prs_workbench`, `prs_scores_selector`, `prs_compute_button`, and `trait_selector` so selection/compute controls stay disabled while that source prepares genotypes; the default remains `GenomicGridState.vcf_normalizing` for the standalone app.
 - **Trait summary** is available via `trait_summary_table(state)` — groups PRS results by EFO trait and shows consensus bell curves, outlier detection, quality breakdown, and per-trait aggregated statistics. Call `state.build_trait_summary()` after `compute_selected_prs()` completes to populate it, or override `compute_selected_prs()` in a concrete state to auto-build (as `ByTraitState`/`TraitBrowserState` does).
 - **Bell curve dimensions are first-class config**: `prs_workbench` and `prs_section` forward `results_table_kwargs` and `trait_summary_kwargs` to the underlying tables. Use `bell_curve_height` / `bell_curve_max_width` / `detail_height` for size, and `bell_curve_config={"labelTiers": 12, "bands": [...], ...}` to layer on any `bell_curve` renderer key. Defaults preserve the standard layout.
+
+#### Rendering checkpoint and batch results in a worker
+
+Import `build_results_grid` and `build_trait_summary_rows` from `prs_ui` or
+`prs_ui.mixin`. Both take plain snapshots and can run on a worker thread.
+The synchronous mixin methods call the same builders inline. For large batches,
+release the Reflex state lock during rendering and publish both results in one
+`async with self` block. A background event can use this pattern with the host's
+configured `catalog` and a revision that changes when the input or view changes.
+
+```python
+import asyncio
+from copy import deepcopy
+from functools import partial
+
+from prs_ui import build_results_grid, build_trait_summary_rows
+
+# Inside a background event, snapshot the rows for the active restoration mode.
+async with self:
+    revision = self.results_revision  # host-owned
+    rows, samples = deepcopy((self.prs_results, self.prs_samples))
+    colors = self._sample_color_map()
+    ancestry, source = self._trait_dashboard_axes()
+    make_grid = partial(
+        build_results_grid, rows, samples=samples, sample_colors=colors,
+        selected_ancestry=self.selected_ancestry,
+        selected_reference_populations=list(self.selected_reference_populations),
+        genome_build=self.genome_build,
+        show_all_risk_estimates=self.show_all_risk_estimates,
+    )
+    make_summary = partial(
+        build_trait_summary_rows, rows, self.trait_group_by, self.trait_model_scope,
+        ancestry, source, samples=samples, sample_colors=colors, catalog=catalog,
+        genotypes_path=self.prs_genotypes_path, view_mode=self.prs_view_mode,
+        selected_result_id=self.selected_result_id,
+    )
+
+loop = asyncio.get_running_loop()
+grid = await loop.run_in_executor(None, make_grid)
+summary = await loop.run_in_executor(None, make_summary)
+async with self:
+    if revision == self.results_revision:
+        self.prs_results_rows, self.prs_results_columns, self.prs_results_column_groups = grid
+        self._apply_trait_summary(*summary)
+```
+
+The summary tuple contains rows, columns and a mapping from the selected trait
+ID to its chart spec, HTML, height and selection info. Individual mode and empty
+summaries return an empty mapping. `_apply_trait_summary` updates visibility,
+status and the open chart and caches that report for this summary. Other trait
+reports render on demand. Workers never access Reflex state or publish reports.
 
 ### Reflex-specific patterns (CRITICAL)
 
@@ -682,6 +740,7 @@ Override with the `PRS_CACHE_DIR` environment variable (or set it in `.env`).
 |---|---|
 | `<cache>/metadata/` | Cleaned parquets (auto-populated by `PRSCatalog`) |
 | `<cache>/metadata/raw/` | Raw FTP parquets cached by `PRSCatalog` |
+| `<cache>/.scores.locks/` | File locks shared by processes converting the same PGS ID and build. |
 | `<cache>/scores/` | Cached scoring files for PRS computation. **Parquet only** (spec-driven, zstd-9, embedded PGS header metadata): every `.txt.gz` is a transient download artifact, discarded as soon as its parquet is verified readable. Keeping both formats costs **124 GB measured** for a two-build catalog and buys ~7% of compression — the historical "~5.5 GB savings" estimate was wrong by ~20× and is why the deletion was left opt-in until a disk-full crash. Enforced by `ensure_scoring_file()` (runtime), `ftp._convert_and_discard_gz()` (bulk download, inline so peak disk stays bounded), and the `scoring_files_parquet` asset (legacy drain). `prs cache report` flags any surviving gz as an ERROR. |
 | `<cache>/normalized/` | Normalized VCF parquets (auto-populated by the web UI) |
 | `<cache>/reference_scores/{panel}/{pgs_id}/` | Per-ID reference panel scores (cached by `compute_reference_prs_batch`) |

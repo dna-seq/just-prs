@@ -29,7 +29,6 @@ from just_prs.ftp import (
 )
 from just_prs.normalize import VcfFilterConfig, normalize_vcf
 from just_prs.scoring import ensure_scoring_file
-from just_prs.trait_search import group_aliases
 from just_prs.vcf import detect_genome_build
 from just_prs.viz import (
     FINE_POPULATION_LABELS,
@@ -37,6 +36,7 @@ from just_prs.viz import (
     SUPERPOP_LABELS,
 )
 
+from prs_ui import mixin
 from prs_ui.curation_browser import (
     CURATION_STATUSES,
     CURATION_VIEWS,
@@ -54,18 +54,16 @@ from prs_ui.mixin import (
     SHEET_LABELS,
     SHEET_NAMES,
     SUPERPOPULATION_LABELS,
-    _catalog,
     loaded_grid_selection_model,
     merge_loaded_grid_selection,
     sample_color,
     sample_label_from_path,
     _ancestry_chip_text,
-    _compute_score_column_overrides,
-    _enrich_scores_for_grid,
+    _needs_selector_warmup,
     _resolve_cache_dir,
     _resolve_preloaded_vcf_path,
     _resolve_preselect_query,
-    trait_group_label_expr,
+    trait_group_frame,
 )
 
 
@@ -421,11 +419,11 @@ class GenomicGridState(LazyFrameGridMixin, AppState):
         """
         try:
             genotypes_lf = pl.scan_parquet(parquet_path)
-            inference = _catalog.infer_ancestry(
+            inference = mixin._catalog.infer_ancestry(
                 genotypes_lf=genotypes_lf,
                 sample_build=build or "GRCh38",
             )
-            fine = _catalog.infer_ancestry(
+            fine = mixin._catalog.infer_ancestry(
                 genotypes_lf=genotypes_lf,
                 sample_build=build or "GRCh38",
                 resolution="population",
@@ -767,78 +765,17 @@ class TraitBrowserState(PRSComputeStateMixin, LazyFrameGridMixin, AppState):
     trait_query: str = ""
 
     _trait_to_pgs: dict[str, list[str]] = {}
-    _trait_scores_lf: pl.LazyFrame | None = None
     _traits_initialized: bool = False
 
     def _build_trait_df(self) -> pl.DataFrame:
-        """Group scores by trait and return a flat summary DataFrame."""
-        lf = _catalog.scores(genome_build=self.genome_build, include_harmonized=self.include_harmonized)  # type: ignore[attr-defined]
-        lf = _enrich_scores_for_grid(lf, _catalog)
-        self._trait_scores_lf = lf
-        df = lf.select(
-            "pgs_id", "trait_reported", "trait_efo", "trait_efo_id",
-            "n_variants", "quality_label", "concept_label", "curation_status",
-        ).collect()
-
-        df = df.with_columns(trait_group_label_expr(self.trait_group_by))
-        query = self.trait_query.strip()
-        if query:
-            # Synonym-aware: a group is shown whole when any of its scores matches
-            # (catalog names or the curated concept's labels and aliases), or its label does.
-            matched_ids = set(
-                _catalog.search(
-                    query,
-                    genome_build=self.genome_build,  # type: ignore[attr-defined]
-                    include_harmonized=self.include_harmonized,  # type: ignore[attr-defined]
-                ).select("pgs_id").collect()["pgs_id"]
-            )
-            matched_traits = set(df.filter(pl.col("pgs_id").is_in(sorted(matched_ids)))["trait"]) | set(
-                df.filter(pl.col("trait").str.to_lowercase().str.contains(query.lower(), literal=True))["trait"]
-            )
-            df = df.filter(pl.col("trait").is_in(sorted(matched_traits)))
-
-        grouped = df.group_by("trait").agg(
-            pl.col("pgs_id").count().alias("n_models"),
-            (pl.col("curation_status") == "resolved").sum().cast(pl.Int64).alias("n_curated"),
-            pl.col("pgs_id").alias("_pgs_list"),
-            pl.col("trait_efo_id").first().alias("trait_efo_id"),
-            pl.col("n_variants").mean().cast(pl.Int64).alias("avg_variants"),
-            pl.col("n_variants").min().alias("min_variants"),
-            pl.col("n_variants").max().alias("max_variants"),
-            (pl.col("quality_label") == "High").sum().cast(pl.Int64).alias("n_high"),
-            (pl.col("quality_label") == "Normal").sum().cast(pl.Int64).alias("n_normal"),
-            (pl.col("quality_label") == "Moderate").sum().cast(pl.Int64).alias("n_moderate"),
-            (pl.col("quality_label") == "Low").sum().cast(pl.Int64).alias("n_low"),
-        ).sort("n_models", descending=True)
-
-        mapping: dict[str, list[str]] = {}
-        for row in grouped.iter_rows(named=True):
-            mapping[row["trait"]] = row["_pgs_list"]
-
-        self._trait_to_pgs = mapping
-
-        aliases = group_aliases(_catalog.search_terms(), df.select("pgs_id", "trait"))
-        result = (
-            grouped.with_columns(
-                pl.col("_pgs_list").list.join(", ").alias("pgs_ids"),
-            )
-            .drop("_pgs_list")
-            .join(aliases, on="trait", how="left")
-            .with_columns(pl.col("also_known_as").fill_null(""))
+        """Keep only the visitor's visible trait selection mapping on state."""
+        frame = trait_group_frame(
+            mixin._catalog, self.genome_build, self.include_harmonized, self.trait_group_by, self.trait_query,
         )
-
-        for col in ("n_high", "n_normal", "n_moderate", "n_low"):
-            result = result.with_columns(
-                pl.when(pl.col(col) == 0).then(None).otherwise(pl.col(col)).alias(col),
-            )
-
-        result = result.select(
-            "trait", "also_known_as", "n_models", "n_curated", "n_high", "n_normal", "n_moderate", "n_low",
-            "avg_variants", "min_variants", "max_variants",
-            "pgs_ids", "trait_efo_id",
-        )
-
-        return result
+        self._trait_to_pgs = {
+            trait: ids.split(", ") for trait, ids in frame.select("trait", "pgs_ids").iter_rows()
+        }
+        return frame
 
     def set_trait_query(self, value: str) -> None:
         """Store the By Trait search text (applied on Enter / Search)."""
@@ -857,6 +794,9 @@ class TraitBrowserState(PRSComputeStateMixin, LazyFrameGridMixin, AppState):
         """Load trait-grouped data into the grid."""
         self.status_message = "Loading traits..."  # type: ignore[attr-defined]
         yield
+        if _needs_selector_warmup(mixin._catalog, self.genome_build, self.include_harmonized):
+            yield type(self).prepare_prs_selectors("traits")
+            return
         trait_df = self._build_trait_df()
         self.traits_loaded = True
         self.selected_traits = []
@@ -987,7 +927,7 @@ class TraitBrowserState(PRSComputeStateMixin, LazyFrameGridMixin, AppState):
 
     def select_filtered_traits(self) -> None:
         """Select traits matching the current grid filter (additive)."""
-        if self._trait_scores_lf is None:
+        if not self.traits_loaded:
             return
         loaded_traits = [
             str(row.get("trait"))
@@ -1073,7 +1013,7 @@ class CurationGridState(LazyFrameGridMixin, AppState):
                 self.curation_message = "Curation files did not compile."
                 return
         else:
-            published = published_curation_browser(_catalog)
+            published = published_curation_browser(mixin._catalog)
             if published is None:
                 self.curation_loading = False
                 self.curation_error = (

@@ -1,0 +1,398 @@
+"""Offline grid and dashboard tests against the real catalog and Reflex states."""
+
+import asyncio
+import json
+import sys
+from collections.abc import Callable
+from concurrent.futures import Future, ThreadPoolExecutor
+from copy import deepcopy
+from cProfile import Profile
+from pathlib import Path
+from threading import Barrier, Thread
+from types import FrameType
+
+import polars as pl
+import pytest
+
+from just_prs.prs_catalog import PRSCatalog
+from prs_ui import mixin, state
+
+
+class CountingCatalog(PRSCatalog):
+    builds = 0
+
+    def excluded_catalog_pgs_ids(self) -> list[str]:
+        # The last step in every default scores plan.
+        self.builds += 1
+        return super().excluded_catalog_pgs_ids()
+
+
+def seed_catalog(root: Path, n: int = 6) -> CountingCatalog:
+    catalog = CountingCatalog(root)
+    meta = catalog.metadata_dir
+    meta.mkdir(parents=True, exist_ok=True)
+    catalog.percentiles_dir.mkdir(exist_ok=True)
+    ids = [f"PGS{i:06}" for i in range(n)]
+    pl.DataFrame({
+        "pgs_id": ids, "pgp_id": ["PGP000001"] * n, "name": [f"Model {i}" for i in range(n)],
+        "trait_reported": ["Height"] * n, "trait_efo": ["height"] * n,
+        "trait_efo_id": ["OBA_000001"] * n, "n_variants": list(range(1, n + 1)),
+        "genome_build": ["GRCh38" if i % 2 else "GRCh37" for i in range(n)],
+    }).write_parquet(meta / "scores.parquet")
+    pl.DataFrame({
+        "pgs_id": ids, "quality_label": ["High"] * n,
+        "synthetic_score": [90] * n, "combined_quality_score": [91] * n,
+    }).write_parquet(meta / "pgs_quality_scores.parquet")
+    pl.DataFrame({
+        "pgs_id": ids, "dev_ancestry_broad": ["European"] * n, "dev_ancestry_distribution": ["{}"] * n,
+    }).write_parquet(meta / "score_development_ancestry.parquet")
+    pl.DataFrame({
+        "pgp_id": ["PGP000001"], "first_author": ["Smith"], "authors": ["Smith, Jones"],
+        "title": ["Study"], "journal": ["Journal"], "pmid": [123], "doi": [""], "date_publication": ["2024"],
+    }).write_parquet(meta / "publications.parquet")
+    for name in ("performance", "best_performance"):
+        pl.DataFrame({
+            "pgs_id": ids, "pgp_id": ["PGP000001"] * n, "or_estimate": [1.2] * n,
+        }).write_parquet(meta / f"{name}.parquet")
+    pl.DataFrame({"efo_id": ["EFO_000001"], "prevalence": [0.1]}).write_parquet(meta / "trait_prevalence.parquet")
+    pl.DataFrame({"efo_id": ["EFO_000001"], "h2_liability": [0.2]}).write_parquet(meta / "trait_heritability.parquet")
+    mappings = catalog.raw_metadata_dir / "heritability"
+    mappings.mkdir(parents=True, exist_ok=True)
+    pl.DataFrame(schema={"ukb_code": pl.String, "efo_id": pl.String}).write_parquet(mappings / "efo_ukb_mappings.parquet")
+    pl.DataFrame(schema={"pgs_id": pl.String}).write_parquet(meta / "catalog_scoring_flags.parquet")
+    pl.DataFrame(schema={"pgs_id": pl.String}).write_parquet(catalog.percentiles_dir / "chip_coverage.parquet")
+    return catalog
+
+
+@pytest.fixture
+def catalog(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> CountingCatalog:
+    cat = seed_catalog(tmp_path)
+    monkeypatch.setenv("PRS_CURATION_DIR", str(tmp_path / "curation"))
+    monkeypatch.setattr(mixin, "_catalog", cat)
+    return cat
+
+
+def test_load_compute_scores_twice(catalog: CountingCatalog) -> None:
+    for _ in range(2):
+        visitor = state.ComputeGridState(_reflex_internal_init=True)
+        list(mixin.PRSComputeStateMixin.load_compute_scores(visitor))
+        assert len(visitor.lf_grid_rows) == 6
+    assert catalog.builds == 1
+
+
+def test_trait_grid_twice(catalog: CountingCatalog) -> None:
+    for _ in range(2):
+        visitor = state.TraitBrowserState(_reflex_internal_init=True)
+        assert visitor._build_trait_df()["n_models"].to_list() == [6]
+    assert catalog.builds == 1
+
+
+def test_concurrent_visitors(catalog: CountingCatalog) -> None:
+    ready = Barrier(2)
+
+    def visit() -> int:
+        builds = 0
+
+        def count(frame: FrameType, event: str, arg: object) -> None:
+            nonlocal builds
+            if event == "call" and frame.f_code is mixin._build_trait_groups.__code__:
+                builds += 1
+
+        ready.wait(timeout=30)
+        sys.setprofile(count)
+        try:
+            mixin.warm_prs_ui_caches(include_harmonized=(True,))
+        finally:
+            sys.setprofile(None)
+        return builds
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        futures = [pool.submit(visit) for _ in range(2)]
+        assert sum(future.result() for future in futures) == len(mixin.TRAIT_GROUP_BY_VALUES)
+    assert catalog.builds == 1
+
+
+def test_search_and_refresh(catalog: CountingCatalog, tmp_path: Path) -> None:
+    mixin.warm_prs_ui_caches()
+    assert catalog.builds == 2
+    args = (catalog, "GRCh38", True)
+    assert mixin.compute_scores_grid_frame(*args, "Model 3")["pgs_id"].to_list() == ["PGS000003"]
+    assert mixin.trait_group_frame(*args, "concept", "Model 3")["n_models"].to_list() == [6]
+    assert mixin.trait_group_frame(*args, "concept", "nothing").is_empty()
+    assert mixin.compute_scores_grid_frame(catalog, "GRCh38", False).height == 3
+    assert catalog.builds == 2
+
+    # Changing catalogs must not leak results, even with identical build keys.
+    other = seed_catalog(tmp_path / "other", 2)
+    assert mixin.compute_scores_grid_frame(other, "GRCh38", True).height == 2
+    audit = catalog.percentiles_dir / "1000g_distribution_quality_issues.parquet"
+    pl.DataFrame({"pgs_id": ["PGS000003"], "issue": ["test"], "severity": ["WARN"]}).write_parquet(audit)
+    catalog.refresh_curation(force=True)
+    assert mixin.compute_scores_grid_frame(*args, "Model 3")["reference_audit_label"].item() == "Warnings"
+    assert catalog.builds == 3
+
+
+def test_cold_event_defers_to_worker(catalog: CountingCatalog) -> None:
+    async def visit() -> None:
+        visitor = state.ComputeGridState(_reflex_internal_init=True)
+        events = list(mixin.PRSComputeStateMixin.load_compute_scores(visitor))
+        assert events[-1].handler.fn.__name__ == "prepare_prs_selectors"
+        assert catalog.builds == 0
+        resume = [event async for event in mixin.PRSComputeStateMixin.prepare_prs_selectors(visitor, "scores")]
+        assert resume[-1].handler.fn.__name__ == "load_compute_scores"
+        list(mixin.PRSComputeStateMixin.load_compute_scores(visitor))
+        mixin.PRSComputeStateMixin.select_filtered_scores(visitor)
+        assert len(visitor.selected_pgs_ids) == 6
+        assert catalog.builds == 1
+
+    async def check_responsiveness() -> None:
+        task = asyncio.create_task(visit())
+        await asyncio.sleep(0)
+        assert not task.done()
+        while not task.done():
+            await asyncio.sleep(0.01)
+        await task
+
+    loop = asyncio.new_event_loop()
+    try:
+        loop.run_until_complete(asyncio.wait_for(check_responsiveness(), timeout=30))
+    finally:
+        loop.close()
+
+
+def test_no_alias_is_cached(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from just_prs.ontology import enrich_with_trait_aliases
+
+    monkeypatch.setenv("PRS_CURATION_DIR", str(tmp_path / "curation"))
+    cat = seed_catalog(tmp_path, 100)
+    ids = [f"PGS{i:06}" for i in range(100)]
+    # Every score has the same unmapped ontology ID. The cold result must
+    # retain its not_checked status and original ID on every cache hit.
+    expected = PRSCatalog(tmp_path).absolute_risk_bundle(ids[0], 1.0)
+    assert expected.heritability_status == "not_checked"
+    with Profile() as profile:
+        actual = [cat.absolute_risk_bundle(pid, 1.0) for pid in ids]
+    assert actual == [expected] * len(ids)
+    assert sum(entry.callcount for entry in profile.getstats() if entry.code is enrich_with_trait_aliases.__code__) == 1
+
+
+def test_summary_before_and_after_warming(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Exercise the full summary, including its generated links and chart markers."""
+    monkeypatch.setenv("PRS_CURATION_DIR", str(tmp_path / "curation"))
+    cat = seed_catalog(tmp_path, 600)
+    monkeypatch.setattr(mixin, "_catalog", cat)
+    rows = [
+        {
+            "pgs_id": f"PGS{i:06}", "trait": "Height", "trait_reported": "Height",
+            "trait_efo": "height", "trait_efo_id": "OBA_000001", "score": 0.2,
+            "match_rate": 90.0, "quality_label": "High", "synthetic_quality": 90.0,
+            "synthetic_quality_label": "High", "percentile": str(i % 99 + 1),
+        }
+        for i in range(600)
+    ]
+
+    def summary() -> list[dict]:
+        visitor = state.ComputeGridState(_reflex_internal_init=True)
+        visitor.prs_results = rows
+        mixin.PRSComputeStateMixin.build_trait_summary(visitor)
+        return [dict(row) for row in visitor.trait_summary_rows]
+
+    before = summary()
+    assert before[0]["n_models"] == len(rows)
+    mixin.warm_prs_ui_caches()
+    assert summary() == before
+
+
+def test_matched_risk_lookups_and_invalidation(catalog: CountingCatalog) -> None:
+    meta = catalog.metadata_dir
+    pl.DataFrame({
+        "efo_id": ["OBA_000001"] * 2, "sex": ["male", "female"],
+        "prevalence": [0.1, 0.3], "ancestry": ["EUR", "AFR"],
+    }).write_parquet(meta / "trait_prevalence.parquet")
+    pl.DataFrame({
+        "efo_id": ["OBA_000001"], "h2_liability": [0.2], "ancestry": ["EUR"],
+    }).write_parquet(meta / "trait_heritability.parquet")
+    first = catalog.absolute_risk("PGS000000", 1.0, sex="female")
+    assert first is not None and first.population_prevalence == 0.3
+    assert first.effect_size_citation == "Smith, Journal, PMID: 123"
+    expected = catalog.absolute_risk_bundle("PGS000001", 1.0, selected_ancestry="AFR")
+    assert expected.heritability_status == "used"
+    with Profile() as profile:
+        for i in range(6):
+            assert catalog.absolute_risk(f"PGS{i:06}", 1.0, sex="female") == first
+            assert catalog.absolute_risk_bundle(f"PGS{i:06}", 1.0, selected_ancestry="AFR") == expected
+    assert not any(getattr(entry.code, "co_name", "") == "collect" for entry in profile.getstats())
+
+    pl.DataFrame({"efo_id": ["OBA_000001"], "prevalence": [0.4]}).write_parquet(meta / "trait_prevalence.parquet")
+    catalog.refresh_curation(force=True)
+    updated = catalog.absolute_risk("PGS000000", 1.0)
+    assert updated is not None and updated.population_prevalence == 0.4
+
+
+def test_cache_hits_do_not_wait_for_writer(catalog: CountingCatalog) -> None:
+    pl.DataFrame({
+        "pgs_id": ["PGS000002"], "exclude_from_catalog": [True],
+    }).write_parquet(catalog.metadata_dir / "catalog_scoring_flags.parquet")
+    mixin.warm_prs_ui_caches(catalog)
+    assert catalog.scores("GRCh38", include_excluded=True).collect().height == 6
+
+    def read() -> tuple[int, int]:
+        scores = mixin.compute_scores_grid_frame(catalog, "GRCh38", True, "Height")
+        groups = mixin.trait_group_frame(catalog, "GRCh38", True, "ontology", "Model 1")
+        return scores.height, groups["n_models"].item()
+
+    with ThreadPoolExecutor(max_workers=1) as pool, catalog._cache_lock:
+        assert pool.submit(read).result(timeout=10) == (5, 5)
+
+
+def test_select_by_query_uses_warmed_frames(catalog: CountingCatalog) -> None:
+    mixin.warm_prs_ui_caches()
+    visitor = state.ComputeGridState(_reflex_internal_init=True)
+    list(mixin.PRSComputeStateMixin.filter_and_select_scores_by_query(visitor, "Model 3"))
+    assert visitor.selected_pgs_ids == ["PGS000003"]
+    mixin.PRSComputeStateMixin.select_scores_by_query(visitor, "Model 2")
+    mixin.PRSComputeStateMixin.select_filtered_scores(visitor)
+    assert visitor.selected_pgs_ids == ["PGS000002", "PGS000003"]
+    assert catalog.builds == 2
+
+
+def _render_inputs() -> tuple[list[dict], list[dict]]:
+    samples = [
+        {"label": "a", "color": "#113377", "ancestry": "EUR"},
+        {"label": "b", "color": "#662244", "ancestry": "AFR"},
+    ]
+    results = [
+        {
+            "pgs_id": f"PGS{i:06}", "sample": sample["label"], "trait": trait,
+            "trait_reported": trait, "trait_efo": trait.lower(), "trait_efo_id": "OBA_000001",
+            "score": 0.2, "match_rate": 90.0, "quality_label": "High",
+            "synthetic_quality": 90.0, "synthetic_quality_label": "High",
+            "percentile": str(60 + j), "pct_AFR": str(54 + j), "pct_EUR": str(70 + j),
+            "risk_estimate_methods": ["OR per SD"], "risk_estimates_by_method": {"OR per SD": "2.5%"},
+            "build_mismatch": True, "detected_genome_build": "GRCh38",
+        }
+        for i, trait in enumerate(("Height", "Weight"))
+        for j, sample in enumerate(samples)
+    ]
+    return results, samples
+
+
+def _in_worker[T](build: Callable[[], T]) -> T:
+    """Return a worker's actual output and propagate any exception to pytest."""
+    output: Future[T] = Future()
+
+    def run() -> None:
+        try:
+            output.set_result(build())
+        except BaseException as exc:
+            output.set_exception(exc)
+
+    thread = Thread(target=run)
+    thread.start()
+    thread.join(timeout=60)
+    return output.result(timeout=0)
+
+
+@pytest.mark.parametrize("show_risk", [True, False])
+def test_build_results_grid_in_worker(show_risk: bool) -> None:
+    from prs_ui import build_results_grid
+
+    results, samples = _render_inputs()
+    original = deepcopy((results, samples))
+    grid = _in_worker(lambda: build_results_grid(
+        results, samples=samples, selected_ancestry="AFR", selected_reference_populations=["AFR", "EUR"],
+        genome_build="GRCh37", show_all_risk_estimates=show_risk,
+    ))
+    assert (results, samples) == original
+    json.dumps(grid)
+
+    visitor = state.ComputeGridState(_reflex_internal_init=True)
+    visitor.prs_results = results
+    visitor.prs_samples = samples
+    visitor.selected_ancestry = "AFR"
+    visitor.selected_reference_populations = ["AFR", "EUR"]
+    visitor.genome_build = "GRCh37"
+    visitor.show_all_risk_estimates = show_risk
+    visitor._build_prs_results_grid()
+    assert grid == (visitor.prs_results_rows, visitor.prs_results_columns, visitor.prs_results_column_groups)
+    assert [group["groupId"] for group in grid[2]] == (
+        ["pop_percentiles", "risk_estimates"] if show_risk else ["pop_percentiles"]
+    )
+
+
+@pytest.mark.parametrize(("selected", "expected"), [("weight", "weight"), ("PGS000000", "height")])
+def test_build_trait_summary_in_worker(catalog: CountingCatalog, selected: str, expected: str) -> None:
+    from prs_ui import build_trait_summary_rows
+
+    pl.DataFrame({
+        "pgs_id": ["PGS000000", "PGS000001"], "superpopulation": ["AFR", "AFR"],
+        "mean": [0., 0.], "std": [1., 1.], "n": [200, 200], "n_variants": [100, 90],
+        "trait_reported": ["Height", "Weight"],
+    }).write_parquet(catalog.percentiles_dir / "1000g_distributions.parquet")
+    pl.DataFrame(schema={"pgs_id": pl.String, "severity": pl.String}).write_parquet(
+        catalog.percentiles_dir / "1000g_distribution_quality_issues.parquet"
+    )
+    results, samples = _render_inputs()
+    original = deepcopy((results, samples))
+    reports_before = dict(mixin._TRAIT_CHART_CACHE)
+    rows, columns, charts = _in_worker(lambda: build_trait_summary_rows(
+        results, "ontology", "high_moderate", "AFR", "selected",
+        samples=samples, selected_result_id=selected, catalog=catalog,
+        large_chart_threshold=1, large_chart_height=460, large_chart_max_width=1700,
+    ))
+    assert (results, samples) == original
+    assert mixin._TRAIT_CHART_CACHE == reports_before
+    json.dumps((rows, columns, charts))
+
+    visitor = state.TraitBrowserState(_reflex_internal_init=True)
+    visitor.prs_results = results
+    visitor.prs_samples = samples
+    visitor.trait_dashboard_population = "AFR"
+    visitor.trait_group_by = "ontology"
+    visitor.selected_result_id = selected
+    mixin.PRSComputeStateMixin.build_trait_summary(visitor, 1, 460, 1700)
+    assert rows == visitor.trait_summary_rows
+    assert columns == visitor.trait_summary_columns
+    assert visitor.selected_result_id == expected
+    assert visitor.selected_result_html
+    assert charts == {expected: {
+        "spec": visitor.selected_result_spec, "html": visitor.selected_result_html,
+        "height": visitor.selected_result_html_height, "info": visitor.selected_result_info,
+    }}
+
+    # The embedder can publish the same output without calling the renderer again.
+    recipient = state.TraitBrowserState(_reflex_internal_init=True)
+    recipient.trait_dashboard_population = "AFR"
+    recipient.trait_group_by = "ontology"
+    recipient._apply_trait_summary(rows, columns, charts)
+    assert recipient.selected_result_info == visitor.selected_result_info
+    assert recipient.selected_result_html == visitor.selected_result_html
+    assert recipient.status_message == visitor.status_message
+    assert recipient._trait_chart_scope != visitor._trait_chart_scope
+    assert mixin.get_cached_trait_chart(recipient._trait_chart_cache_key(expected)) == {
+        key: charts[expected][key] for key in ("spec", "html", "height")
+    }
+
+
+@pytest.mark.parametrize("empty", [True, False])
+def test_summary_in_worker_without_open_chart(catalog: CountingCatalog, empty: bool) -> None:
+    from prs_ui import build_trait_summary_rows
+
+    results, samples = _render_inputs()
+    mode = "grouped" if empty else "individual"
+    results = [] if empty else results[:1]
+    samples = [] if empty else samples[:1]
+    rows, columns, charts = _in_worker(lambda: build_trait_summary_rows(
+        results, samples=samples, view_mode=mode, catalog=catalog,
+    ))
+    assert charts == {}
+    visitor = state.ComputeGridState(_reflex_internal_init=True)
+    visitor.prs_results = results
+    visitor.prs_samples = samples
+    visitor.prs_view_mode = mode
+    visitor.selected_result_id = "PGS000000"
+    mixin.PRSComputeStateMixin.build_trait_summary(visitor)
+    assert rows == visitor.trait_summary_rows
+    assert columns == visitor.trait_summary_columns
+    assert visitor.trait_summary_visible == (not empty)
+    assert visitor.selected_result_id == "PGS000000"

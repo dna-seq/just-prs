@@ -20,6 +20,7 @@ from pathlib import Path
 import httpx
 import polars as pl
 from eliot import log_message, start_action
+from filelock import FileLock
 from platformdirs import user_cache_dir
 
 from just_prs.catalog import PGSCatalogClient
@@ -187,9 +188,9 @@ def parquet_cache_is_readable(path: Path) -> bool:
     a cache with ``skip_existing`` semantics must use this instead of
     ``Path.exists()``.
     """
-    if not path.exists() or path.stat().st_size == 0:
-        return False
     try:
+        if path.stat().st_size == 0:
+            return False
         pl.scan_parquet(path).collect_schema()
         return True
     except Exception:
@@ -522,14 +523,20 @@ def ensure_scoring_file(
         Path to the parquet cache.  Falls back to the ``.txt.gz`` path only if
         the parquet could not be written, so the data is never lost.
     """
-    with start_action(
+    parquet = scoring_parquet_path(pgs_id, cache_dir, genome_build)
+    if not force and parquet_cache_is_readable(parquet):
+        return parquet
+
+    # Keep locks outside the parquet-only scores directory. A waiter must
+    # recheck the parquet: its predecessor may already have discarded the gzip.
+    lock_dir = cache_dir.parent / f".{cache_dir.name}.locks"
+    lock_dir.mkdir(parents=True, exist_ok=True)
+    with FileLock(lock_dir / f"{parquet.name}.lock"), start_action(
         action_type="scoring:ensure",
         pgs_id=pgs_id,
         genome_build=genome_build,
     ):
-        parquet = scoring_parquet_path(pgs_id, cache_dir, genome_build)
         gz_path = cache_dir / f"{pgs_id}_hmPOS_{genome_build}.txt.gz"
-
         if force:
             parquet.unlink(missing_ok=True)
             gz_path.unlink(missing_ok=True)

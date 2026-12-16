@@ -323,3 +323,37 @@ def test_discordant_wgs_alleles_do_not_inflate_panel_coverage(tmp_path: Path) ->
     )
     result = infer_ancestry(tmp_path, frame, panel="1000g", build="GRCh38")
     assert result.n_variants_used == n - 2
+
+
+@pytest.mark.parametrize("share", [0.002, 0.3, 0.7])
+def test_a_partial_variant_only_vcf_gets_no_population(tmp_path: Path, share: float) -> None:
+    """Gaps mean reference only in a whole genome. A near-empty or cut-off file must stay UNKNOWN.
+
+    The bug (issue #4): three variants read as a person who is reference at every other panel site,
+    and were labelled American with 70% confidence. ``share`` is how much of the file survived.
+    """
+    from just_prs.ancestry_adapter import infer_ancestry
+
+    md = tmp_path / "ancestry"
+    _info, freqB, p = _build_synthetic_model(md)
+    eas = RNG.binomial(2, freqB[:, None]).astype(np.int8).flatten()
+    carried = _genotypes_lf(eas, p).collect().filter(pl.col("GT") != "0/0")
+    partial = carried.head(round(carried.height * share)).lazy()
+    result = infer_ancestry(md, partial, panel="1000g", build="GRCh38")
+    assert result.superpopulation == "UNKNOWN"
+    assert result.coverage < 0.4
+    assert result.confidence == 0.0
+    whole = infer_ancestry(md, carried.lazy(), panel="1000g", build="GRCh38")
+    assert whole.superpopulation == "EAS" and whole.coverage > 0.9
+
+
+def test_a_partial_vcf_gets_no_consensus(tmp_path: Path) -> None:
+    from just_prs.ancestry_adapter import infer_panels
+
+    md = tmp_path / "ancestry"
+    _info, freqB, p = _build_synthetic_model(md, panel="1000g")
+    _build_synthetic_model(md, panel="hgdp_1kg")
+    eas = RNG.binomial(2, freqB[:, None]).astype(np.int8).flatten()
+    few = _genotypes_lf(eas, p).collect().filter(pl.col("GT") != "0/0").head(3).lazy()
+    result = infer_panels(few, "GRCh38", md, {"1000g": "GRCh38", "hgdp_1kg": "GRCh38"}, "superpop", False)
+    assert result.consensus_superpopulation == "UNKNOWN"

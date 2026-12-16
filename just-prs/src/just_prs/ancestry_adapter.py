@@ -115,6 +115,13 @@ def loaded_from_genotypes(
     return Loaded(facets=conform(facets, FACETS), calls=conform(calls, CALLS), blocks=empty(BLOCKS))
 
 
+# A site missing from a variant-only file means reference only if the file covers the genome.
+# Everyone carries a non-reference allele at about half of a panel's sites: 50 to 57 % in each
+# of the 3,202 people of 1000G, on both published panels (measured 2026-12-16). Fewer records
+# than this is a cut-off, near-empty or targeted file, whose gaps say nothing.
+MIN_WHOLE_GENOME_SITE_SHARE = 0.4
+
+
 def _panel_input(loaded: Loaded, model_dir: Path, panel: str) -> Loaded:
     """Keep incompatible WGS records present as unknowns, even for a matching hom-ref GT.
 
@@ -144,15 +151,28 @@ def _panel_input(loaded: Loaded, model_dir: Path, panel: str) -> Loaded:
 
 
 def project(loaded: Loaded, model_dir: Path, panel: str, resolution: str,
-            coverage_floor: float | None = None) -> AncestryEstimate:
+            coverage_floor: float | None = None, *, check_absence: bool = True) -> AncestryEstimate:
+    """One panel's estimate. ``check_absence=False`` takes the caller's word that gaps mean reference."""
     from just_vcf import ancestry
 
     if coverage_floor is None:
         coverage_floor = ancestry.DEFAULT_COVERAGE_FLOOR
-    with start_action(action_type="ancestry:infer", panel=panel, resolution=resolution):
-        return ancestry.infer_ancestry(
-            _panel_input(loaded, model_dir, panel), model_dir, panel, resolution=resolution, coverage_floor=coverage_floor,
-        )
+    with start_action(action_type="ancestry:infer", panel=panel, resolution=resolution) as action:
+        sample = _panel_input(loaded, model_dir, panel)
+        assembly, absence = sample.facets.select("assembly_label", "absence_means").collect().row(0)
+        sites_path = panel_paths(model_dir, panel, assembly)["sites"]
+        if check_absence and absence == "weak_reference" and sites_path.exists():
+            n_sites = pl.scan_parquet(sites_path).select(pl.len()).collect().item()
+            share = sample.calls.select(pl.struct("chrom", "pos").n_unique()).collect().item() / n_sites
+            if share < MIN_WHOLE_GENOME_SITE_SHARE:
+                # The records alone are no sample of the genome either (they are the sites where
+                # this person differs from the reference), so no call is made from them.
+                action.log(message_type="ancestry:not_a_whole_genome", site_share=round(share, 4))
+                sample = sample.model_copy(update={
+                    "facets": sample.facets.with_columns(pl.lit("unknown").alias("absence_means")),
+                })
+                coverage_floor = max(coverage_floor, MIN_WHOLE_GENOME_SITE_SHARE)
+        return ancestry.infer_ancestry(sample, model_dir, panel, resolution=resolution, coverage_floor=coverage_floor)
 
 
 def inference_result(estimate: AncestryEstimate, resolution: str, model_dir: Path) -> AncestryInference:
@@ -192,7 +212,10 @@ def infer_ancestry(
 ) -> AncestryInference:
     """Single-panel entry point retained for callers outside PRSCatalog."""
     loaded = loaded_from_genotypes(genotypes_lf, build, assume_homref_absent=assume_homref_absent)
-    return inference_result(project(loaded, model_dir, panel, resolution, coverage_floor), resolution, model_dir)
+    estimate = project(
+        loaded, model_dir, panel, resolution, coverage_floor, check_absence=assume_homref_absent is None,
+    )
+    return inference_result(estimate, resolution, model_dir)
 
 
 def combined_result(estimates: list[AncestryEstimate], resolution: str, model_dir: Path) -> AncestryConsensus:

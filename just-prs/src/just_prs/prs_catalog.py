@@ -7,15 +7,19 @@ Cleaned parquets are persisted locally and can be synced to/from HuggingFace.
 Loading priority: local cleaned parquet -> HF pull -> raw FTP download + cleanup.
 """
 
+import asyncio
+import filecmp
 import logging
 import math
 import os
+import shutil
 import time
 from collections.abc import Callable
-from functools import wraps
+from concurrent.futures import Future
 from pathlib import Path
-from threading import RLock
-from typing import Any, Concatenate, cast
+from tempfile import TemporaryDirectory
+from threading import RLock, Thread
+from typing import Any, cast
 
 import polars as pl
 from eliot import log_message, start_action
@@ -29,6 +33,7 @@ from just_prs.cleanup import (
 )
 from just_prs.ftp import download_metadata_sheet, _atomic_write_parquet
 from just_prs.hf import (
+    CURATION_FILES,
     distributions_by_sex_filename,
     distributions_filename,
     pull_ancestry_model,
@@ -177,16 +182,28 @@ def _performance_info_from_row(row: dict[str, object]) -> PerformanceInfo:
     )
 
 
-def _serialized[**P, T](
-    method: Callable[Concatenate["PRSCatalog", P], T],
-) -> Callable[Concatenate["PRSCatalog", P], T]:
-    """Serialize writers with cache construction, including nested refreshes."""
-    @wraps(method)
-    def locked(self: "PRSCatalog", /, *args: P.args, **kwargs: P.kwargs) -> T:
-        with self._cache_lock:
-            return method(self, *args, **kwargs)
+# Dependencies of the immutable projections shared with prs-ui.
+_UI_GRIDS = {"ui_scores", "ui_traits", "ui_ready"}
+_SELECTORS = _UI_GRIDS | {"scores", "search_terms", "search_text"}
+_CLEANED = _SELECTORS | {
+    "metadata", "best_performance", "publications", "risk_traits", "risk_effects", "risk_publications",
+}
 
-    return locked
+
+def _file_version(path: Path) -> tuple[int, int, int] | None:
+    try:
+        stat = path.stat()
+    except FileNotFoundError:
+        return None
+    return stat.st_ino, stat.st_size, stat.st_mtime_ns
+
+
+def _changed_files(staging: Path, directory: Path) -> list[Path]:
+    """Compare outside the publication lock. HF may return an unchanged snapshot."""
+    return [
+        path for path in staging.iterdir() if path.is_file()
+        and (not (directory / path.name).exists() or not filecmp.cmp(path, directory / path.name, shallow=False))
+    ]
 
 
 class PRSCatalog:
@@ -204,6 +221,9 @@ class PRSCatalog:
     def __init__(self, cache_dir: Path | None = None) -> None:
         self._cache_dir = cache_dir or resolve_cache_dir()
         self._cache_lock = RLock()
+        self._versions: dict[Path, tuple[int, int, int] | None] = {}
+        self._pending: dict[tuple[object, ...], Future[Any]] = {}
+        self._curation_refreshing = False
         self._derived: dict[tuple[object, ...], object] = {}
         self._scores_lf: pl.LazyFrame | None = None
         self._perf_lf: pl.LazyFrame | None = None
@@ -230,24 +250,83 @@ class PRSCatalog:
     def __setstate__(self, state: dict[str, Path]) -> None:
         PRSCatalog.__init__(self, cache_dir=state["_cache_dir"])
 
-    def _cached[T](self, key: tuple[object, ...], build: Callable[[], T]) -> T:
-        """Share immutable snapshots, including UI projections, for this catalog only."""
+    def _cached[T](
+        self, key: tuple[object, ...], build: Callable[[], T], *, retain: bool = True,
+    ) -> T:
+        """One producer per key. Neither building nor waiting holds the publication lock.
+
+        Downloads use separate keys from local projections. A page can always read
+        the previous snapshot while a refresh is in flight.
+        """
         cache = self._derived
         if key in cache:
             return cast(T, cache[key])
         with self._cache_lock:
-            if key not in self._derived:
-                value = build()
-                # A nested curation refresh can replace the whole dictionary.
-                self._derived[key] = value
-            return cast(T, self._derived[key])
+            if key in self._derived:
+                return cast(T, self._derived[key])
+            pending = self._pending.get(key)
+            if pending is None:
+                future: Future[T] = Future()
+                self._pending[key] = future
+        if pending is not None:
+            return pending.result()
+        try:
+            value = build()
+        except BaseException as exc:
+            future.set_exception(exc)
+            raise
+        else:
+            with self._cache_lock:
+                # A refresh can detach an in-flight build. Its existing readers
+                # may finish, but the old result must never repopulate the cache.
+                if retain and self._pending.get(key) is future:
+                    self._derived[key] = value
+            future.set_result(value)
+            return value
+        finally:
+            with self._cache_lock:
+                if self._pending.get(key) is future:
+                    del self._pending[key]
 
-    def _invalidate_derived(self) -> None:
-        """Called under the writer lock. Readers can finish on the previous snapshot."""
-        # A parquet scan can retain the old footer after a file is replaced.
-        self._prevalence_lf = None
-        self._heritability_lf = None
-        self._derived = {}
+    def _invalidate_derived(self, families: set[str] | None = None) -> None:
+        """Detach only affected snapshots and their unfinished producers."""
+        with self._cache_lock:
+            if families is None:
+                self._prevalence_lf = None
+                self._heritability_lf = None
+                self._versions.clear()
+                self._derived = {}
+                self._pending = {}
+                return
+            self._derived = {k: v for k, v in self._derived.items() if k[0] not in families}
+            self._pending = {k: v for k, v in self._pending.items() if k[0] not in families}
+
+    def _track_local_file(self, path: Path) -> None:
+        with self._cache_lock:
+            self._versions[path] = _file_version(path)
+
+    def _check_replaced_files(self) -> None:
+        """A host can replace local tables before explicitly requesting a refresh."""
+        with self._cache_lock:
+            for path, previous in list(self._versions.items()):
+                current = _file_version(path)
+                if current == previous:
+                    continue
+                self._versions[path] = current
+                if path.name == "1000g_distribution_quality_issues.parquet":
+                    self._invalidate_derived(_UI_GRIDS | {"ui_audit", "ui_distributions"})
+                    self._ref_dist_cache.pop("1000g", None)
+                    self._ref_dist_by_sex_cache.pop("1000g", None)
+                else:
+                    name = path.stem.removeprefix("trait_")
+                    if name == "prevalence":
+                        self._prevalence_lf = None
+                    else:
+                        self._heritability_lf = None
+                    for cache in (self._derived, self._pending):
+                        for key in list(cache):
+                            if key[0] in {"risk", "risk_aliases", "icd_alias"} and key[1] == name:
+                                del cache[key]
 
     def warm_ui_caches(
         self,
@@ -456,47 +535,84 @@ class PRSCatalog:
         age_hours = (time.time() - stamp.stat().st_mtime) / 3600.0
         return age_hours >= _curation_max_age_hours()
 
-    @_serialized
-    def refresh_curation(self, force: bool = False) -> Path | None:
-        """Pull the published curation tables when due (or ``force``); return their directory.
+    def _check_curation_age(self) -> None:
+        """Check even on projection hits. Only a cold, synchronous caller may wait."""
+        if os.environ.get(CURATION_DIR_ENV, "").strip() or self._curation_refreshing:
+            return
+        last = self._curation_checked_at
+        age = _curation_max_age_hours()
+        if last is not None and (age == 0 or time.time() - last < age * 3600):
+            return
+        if last is None:
+            try:
+                asyncio.get_running_loop()
+            except RuntimeError:
+                self.refresh_curation()
+                return
+        self._start_curation_refresh(force=False, background=True)
 
-        A failed pull keeps the last good copy and is not retried until the max age has
-        passed again. With ``PRS_CURATION_DIR`` set nothing is pulled: the local build is
-        used as is. Returns None when no curation tables are available at all.
-        """
+    def refresh_curation(self, force: bool = False) -> Path | None:
+        """Refresh on demand. Concurrent readers keep the last published copy."""
+        if force:
+            self._check_replaced_files()
+        self._start_curation_refresh(force=force, background=False)
         directory = self.curation_dir
-        # Freshness is checked once per max-age period, so a long-running server picks up
-        # new curation without a restart (max age 0: once per catalog instance).
+        return directory if (directory / "score_annotations.parquet").exists() else None
+
+    def _start_curation_refresh(self, *, force: bool, background: bool) -> None:
+        if os.environ.get(CURATION_DIR_ENV, "").strip():
+            if force:
+                self._invalidate_derived(_SELECTORS | {"directions"})
+            return
         now = time.time()
-        max_age_hours = _curation_max_age_hours()
-        recheck = self._curation_checked_at is None or (
-            max_age_hours > 0 and now - self._curation_checked_at >= max_age_hours * 3600.0
-        )
-        if recheck:
+        age = _curation_max_age_hours()
+        with self._cache_lock:
+            last = self._curation_checked_at
+            if self._curation_refreshing or (
+                not force and last is not None and (age == 0 or now - last < age * 3600)
+            ):
+                return
+            self._curation_refreshing = True
             self._curation_checked_at = now
-        due = force or (recheck and self._curation_pull_due(directory))
-        if not os.environ.get(CURATION_DIR_ENV, "").strip() and due:
+        if background:
+            Thread(target=self._pull_curation, args=(force,), name="prs-curation", daemon=True).start()
+        else:
+            self._pull_curation(force)
+
+    def _pull_curation(self, force: bool) -> None:
+        directory = self.curation_dir
+        try:
+            if not force and not self._curation_pull_due(directory):
+                return
             directory.mkdir(parents=True, exist_ok=True)
             with start_action(action_type="prs_catalog:refresh_curation", directory=str(directory), force=force):
-                try:
-                    pull_curation_tables(directory)
-                except Exception as exc:  # offline / HF outage: the last good copy stays in use
-                    log_message(message_type="prs_catalog:curation_pull_failed", error=str(exc))
-                    logger.debug("Curation HF pull failed: %s", exc)
+                with TemporaryDirectory(dir=directory) as tmp:
+                    staging = Path(tmp)
+                    # Missing optional files keep their last published versions.
+                    for name in CURATION_FILES:
+                        if (directory / name).is_file():
+                            shutil.copy2(directory / name, staging / name)
+                    pull_curation_tables(staging)
+                    changes = _changed_files(staging, directory)
+                    for path in changes:
+                        if path.suffix == ".parquet":
+                            pl.read_parquet(path)
+                    with self._cache_lock:
+                        for path in changes:
+                            path.replace(directory / path.name)
+                        if changes:
+                            self._invalidate_derived(_SELECTORS | {"directions"})
                 (directory / _CURATION_PULL_STAMP).touch()
-            self._invalidate_derived()
-        elif force:
-            # A host may have replaced the local PRS_CURATION_DIR tables.
-            self._invalidate_derived()
-        if not (directory / "score_annotations.parquet").exists():
-            return None
-        return directory
+        except Exception as exc:
+            log_message(message_type="prs_catalog:curation_pull_failed", error=str(exc))
+            logger.debug("Curation HF pull failed: %s", exc)
+        finally:
+            with self._cache_lock:
+                self._curation_refreshing = False
 
     def _read_curation_table(self, name: str) -> pl.DataFrame | None:
-        directory = self.refresh_curation()
-        if directory is None:
-            return None
-        path = directory / name
+        self._check_curation_age()
+        path = self.curation_dir / name
         if not path.exists():
             return None
         try:
@@ -512,6 +628,7 @@ class PRSCatalog:
         ``no_direction`` rows from ``curation_review.parquet``. Empty when no curation
         is available, so every consumer degrades to "not curated".
         """
+        self._check_curation_age()
         return self._cached(("directions",), lambda: score_direction_table(
             self._read_curation_table("score_annotations.parquet"),
             self._read_curation_table("curation_review.parquet"),
@@ -544,21 +661,21 @@ class PRSCatalog:
         """``curation_manifest.json`` of the tables in use (empty when unavailable)."""
         import json
 
-        directory = self.refresh_curation()
-        path = directory / "curation_manifest.json" if directory is not None else None
-        if path is None or not path.exists():
+        self._check_curation_age()
+        path = self.curation_dir / "curation_manifest.json"
+        if not path.exists():
             return {}
         try:
             return json.loads(path.read_text())
         except (ValueError, OSError):
             return {}
 
-    def _load_catalog_flags(self) -> pl.LazyFrame | None:
+    def _load_catalog_flags(self, *, allow_network: bool = True) -> pl.LazyFrame | None:
         """Load catalog scoring flags (canary-collapse exclusions), pulling from HF on miss."""
         from just_prs.canary_audit import catalog_flags_path
 
         flags_path = catalog_flags_path(self._cache_dir)
-        if needs_pull(flags_path):
+        if allow_network and needs_pull(flags_path):
             try:
                 pull_catalog_scoring_flags(self.metadata_dir)
             except Exception as exc:
@@ -578,7 +695,7 @@ class PRSCatalog:
     def excluded_catalog_pgs_ids(self) -> list[str]:
         """PGS IDs flagged ``exclude_from_catalog`` (canary collapse, etc.)."""
         if not self._catalog_flags_loaded:
-            self._catalog_flags_lf = self._load_catalog_flags()
+            self._catalog_flags_lf = self._cached(("flags",), self._load_catalog_flags)
             self._catalog_flags_loaded = True
         if self._catalog_flags_lf is None:
             return []
@@ -599,6 +716,9 @@ class PRSCatalog:
         return self._rebuild_publications()
 
     def _load_all(self) -> None:
+        self._cached(("metadata",), self._load_metadata)
+
+    def _load_metadata(self) -> None:
         """Load cleaned LazyFrames, using the fallback chain:
         local cleaned parquet -> HF pull -> raw FTP + cleanup.
         """
@@ -646,7 +766,6 @@ class PRSCatalog:
         assert self._best_perf_lf is not None
         return self._best_perf_lf
 
-    @_serialized
     def build_cleaned_parquets(self, output_dir: Path | None = None) -> dict[str, Path]:
         """Run the full cleanup pipeline and persist 3 cleaned parquet files.
 
@@ -661,6 +780,9 @@ class PRSCatalog:
             Dict mapping table name to its output path.
         """
         dest = output_dir or self.metadata_dir
+        return self._cached(("rebuild", dest), lambda: self._rebuild_metadata(dest), retain=False)
+
+    def _rebuild_metadata(self, dest: Path) -> dict[str, Path]:
         dest.mkdir(parents=True, exist_ok=True)
         raw_dir = self.raw_metadata_dir
 
@@ -680,24 +802,23 @@ class PRSCatalog:
             dev_lf = clean_score_development_samples(dev_df)
 
             paths: dict[str, Path] = {}
-            for name, lf in [
-                ("scores", scores_lf),
-                ("performance", perf_lf),
-                ("best_performance", best_perf_lf),
-                ("publications", pub_lf),
-                (DEV_ANCESTRY_FILE.removesuffix(".parquet"), dev_lf),
-            ]:
-                p = dest / f"{name}.parquet"
-                lf.collect().write_parquet(p)
-                paths[name] = p
-
-            self._scores_lf = scores_lf
-            self._perf_lf = perf_lf
-            self._best_perf_lf = best_perf_lf
-            self._publications_lf = pub_lf
-            self._dev_ancestry_lf = dev_lf
-            self._quality_lf = self._load_quality_from_cache()
-            self._invalidate_derived()
+            with TemporaryDirectory(dir=dest) as tmp:
+                for name, lf in [
+                    ("scores", scores_lf), ("performance", perf_lf), ("best_performance", best_perf_lf),
+                    ("publications", pub_lf), (DEV_ANCESTRY_FILE.removesuffix(".parquet"), dev_lf),
+                ]:
+                    paths[name] = dest / f"{name}.parquet"
+                    lf.collect().write_parquet(Path(tmp) / paths[name].name)
+                with self._cache_lock:
+                    for path in paths.values():
+                        (Path(tmp) / path.name).replace(path)
+                    self._scores_lf = scores_lf
+                    self._perf_lf = perf_lf
+                    self._best_perf_lf = best_perf_lf
+                    self._publications_lf = pub_lf
+                    self._dev_ancestry_lf = dev_lf
+                    self._quality_lf = self._load_quality_from_cache()
+                    self._invalidate_derived(_CLEANED)
 
         return paths
 
@@ -736,7 +857,7 @@ class PRSCatalog:
         """Directory for reference distribution parquets."""
         return self._cache_dir / "percentiles"
 
-    def reference_distributions(self, panel: str = "1000g") -> pl.LazyFrame:
+    def reference_distributions(self, panel: str = "1000g", *, allow_network: bool = True) -> pl.LazyFrame:
         """Return a reference distribution LazyFrame for the given panel.
 
         Columns: pgs_id, superpopulation, mean, std, n, median, p5, p25, p75, p95.
@@ -761,7 +882,11 @@ class PRSCatalog:
                 self._ref_dist_source[panel] = "local_legacy_cache"
             else:
                 with start_action(action_type="prs_catalog:pull_reference_distributions", panel=panel):
-                    pulled = pull_reference_distributions(self.percentiles_dir, panel=panel)
+                    if not allow_network:
+                        raise FileNotFoundError(local)
+                    pulled = self._cached(
+                        ("pull_reference", panel), lambda: self._pull_reference(panel), retain=False,
+                    )
                     if pulled is None or not local.exists():
                         empty = pl.LazyFrame(
                             schema={
@@ -793,7 +918,13 @@ class PRSCatalog:
                 len(bad_ids),
                 local,
             )
-        excluded = self.excluded_catalog_pgs_ids()
+        if not allow_network and not self._catalog_flags_loaded:
+            from just_prs.canary_audit import excluded_pgs_ids
+
+            flags = self._load_catalog_flags(allow_network=False)
+            excluded = excluded_pgs_ids(flags.collect()) if flags is not None else []
+        else:
+            excluded = self.excluded_catalog_pgs_ids()
         if excluded:
             before = df["pgs_id"].n_unique()
             df = df.filter(~pl.col("pgs_id").is_in(excluded))
@@ -805,7 +936,8 @@ class PRSCatalog:
                     local,
                 )
         lf = df.lazy()
-        self._ref_dist_cache[panel] = lf
+        if allow_network:
+            self._ref_dist_cache[panel] = lf
         return lf
 
     def _reference_error_ids(self, panel: str, legacy_df: pl.DataFrame) -> set[str]:
@@ -852,39 +984,49 @@ class PRSCatalog:
         self._ref_dist_by_sex_cache[panel] = lf
         return lf
 
-    @_serialized
-    def _refresh_reference_distributions(self, panel: str = "1000g") -> None:
-        """Pull the latest reference distributions parquet from HF and reload cache.
+    def _refresh_reference_distributions(self, panel: str = "1000g", *, force: bool = False) -> None:
+        """Coalesce overlapping pulls and only retry a percentile miss once per panel."""
+        with self._cache_lock:
+            if panel in self._ref_dist_refresh_attempted and not force:
+                return
+            self._ref_dist_refresh_attempted.add(panel)
+        self._cached(("pull_reference", panel), lambda: self._pull_reference(panel), retain=False)
 
-        Called on-demand when percentile lookup misses for a score. The refresh is
-        guarded so we only attempt it once per panel per PRSCatalog instance.
-        """
-        if panel in self._ref_dist_refresh_attempted:
-            return
-
-        self._ref_dist_refresh_attempted.add(panel)
+    def _pull_reference(self, panel: str) -> Path | None:
+        directory = self.percentiles_dir
+        directory.mkdir(parents=True, exist_ok=True)
         with start_action(action_type="prs_catalog:refresh_reference_distributions", panel=panel):
-            pulled = pull_reference_distributions(self.percentiles_dir, panel=panel)
-            if pulled is not None:
-                self._ref_dist_cache.pop(panel, None)
-                self._ref_dist_by_sex_cache.pop(panel, None)
-                self._ref_dist_source[panel] = "hf_sync"
-                self._invalidate_derived()
+            with TemporaryDirectory(dir=directory) as tmp:
+                staging = Path(tmp)
+                if pull_reference_distributions(staging, panel=panel) is None:
+                    return None
+                changes = _changed_files(staging, directory)
+                affected = set()
+                if panel == "1000g":
+                    affected.add("ui_distributions")
+                    if any(path.name == "1000g_distribution_quality_issues.parquet" for path in changes):
+                        affected.update(_UI_GRIDS | {"ui_audit"})
+                with self._cache_lock:
+                    for path in changes:
+                        path.replace(directory / path.name)
+                    self._ref_dist_cache.pop(panel, None)
+                    self._ref_dist_by_sex_cache.pop(panel, None)
+                    self._ref_dist_source[panel] = "hf_sync"
+                    if affected:
+                        self._invalidate_derived(affected)
+                return directory / distributions_filename(panel)
 
-    @_serialized
     def refresh_reference_cache(self, panel: str = "1000g") -> None:
-        """Force-pull reference distributions and audit sidecars from HuggingFace."""
-        self._invalidate_derived()
-        self._chip_coverage_loaded = False
-        self._catalog_flags_loaded = False
-        self._ref_dist_refresh_attempted.discard(panel)
-        self._ref_dist_cache.pop(panel, None)
-        self._ref_dist_by_sex_cache.pop(panel, None)
-        self._refresh_reference_distributions(panel=panel)
+        """Force-pull this panel's distributions and audit sidecars."""
+        self._check_replaced_files()
+        self._refresh_reference_distributions(panel, force=True)
 
-    @_serialized
     def reload(self) -> None:
         """Force re-download of all metadata on next access."""
+        with self._cache_lock:
+            self._reset_metadata()
+
+    def _reset_metadata(self) -> None:
         self._scores_lf = None
         self._perf_lf = None
         self._best_perf_lf = None
@@ -930,6 +1072,7 @@ class PRSCatalog:
             include_excluded: When False (default), drop PGS IDs flagged
                           ``exclude_from_catalog`` (canary-collapse quarantine).
         """
+        self._check_curation_age()
         key = ("scores", genome_build, include_harmonized, include_excluded)
         return self._cached(key, lambda: self._build_scores_frame(
             genome_build, include_harmonized, include_excluded,
@@ -960,7 +1103,7 @@ class PRSCatalog:
             )
             lf = lf.join(quality_cols, on="pgs_id", how="left")
         if not self._chip_coverage_loaded:
-            self._chip_coverage_lf = self._load_chip_coverage()
+            self._chip_coverage_lf = self._cached(("chip",), self._load_chip_coverage)
             self._chip_coverage_loaded = True
         if self._chip_coverage_lf is not None:
             lf = lf.join(self._chip_coverage_lf, on="pgs_id", how="left")
@@ -1100,6 +1243,7 @@ class PRSCatalog:
         Catalog names plus, for curated scores, all terms of their concept from
         ``concept_search_terms.parquet``.
         """
+        self._check_curation_age()
         return self._cached(("search_terms",), self._build_search_terms).clone()
 
     def _build_search_terms(self) -> pl.DataFrame:
@@ -1121,6 +1265,7 @@ class PRSCatalog:
     def _search_text(self) -> pl.DataFrame:
         from just_prs.trait_search import score_search_text
 
+        self._check_curation_age()
         return self._cached(("search_text",), lambda: score_search_text(self.search_terms()))
 
     def score_info_row(
@@ -1420,6 +1565,7 @@ class PRSCatalog:
         not published yet) so callers fall back to the un-resolved behaviour.
         """
         from just_prs.hf import (
+    CURATION_FILES,
             pull_reference_allele_universe,
             reference_allele_universe_filename,
         )
@@ -2128,7 +2274,12 @@ class PRSCatalog:
 
     def _risk_table(self, name: str) -> TraitMetadataIndex:
         load = self.prevalence_table if name == "prevalence" else self.heritability_table
-        return self._cached(("risk", name), lambda: TraitMetadataIndex(load().collect()))
+        def build() -> TraitMetadataIndex:
+            path = self.metadata_dir / f"trait_{name}.parquet"
+            self._track_local_file(path)
+            return TraitMetadataIndex(load().collect())
+
+        return self._cached(("risk", name), build)
 
     def _publish_aliases(
         self, name: str, table: TraitMetadataIndex, enriched: pl.DataFrame,

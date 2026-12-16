@@ -3,19 +3,22 @@
 import asyncio
 import json
 import multiprocessing
+import os
 import pickle
 import sys
 from collections.abc import Callable
 from concurrent.futures import Future, ProcessPoolExecutor, ThreadPoolExecutor
 from copy import deepcopy
 from cProfile import Profile
+from functools import partial
 from pathlib import Path
-from threading import Barrier, Thread
+from threading import Barrier, Event, Thread, current_thread
 from types import FrameType
 
 import polars as pl
 import pytest
 
+import just_prs.prs_catalog as pc
 from just_prs.prs_catalog import PRSCatalog
 from prs_ui import mixin, state
 
@@ -400,6 +403,122 @@ def test_summary_in_worker_without_open_chart(catalog: CountingCatalog, empty: b
     assert visitor.selected_result_id == "PGS000000"
 
 
+def _summary(catalog: PRSCatalog) -> list[dict]:
+    results, _ = _render_inputs()
+    return mixin.build_trait_summary_rows(results[:1], catalog=catalog, view_mode="individual")[0]
+
+
+def _annotations(directory: Path, label: str) -> Path:
+    directory.mkdir(parents=True, exist_ok=True)
+    path = directory / "score_annotations.parquet"
+    pl.DataFrame({"pgs_id": ["PGS000000"], "concept_label": [label]}).write_parquet(path)
+    return path
+
+
+@pytest.mark.parametrize("source", ["reference", "curation"])
+def test_summary_during_download(catalog: CountingCatalog, monkeypatch: pytest.MonkeyPatch, source: str) -> None:
+    monkeypatch.delenv(pc.CURATION_DIR_ENV)
+    _annotations(catalog.curation_dir, "Before")
+    (catalog.curation_dir / ".pulled_at").touch()
+    mixin.warm_prs_ui_caches(catalog)
+    entered, release = Event(), Event()
+    calls = []
+
+    def download(directory: Path, **kwargs: object) -> Path | dict[str, Path]:
+        calls.append(directory)
+        entered.set()
+        release.wait(5)
+        if source == "curation":
+            return {"score_annotations.parquet": _annotations(directory, "After")}
+        path = directory / "1000g_distributions.parquet"
+        pl.DataFrame({"pgs_id": ["PGS000000"]}).write_parquet(path)
+        return path
+
+    if source == "curation":
+        monkeypatch.setattr(pc, "pull_curation_tables", download)
+        refresh = partial(catalog.refresh_curation, force=True)
+    else:
+        monkeypatch.setattr(pc, "pull_reference_distributions", download)
+        refresh = catalog._refresh_reference_distributions
+    with ThreadPoolExecutor(max_workers=3) as pool:
+        first = pool.submit(refresh)
+        try:
+            assert entered.wait(2)
+            second = pool.submit(refresh)
+            assert pool.submit(_summary, catalog).result(timeout=2)
+            assert catalog.score_directions()["concept_label"].item() == "Before"
+        finally:
+            release.set()
+        first.result()
+        second.result()
+    assert len(calls) == 1
+
+
+def test_percentile_miss_keeps_selectors_and_risk(catalog: CountingCatalog, monkeypatch: pytest.MonkeyPatch) -> None:
+    mixin.warm_prs_ui_caches(catalog)
+    _summary(catalog)
+    before = dict(catalog._derived)
+
+    def download(directory: Path, panel: str) -> Path:
+        path = directory / f"{panel}_distributions.parquet"
+        pl.DataFrame({"pgs_id": ["PGS000000"]}).write_parquet(path)
+        return path
+
+    monkeypatch.setattr(pc, "pull_reference_distributions", download)
+    catalog._refresh_reference_distributions()
+    for key, value in before.items():
+        assert catalog._derived[key] is value, key
+    assert catalog.builds == 2
+
+
+@pytest.mark.parametrize("reader", ["scores", "search", "directions", "ui"])
+def test_stale_curation_read_refreshes_once(
+    catalog: CountingCatalog, monkeypatch: pytest.MonkeyPatch, reader: str,
+) -> None:
+    monkeypatch.delenv(pc.CURATION_DIR_ENV)
+    monkeypatch.setenv(pc.CURATION_MAX_AGE_ENV, "24")
+    _annotations(catalog.curation_dir, "Before")
+    stamp = catalog.curation_dir / ".pulled_at"
+    stamp.touch()
+    mixin.warm_prs_ui_caches(catalog)
+    risk = catalog._derived[("risk", "prevalence")]
+    workers = []
+    entered, release = Event(), Event()
+
+    def pull(directory: Path) -> dict[str, Path]:
+        workers.append(current_thread())
+        entered.set()
+        release.wait(5)
+        return {"score_annotations.parquet": _annotations(directory, "After")}
+
+    monkeypatch.setattr(pc, "pull_curation_tables", pull)
+    catalog._curation_checked_at = 0
+    os.utime(stamp, (0, 0))
+
+    def read() -> str:
+        if reader == "directions":
+            frame = catalog.score_directions()
+        elif reader == "ui":
+            frame = mixin.compute_scores_grid_frame(catalog, "GRCh38", True)
+        elif reader == "search":
+            frame = catalog.search("height", "GRCh38").collect()
+        else:
+            frame = catalog.scores("GRCh38").collect()
+        return frame.filter(pl.col("pgs_id") == "PGS000000")["concept_label"].item()
+
+    try:
+        assert read() == "Before"
+        assert entered.wait(1)
+        assert read() == "Before"
+        assert workers != [current_thread()]
+    finally:
+        release.set()
+    workers[0].join(5)
+    assert read() == "After"
+    assert len(workers) == 1
+    assert catalog._derived[("risk", "prevalence")] is risk
+
+
 def _init_worker(catalog: PRSCatalog) -> None:
     mixin._catalog = catalog
     mixin.warm_prs_ui_caches()
@@ -428,3 +547,43 @@ def test_catalog_spawn_and_deepcopy(catalog: CountingCatalog) -> None:
             assert pool.submit(
                 mixin.build_trait_summary_rows, results, samples=samples, view_mode="individual", **kwargs,
             ).result() == summary
+
+
+def test_curation_zero_age_and_failed_refresh(catalog: CountingCatalog, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delenv(pc.CURATION_DIR_ENV)
+    monkeypatch.setenv(pc.CURATION_MAX_AGE_ENV, "0")
+    _annotations(catalog.curation_dir, "Published")
+    (catalog.curation_dir / ".pulled_at").touch()
+    attempts = []
+
+    def interrupted(directory: Path) -> None:
+        attempts.append(directory)
+        _annotations(directory, "Incomplete")
+        raise OSError("connection lost")
+
+    monkeypatch.setattr(pc, "pull_curation_tables", interrupted)
+    catalog.refresh_curation()
+    catalog._curation_checked_at = 0
+    for _ in range(2):
+        assert catalog.score_directions()["concept_label"].item() == "Published"
+    assert len(attempts) == 1
+
+
+def test_changed_audit_only_rebuilds_ui(catalog: CountingCatalog, monkeypatch: pytest.MonkeyPatch) -> None:
+    mixin.warm_prs_ui_caches(catalog)
+    previous = catalog._derived[("scores", "GRCh38", True, False)]
+
+    def pull(directory: Path, panel: str) -> Path:
+        path = directory / f"{panel}_distributions.parquet"
+        pl.DataFrame({"pgs_id": ["PGS000000"]}).write_parquet(path)
+        pl.DataFrame({"pgs_id": ["PGS000000"], "severity": ["WARN"], "issue": ["warning"]}).write_parquet(
+            directory / f"{panel}_distribution_quality_issues.parquet"
+        )
+        return path
+
+    monkeypatch.setattr(pc, "pull_reference_distributions", pull)
+    catalog.refresh_reference_cache()
+    assert ("ui_ready", "GRCh38", True) not in catalog._derived
+    frame = mixin.compute_scores_grid_frame(catalog, "GRCh38", True, "PGS000000")
+    assert frame["reference_audit_label"].item() == "Warnings"
+    assert catalog._derived[("scores", "GRCh38", True, False)] is previous

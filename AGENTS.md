@@ -142,7 +142,7 @@ running. A 301 GB dev cache and a disk-full server crash traced to five of them:
 
 **Invariants to preserve** (all three are asserted by `prs cache report`):
 
-1. `<cache>/scores` holds **parquet only**.
+1. `<cache>/scores` holds **parquet only**. On a miss, `ensure_scoring_file` takes a per-score and build file lock in `<cache>/.scores.locks`, rechecks the parquet and holds the lock through gzip cleanup.
 2. **No `data/` directory anywhere under the cache.** `hf_hub_download` replicates
    the repo layout under `local_dir` and offers no flat option (`subfolder` is
    merged into `filename`), so pulls must **move** the file to the flat name via
@@ -682,6 +682,7 @@ Override with the `PRS_CACHE_DIR` environment variable (or set it in `.env`).
 |---|---|
 | `<cache>/metadata/` | Cleaned parquets (auto-populated by `PRSCatalog`) |
 | `<cache>/metadata/raw/` | Raw FTP parquets cached by `PRSCatalog` |
+| `<cache>/.scores.locks/` | File locks shared by processes converting the same PGS ID and build. |
 | `<cache>/scores/` | Cached scoring files for PRS computation. **Parquet only** (spec-driven, zstd-9, embedded PGS header metadata): every `.txt.gz` is a transient download artifact, discarded as soon as its parquet is verified readable. Keeping both formats costs **124 GB measured** for a two-build catalog and buys ~7% of compression — the historical "~5.5 GB savings" estimate was wrong by ~20× and is why the deletion was left opt-in until a disk-full crash. Enforced by `ensure_scoring_file()` (runtime), `ftp._convert_and_discard_gz()` (bulk download, inline so peak disk stays bounded), and the `scoring_files_parquet` asset (legacy drain). `prs cache report` flags any surviving gz as an ERROR. |
 | `<cache>/normalized/` | Normalized VCF parquets (auto-populated by the web UI) |
 | `<cache>/reference_scores/{panel}/{pgs_id}/` | Per-ID reference panel scores (cached by `compute_reference_prs_batch`) |

@@ -11,7 +11,11 @@ import logging
 import math
 import os
 import time
+from collections.abc import Callable
+from functools import wraps
 from pathlib import Path
+from threading import RLock
+from typing import Concatenate, cast
 
 import polars as pl
 from eliot import log_message, start_action
@@ -171,6 +175,18 @@ def _performance_info_from_row(row: dict[str, object]) -> PerformanceInfo:
     )
 
 
+def _serialized[**P, T](
+    method: Callable[Concatenate["PRSCatalog", P], T],
+) -> Callable[Concatenate["PRSCatalog", P], T]:
+    """Serialize writers with cache construction, including nested refreshes."""
+    @wraps(method)
+    def locked(self: "PRSCatalog", /, *args: P.args, **kwargs: P.kwargs) -> T:
+        with self._cache_lock:
+            return method(self, *args, **kwargs)
+
+    return locked
+
+
 class PRSCatalog:
     """High-level interface for PGS Catalog data, PRS computation, and percentile estimation.
 
@@ -185,6 +201,8 @@ class PRSCatalog:
 
     def __init__(self, cache_dir: Path | None = None) -> None:
         self._cache_dir = cache_dir or resolve_cache_dir()
+        self._cache_lock = RLock()
+        self._derived: dict[tuple[object, ...], object] = {}
         self._scores_lf: pl.LazyFrame | None = None
         self._perf_lf: pl.LazyFrame | None = None
         self._best_perf_lf: pl.LazyFrame | None = None
@@ -193,10 +211,7 @@ class PRSCatalog:
         self._quality_lf: pl.LazyFrame | None = None
         self._chip_coverage_lf: pl.LazyFrame | None = None
         self._chip_coverage_loaded = False
-        self._score_directions_df: pl.DataFrame | None = None
-        self._score_directions_loaded = False
         self._curation_checked_at: float | None = None
-        self._search_terms_df: pl.DataFrame | None = None
         self._catalog_flags_lf: pl.LazyFrame | None = None
         self._catalog_flags_loaded = False
         self._prevalence_lf: pl.LazyFrame | None = None
@@ -205,6 +220,34 @@ class PRSCatalog:
         self._ref_dist_by_sex_cache: dict[str, pl.LazyFrame | None] = {}
         self._ref_dist_refresh_attempted: set[str] = set()
         self._ref_dist_source: dict[str, str] = {}
+
+    def _cached[T](self, key: tuple[object, ...], build: Callable[[], T]) -> T:
+        """Share immutable snapshots, including UI projections, for this catalog only."""
+        cache = self._derived
+        if key in cache:
+            return cast(T, cache[key])
+        with self._cache_lock:
+            if key not in self._derived:
+                value = build()
+                # A nested curation refresh can replace the whole dictionary.
+                self._derived[key] = value
+            return cast(T, self._derived[key])
+
+    def _invalidate_derived(self) -> None:
+        """Called under the writer lock. Readers can finish on the previous snapshot."""
+        self._derived = {}
+
+    def warm_ui_caches(
+        self,
+        genome_builds: tuple[str, ...] = ("GRCh38",),
+        include_harmonized: tuple[bool, ...] = (True, False),
+    ) -> None:
+        """Materialize shared selector data in a worker before serving visitors."""
+        self.score_directions()
+        self._search_text()
+        for build in genome_builds:
+            for harmonized in include_harmonized:
+                self.scores(build, harmonized)
 
     @property
     def cache_dir(self) -> Path:
@@ -391,6 +434,7 @@ class PRSCatalog:
         age_hours = (time.time() - stamp.stat().st_mtime) / 3600.0
         return age_hours >= _curation_max_age_hours()
 
+    @_serialized
     def refresh_curation(self, force: bool = False) -> Path | None:
         """Pull the published curation tables when due (or ``force``); return their directory.
 
@@ -418,9 +462,10 @@ class PRSCatalog:
                     log_message(message_type="prs_catalog:curation_pull_failed", error=str(exc))
                     logger.debug("Curation HF pull failed: %s", exc)
                 (directory / _CURATION_PULL_STAMP).touch()
-            self._score_directions_df = None
-            self._score_directions_loaded = False
-            self._search_terms_df = None
+            self._invalidate_derived()
+        elif force:
+            # A host may have replaced the local PRS_CURATION_DIR tables.
+            self._invalidate_derived()
         if not (directory / "score_annotations.parquet").exists():
             return None
         return directory
@@ -445,14 +490,10 @@ class PRSCatalog:
         ``no_direction`` rows from ``curation_review.parquet``. Empty when no curation
         is available, so every consumer degrades to "not curated".
         """
-        if not self._score_directions_loaded:
-            self._score_directions_df = score_direction_table(
-                self._read_curation_table("score_annotations.parquet"),
-                self._read_curation_table("curation_review.parquet"),
-            )
-            self._score_directions_loaded = True
-        assert self._score_directions_df is not None
-        return self._score_directions_df
+        return self._cached(("directions",), lambda: score_direction_table(
+            self._read_curation_table("score_annotations.parquet"),
+            self._read_curation_table("curation_review.parquet"),
+        )).clone()
 
     def score_direction(self, pgs_id: str) -> dict[str, object] | None:
         """Curated direction of one score, or None when it is not curated."""
@@ -583,6 +624,7 @@ class PRSCatalog:
         assert self._best_perf_lf is not None
         return self._best_perf_lf
 
+    @_serialized
     def build_cleaned_parquets(self, output_dir: Path | None = None) -> dict[str, Path]:
         """Run the full cleanup pipeline and persist 3 cleaned parquet files.
 
@@ -632,6 +674,8 @@ class PRSCatalog:
             self._best_perf_lf = best_perf_lf
             self._publications_lf = pub_lf
             self._dev_ancestry_lf = dev_lf
+            self._quality_lf = self._load_quality_from_cache()
+            self._invalidate_derived()
 
         return paths
 
@@ -786,6 +830,7 @@ class PRSCatalog:
         self._ref_dist_by_sex_cache[panel] = lf
         return lf
 
+    @_serialized
     def _refresh_reference_distributions(self, panel: str = "1000g") -> None:
         """Pull the latest reference distributions parquet from HF and reload cache.
 
@@ -802,14 +847,20 @@ class PRSCatalog:
                 self._ref_dist_cache.pop(panel, None)
                 self._ref_dist_by_sex_cache.pop(panel, None)
                 self._ref_dist_source[panel] = "hf_sync"
+                self._invalidate_derived()
 
+    @_serialized
     def refresh_reference_cache(self, panel: str = "1000g") -> None:
         """Force-pull reference distributions and audit sidecars from HuggingFace."""
+        self._invalidate_derived()
+        self._chip_coverage_loaded = False
+        self._catalog_flags_loaded = False
         self._ref_dist_refresh_attempted.discard(panel)
         self._ref_dist_cache.pop(panel, None)
         self._ref_dist_by_sex_cache.pop(panel, None)
         self._refresh_reference_distributions(panel=panel)
 
+    @_serialized
     def reload(self) -> None:
         """Force re-download of all metadata on next access."""
         self._scores_lf = None
@@ -824,10 +875,12 @@ class PRSCatalog:
         self._catalog_flags_loaded = False
         self._chip_coverage_lf = None
         self._chip_coverage_loaded = False
-        self._score_directions_df = None
-        self._score_directions_loaded = False
         self._curation_checked_at = None
-        self._search_terms_df = None
+        self._quality_lf = None
+        self._dev_ancestry_lf = None
+        self._prevalence_lf = None
+        self._heritability_lf = None
+        self._invalidate_derived()
         for p in self.metadata_dir.glob("*.parquet"):
             p.unlink()
         raw_dir = self.raw_metadata_dir
@@ -857,6 +910,14 @@ class PRSCatalog:
             include_excluded: When False (default), drop PGS IDs flagged
                           ``exclude_from_catalog`` (canary-collapse quarantine).
         """
+        key = ("scores", genome_build, include_harmonized, include_excluded)
+        return self._cached(key, lambda: self._build_scores_frame(
+            genome_build, include_harmonized, include_excluded,
+        )).lazy()
+
+    def _build_scores_frame(
+        self, genome_build: str | None, include_harmonized: bool, include_excluded: bool,
+    ) -> pl.DataFrame:
         lf = self._ensure_scores()
         if genome_build is not None:
             native_filter = pl.col("genome_build").eq(genome_build)
@@ -894,7 +955,7 @@ class PRSCatalog:
             excluded = self.excluded_catalog_pgs_ids()
             if excluded:
                 lf = lf.filter(~pl.col("pgs_id").is_in(excluded))
-        return lf
+        return lf.collect()
 
     def performance(self, pgs_id: str | None = None) -> pl.LazyFrame:
         """Return cleaned performance metrics LazyFrame.
@@ -1009,24 +1070,28 @@ class PRSCatalog:
         Catalog names plus, for curated scores, all terms of their concept from
         ``concept_search_terms.parquet``.
         """
-        if self._search_terms_df is None:
-            from just_prs.trait_search import score_search_terms
+        return self._cached(("search_terms",), self._build_search_terms).clone()
 
-            scores = (
-                self._ensure_scores()
-                .select("pgs_id", "name", "trait_reported", "trait_efo", "trait_efo_id")
-                .collect()
-            )
-            concept_terms = self.curation_tables().get("search_terms")
-            score_concepts = self.score_directions().filter(pl.col("cluster").is_not_null()).select("pgs_id", "cluster")
-            self._search_terms_df = score_search_terms(scores, concept_terms, score_concepts)
-        return self._search_terms_df
+    def _build_search_terms(self) -> pl.DataFrame:
+        from just_prs.trait_search import score_search_terms
+
+        scores = self._ensure_scores().select(
+            "pgs_id", "name", "trait_reported", "trait_efo", "trait_efo_id",
+        ).collect()
+        concept_terms = self._read_curation_table("concept_search_terms.parquet")
+        score_concepts = self.score_directions().filter(pl.col("cluster").is_not_null()).select("pgs_id", "cluster")
+        return score_search_terms(scores, concept_terms, score_concepts)
 
     def search_pgs_ids(self, query: str) -> set[str]:
         """PGS IDs whose names (catalog + curated concept terms) contain every word of ``query``."""
-        from just_prs.trait_search import matching_pgs_ids
+        from just_prs.trait_search import match_search_text
 
-        return matching_pgs_ids(self.search_terms(), query)
+        return match_search_text(self._search_text(), query)
+
+    def _search_text(self) -> pl.DataFrame:
+        from just_prs.trait_search import score_search_text
+
+        return self._cached(("search_text",), lambda: score_search_text(self.search_terms()))
 
     def score_info_row(
         self, pgs_id: str, genome_build: str | None = None

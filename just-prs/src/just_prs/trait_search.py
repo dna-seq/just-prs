@@ -69,12 +69,21 @@ def query_tokens(query: str) -> list[str]:
     return _TOKEN_RE.findall(query.lower())
 
 
+def score_search_text(terms: pl.DataFrame) -> pl.DataFrame:
+    """One searchable string per score, independent of the visitor's query."""
+    return terms.group_by("pgs_id").agg(pl.col("term").str.join(" ").str.to_lowercase().alias("text"))
+
+
 def matching_pgs_ids(terms: pl.DataFrame, query: str) -> set[str]:
     """PGS IDs whose combined names contain every word of ``query`` (empty query → none)."""
+    return match_search_text(score_search_text(terms), query)
+
+
+def match_search_text(text: pl.DataFrame, query: str) -> set[str]:
+    """Match tokens against precomputed score text."""
     tokens = query_tokens(query)
     if not tokens:
         return set()
-    text = terms.group_by("pgs_id").agg(pl.col("term").str.join(" ").str.to_lowercase().alias("text"))
     condition = pl.all_horizontal([pl.col("text").str.contains(token, literal=True) for token in tokens])
     return set(text.filter(condition)["pgs_id"])
 

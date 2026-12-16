@@ -6,6 +6,7 @@ subclasses** so that consumer apps can ``from prs_ui.mixin import
 PRSComputeStateMixin`` without registering demo-app states.
 """
 
+import asyncio
 import csv
 import io
 import json
@@ -44,6 +45,7 @@ from just_prs.score_direction import (
     legacy_percentile_tone,
 )
 from just_prs.scoring import resolve_cache_dir
+from just_prs.trait_search import group_aliases
 from just_prs.trait_summary import (
     NO_MAPPED_H2,
     detect_trait_outliers,
@@ -459,7 +461,8 @@ def _enrich_scores_for_grid(lf: pl.LazyFrame, catalog: PRSCatalog) -> pl.LazyFra
             .alias("score_source"),
         )
 
-    lf = lf.join(_reference_audit_grid_frame(catalog), on="pgs_id", how="left")
+    audit = catalog._cached(("ui_audit",), lambda: _reference_audit_grid_frame(catalog).collect())
+    lf = lf.join(audit.lazy(), on="pgs_id", how="left")
     lf = lf.with_columns([
         pl.col("reference_audit_label").fill_null("OK"),
         pl.col("reference_audit_detail").fill_null(""),
@@ -502,6 +505,117 @@ def _enrich_scores_for_grid(lf: pl.LazyFrame, catalog: PRSCatalog) -> pl.LazyFra
         for name, value in publication_defaults.items()
     ])
     return lf
+
+
+def compute_scores_grid_frame(
+    catalog: PRSCatalog, genome_build: str, include_harmonized: bool, query: str = "",
+) -> pl.DataFrame:
+    """Filter a shared materialized grid without caching arbitrary visitor queries."""
+    frame = catalog._cached(
+        ("ui_scores", genome_build, include_harmonized),
+        lambda: _enrich_scores_for_grid(catalog.scores(genome_build, include_harmonized), catalog).collect(),
+    )
+    if not query.strip():
+        return frame.clone()
+    ids = catalog.search(query, genome_build, include_harmonized).select("pgs_id").collect()["pgs_id"]
+    return frame.filter(pl.col("pgs_id").is_in(ids.implode()))
+
+
+def _build_trait_groups(
+    catalog: PRSCatalog, genome_build: str, include_harmonized: bool, group_by: str,
+) -> pl.DataFrame:
+    df = compute_scores_grid_frame(catalog, genome_build, include_harmonized).with_columns(
+        trait_group_label_expr(group_by),
+    )
+    grouped = df.group_by("trait").agg(
+        pl.col("pgs_id").count().alias("n_models"),
+        (pl.col("curation_status") == "resolved").sum().cast(pl.Int64).alias("n_curated"),
+        pl.col("pgs_id").alias("_pgs_list"),
+        pl.col("trait_efo_id").first().alias("trait_efo_id"),
+        pl.col("n_variants").mean().cast(pl.Int64).alias("avg_variants"),
+        pl.col("n_variants").min().alias("min_variants"),
+        pl.col("n_variants").max().alias("max_variants"),
+        (pl.col("quality_label") == "High").sum().cast(pl.Int64).alias("n_high"),
+        (pl.col("quality_label") == "Normal").sum().cast(pl.Int64).alias("n_normal"),
+        (pl.col("quality_label") == "Moderate").sum().cast(pl.Int64).alias("n_moderate"),
+        (pl.col("quality_label") == "Low").sum().cast(pl.Int64).alias("n_low"),
+    ).sort("n_models", descending=True)
+
+    aliases = group_aliases(catalog.search_terms(), df.select("pgs_id", "trait"))
+    result = (
+        grouped.with_columns(
+            pl.col("_pgs_list").list.join(", ").alias("pgs_ids"),
+        )
+        .drop("_pgs_list")
+        .join(aliases, on="trait", how="left")
+        .with_columns(pl.col("also_known_as").fill_null(""))
+    )
+
+    for col in ("n_high", "n_normal", "n_moderate", "n_low"):
+        result = result.with_columns(
+            pl.when(pl.col(col) == 0).then(None).otherwise(pl.col(col)).alias(col),
+        )
+
+    result = result.select(
+        "trait", "also_known_as", "n_models", "n_curated", "n_high", "n_normal", "n_moderate", "n_low",
+        "avg_variants", "min_variants", "max_variants",
+        "pgs_ids", "trait_efo_id",
+    )
+
+    return result
+
+
+def trait_group_frame(
+    catalog: PRSCatalog, genome_build: str, include_harmonized: bool, group_by: str, query: str = "",
+) -> pl.DataFrame:
+    """Keep the whole group when its label or any member score matches."""
+    mode = normalize_trait_group_by(group_by)
+    groups = catalog._cached(
+        ("ui_traits", genome_build, include_harmonized, mode),
+        lambda: _build_trait_groups(catalog, genome_build, include_harmonized, mode),
+    )
+    term = query.strip()
+    if not term:
+        return groups.clone()
+    ids = catalog.search(term, genome_build, include_harmonized).select("pgs_id").collect()["pgs_id"]
+    return groups.filter(
+        pl.col("trait").str.to_lowercase().str.contains(term.lower(), literal=True)
+        | pl.col("pgs_ids").str.split(", ").list.eval(pl.element().is_in(ids.implode())).list.any()
+    )
+
+
+def _needs_selector_warmup(catalog: PRSCatalog, build: str, harmonized: bool) -> bool:
+    """Defer a cold Reflex event. Plain synchronous callers can build directly."""
+    if ("ui_ready", build, harmonized) in catalog._derived:
+        return False
+    try:
+        asyncio.get_running_loop()
+    except RuntimeError:
+        return False
+    return True
+
+
+def warm_prs_ui_caches(
+    catalog: PRSCatalog | None = None,
+    genome_builds: tuple[str, ...] = ("GRCh38",),
+    include_harmonized: tuple[bool, ...] = (True, False),
+) -> None:
+    """Prepare both selector grids in a worker, independent of Reflex state."""
+    if catalog is None:
+        catalog = _catalog
+    catalog.warm_ui_caches(genome_builds, include_harmonized)
+    for build in genome_builds:
+        for harmonized in include_harmonized:
+            catalog._cached(
+                ("ui_ready", build, harmonized),
+                lambda: _warm_selector_pair(catalog, build, harmonized),
+            )
+
+
+def _warm_selector_pair(catalog: PRSCatalog, build: str, harmonized: bool) -> None:
+    catalog._search_text()
+    for mode in TRAIT_GROUP_BY_VALUES:
+        trait_group_frame(catalog, build, harmonized, mode)
 
 
 def _enriched_to_row_dict(enriched: Any) -> dict[str, Any]:
@@ -1804,6 +1918,7 @@ class PRSComputeStateMixin(rx.State, mixin=True):
 
     _scores_initialized: bool = False
     _compute_scores_lf: pl.LazyFrame | None = None
+    _grid_score_ids: list[str] = []
     _prs_genotypes_lf: pl.LazyFrame | None = None
 
     @rx.var
@@ -4153,45 +4268,44 @@ class PRSComputeStateMixin(rx.State, mixin=True):
         if self.compute_scores_loaded:
             yield from self.load_compute_scores()
 
+    async def prepare_prs_selectors(self, action: str, query: str = "") -> Any:
+        """Wait off the event loop if a visitor arrives before warm-up finishes."""
+        await asyncio.get_running_loop().run_in_executor(
+            None, warm_prs_ui_caches, _catalog, (self.genome_build,), (self.include_harmonized,),
+        )
+        if action == "traits":
+            yield type(self).load_traits()
+        elif action == "preselect":
+            yield type(self).filter_and_select_scores_by_query(query)
+        else:
+            yield type(self).load_compute_scores()
+
     def load_compute_scores(self) -> Any:
         """Load cleaned scores into the compute grid, filtered by genome build."""
         self.status_message = "Loading scores for selection..."  # type: ignore[attr-defined]
         yield
-        query = self.prs_catalog_query.strip()
-        if query:
-            lf = _catalog.search(
-                query,
-                genome_build=self.genome_build,  # type: ignore[attr-defined]
-                include_harmonized=self.include_harmonized,
-            )
-        else:
-            lf = _catalog.scores(
-                genome_build=self.genome_build,  # type: ignore[attr-defined]
-                include_harmonized=self.include_harmonized,
-            )
-        lf = _enrich_scores_for_grid(lf, _catalog)
-        self._compute_scores_lf = lf
-        self.compute_scores_loaded = True
+        if _needs_selector_warmup(_catalog, self.genome_build, self.include_harmonized):
+            yield type(self).prepare_prs_selectors("scores")
+            return
+        frame = compute_scores_grid_frame(_catalog, self.genome_build, self.include_harmonized, self.prs_catalog_query)
         self.selected_pgs_ids = []
-        yield from self.set_lazyframe(  # type: ignore[attr-defined]
-            lf,
+        yield from self._load_score_frame(frame)
+        total = frame.height
+        harmonized = frame["is_harmonized"].sum()
+        self.status_message = f"Loaded {total} scores for {self.genome_build}"
+        if harmonized:
+            self.status_message += f" ({total - harmonized} native, {harmonized} harmonized)"
+
+    def _load_score_frame(self, frame: pl.DataFrame) -> Any:
+        self._compute_scores_lf = frame.lazy()
+        self._grid_score_ids = frame["pgs_id"].to_list()
+        self.compute_scores_loaded = True
+        yield from self.set_lazyframe(
+            self._compute_scores_lf,
             chunk_size=500,
             eager_value_options_row_limit=0,
             column_overrides=_compute_score_column_overrides(),
         )
-        total = lf.select(pl.len()).collect().item()
-        if "is_harmonized" in lf.collect_schema().names():
-            native_count = lf.filter(~pl.col("is_harmonized")).select(pl.len()).collect().item()
-            harmonized_count = total - native_count
-            if harmonized_count > 0:
-                self.status_message = (  # type: ignore[attr-defined]
-                    f"Loaded {total} scores for {self.genome_build}"  # type: ignore[attr-defined]
-                    f" ({native_count} native, {harmonized_count} harmonized)"
-                )
-            else:
-                self.status_message = f"Loaded {total} scores for {self.genome_build}"  # type: ignore[attr-defined]
-        else:
-            self.status_message = f"Loaded {total} scores for {self.genome_build}"  # type: ignore[attr-defined]
 
     def apply_prs_catalog_query(self) -> Any:
         """Filter the PRS selector using the catalog-wide text search."""
@@ -4281,7 +4395,9 @@ class PRSComputeStateMixin(rx.State, mixin=True):
             cache = _get_cache(self._lf_grid_cache_id) if self._lf_grid_cache_id else None  # type: ignore[attr-defined]
             schema = cache.schema if cache else None
             lf = apply_filter_model(lf, self._lf_grid_filter, schema)  # type: ignore[attr-defined]
-        ids = lf.select("pgs_id").collect()["pgs_id"].to_list()
+            ids = lf.select("pgs_id").collect()["pgs_id"].to_list()
+        else:
+            ids = self._grid_score_ids
         merged = list(dict.fromkeys([*self.selected_pgs_ids, *(str(i) for i in ids)]))
         added = len(merged) - len(self.selected_pgs_ids)
         self.selected_pgs_ids = merged
@@ -4302,15 +4418,8 @@ class PRSComputeStateMixin(rx.State, mixin=True):
         if not term:
             self.deselect_all_scores()
             return
-        ids = (
-            _catalog.search(term, genome_build=self.genome_build, include_harmonized=self.include_harmonized)  # type: ignore[attr-defined]
-            .select("pgs_id")
-            .unique()
-            .sort("pgs_id")
-            .collect()["pgs_id"]
-            .to_list()
-        )
-        self.selected_pgs_ids = [str(pgs_id) for pgs_id in ids]
+        frame = compute_scores_grid_frame(_catalog, self.genome_build, self.include_harmonized, term)
+        self.selected_pgs_ids = sorted(set(frame["pgs_id"]))
         self._sync_loaded_grid_selection(self.selected_pgs_ids)
         self.status_message = (
             f"Preselected {len(self.selected_pgs_ids)} score(s) matching '{term}' "
@@ -4324,25 +4433,12 @@ class PRSComputeStateMixin(rx.State, mixin=True):
             self.deselect_all_scores()
             return
 
-        lf = _catalog.search(term, genome_build=self.genome_build, include_harmonized=self.include_harmonized)  # type: ignore[attr-defined]
-        lf = _enrich_scores_for_grid(lf, _catalog)
-        self._compute_scores_lf = lf
-        self.compute_scores_loaded = True
-        yield from self.set_lazyframe(  # type: ignore[attr-defined]
-            lf,
-            chunk_size=500,
-            eager_value_options_row_limit=0,
-            column_overrides=_compute_score_column_overrides(),
-        )
-
-        ids = (
-            lf.select("pgs_id")
-            .unique()
-            .sort("pgs_id")
-            .collect()["pgs_id"]
-            .to_list()
-        )
-        self.selected_pgs_ids = [str(pgs_id) for pgs_id in ids]
+        if _needs_selector_warmup(_catalog, self.genome_build, self.include_harmonized):
+            yield type(self).prepare_prs_selectors("preselect", term)
+            return
+        frame = compute_scores_grid_frame(_catalog, self.genome_build, self.include_harmonized, term)
+        yield from self._load_score_frame(frame)
+        self.selected_pgs_ids = sorted(set(frame["pgs_id"]))
         self._sync_loaded_grid_selection(self.selected_pgs_ids)
         self.status_message = (
             f"Filtered and preselected {len(self.selected_pgs_ids)} score(s) "

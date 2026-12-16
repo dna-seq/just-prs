@@ -481,7 +481,7 @@ HF_ANCESTRY_PREFIX = "data/ancestry"
 def ancestry_model_basenames(panel: str, build: str) -> list[str]:
     """The 3 artifact basenames for a (panel, build) ancestry model.
 
-    Mirrors ``just_prs.ancestry.artifact_paths`` naming (kept in sync here to avoid a
+    Mirrors ``just_prs.ancestry_adapter.panel_paths`` naming (kept in sync here to avoid a
     circular import). sites parquet, reference-PC parquet, and the meta JSON.
     """
     stem = f"ancestry_model_{panel}_{build}"
@@ -501,7 +501,7 @@ def push_ancestry_model(
     (``data/reference/``), as build-time-precomputed reference data.
 
     Uploads the small sites/refpcs parquets + meta JSON built by
-    ``just_prs.ancestry.build_ancestry_model`` (the reference genomes never ship).
+    ``just_vcf.ancestry.build_pca_panel`` (the reference genomes never ship).
     """
     resolved_token = _resolve_token(token)
     with start_action(

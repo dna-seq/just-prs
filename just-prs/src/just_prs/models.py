@@ -639,7 +639,7 @@ class PRSBatchResult(BaseModel):
 class AncestryInference(BaseModel):
     """Inferred genetic ancestry of a single sample (Level-1 super-population call).
 
-    Produced by ``PRSCatalog.infer_ancestry()`` / ``just_prs.ancestry.infer_ancestry``.
+    Produced by ``PRSCatalog.infer_ancestry()`` / ``just_prs.ancestry_adapter.infer_ancestry``.
     ``probabilities`` are classifier posteriors (NOT genome-fraction admixture);
     ``mixture`` is the forward-compatible admixture-fraction field, left None at
     Level 1 and populated later by a proportions estimator (e.g. the Prive reference).
@@ -722,12 +722,10 @@ class SampleAncestry(BaseModel):
 
 
 class AncestryConsensus(BaseModel):
-    """Bayesian consensus super-population fused across panels and methods.
+    """Continental support pooled by just-vcf across overlapping panels.
 
-    Combines the per-panel KNN posteriors and PCA-NNLS mixtures (1000G + HGDP+1kGP)
-    into one posterior over the canonical 5 super-populations via a Laplace-smoothed
-    product-of-experts. Agreement across methods sharpens the posterior; disagreement
-    flattens it. ``per_panel`` keeps the underlying single-panel inferences.
+    Methods retain the individual readings for display. Their count is
+    distinct from the number of independent witnesses.
     """
 
     consensus_superpopulation: str = Field(

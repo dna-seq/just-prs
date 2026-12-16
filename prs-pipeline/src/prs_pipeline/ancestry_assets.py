@@ -6,7 +6,7 @@
 
 plink2 is **build-time only** (QC + LD-pruning). The published artifact is small
 (pruned-site loadings + reference PC scores + meta); runtime projection is pure-Python
-(``just_prs.ancestry``), so no plink2 is needed after this pipeline runs.
+(``just_prs.ancestry_adapter``), so no plink2 is needed after this pipeline runs.
 
 Build approach (avoids variant-ID / psam-column pitfalls): plink2 QC + ``--indep-pairwise``
 then ``--make-pgen`` writes a small pruned panel, which we read back via the existing
@@ -26,7 +26,7 @@ import polars as pl
 from dagster import AssetDep, AssetExecutionContext, Output, SourceAsset, asset
 from eliot import start_action
 
-from just_prs.ancestry import artifact_paths, build_ancestry_model
+from just_prs.ancestry_adapter import build_pca_panel, panel_paths
 from just_prs.hf import push_ancestry_model
 from just_prs.reference import (
     REFERENCE_PANELS,
@@ -185,11 +185,10 @@ def _build_one(panel: str, build: str, cache_dir: Path, plink2: str, model_dir: 
             "population": [lab.get(i, ("NR", "NR"))[1] for i in iids],
         })
 
-        info = build_ancestry_model(
-            genos, sites, labels, panel=panel, build=build, model_dir=model_dir
+        result = build_pca_panel(
+            genos, sites, labels, panel=panel, assembly=build, panel_dir=model_dir
         )
-        info.update({"panel": panel, "build": build})
-        return info
+        return json.loads(result.meta_path.read_text(encoding="utf-8"))
 
 
 pgsc_reference_panel = SourceAsset(
@@ -275,7 +274,7 @@ def hf_ancestry_model(
     ok: list[dict] = []
     for panel in panels:
         for build in builds:
-            paths = artifact_paths(model_dir, panel, build)
+            paths = panel_paths(model_dir, panel, build)
             if not all(p.exists() for p in paths.values()):
                 continue
             meta = json.loads(paths["meta"].read_text())

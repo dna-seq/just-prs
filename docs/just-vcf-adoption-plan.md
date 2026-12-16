@@ -1,6 +1,6 @@
 # Adopting just-vcf as the genotype backend
 
-**Status (2026-12-16): Phase 1 implemented.** Branch `build/just-vcf`. Pin: `just-vcf[ancestry]>=0.1.0` from PyPI.
+**Status (2026-12-16): Phases 1 and 2 implemented.** Branch `build/just-vcf`. Pin: `just-vcf[ancestry]>=0.1.0` from PyPI.
 
 winternewt, 2026-12-16: "see just-dna-lite just-vcf branch and do same. Adopt as backend, retire our superseeded
 code, suggest our code for adoption if you see it as belonging there"; and "Yes, ancestry moves there".
@@ -52,7 +52,7 @@ Behaviour to pin, each with a test that fails on a plain swap:
 
 The old multi-sample scan failed looking for a top-level GT. just-vcf now gives an explicit `sample=` selection error.
 
-## Phase 2: ancestry
+## Phase 2: ancestry (done)
 
 Decided: it moves. just-vcf's `ancestry` is our package ported and extended (a jackknife standard error on each
 estimate; its consensus counts one panel's methods as one witness, where ours multiplies them as if independent).
@@ -109,4 +109,10 @@ Filed in its `docs/FEEDBACK.md` once each is checked against 0.1.0:
 
 ## Parity, measured
 
-Pending: `scripts/vcf_reader_parity.py` on anton and livia.
+`scripts/vcf_reader_parity.py ours` and `compare` against the existing old parquets found
+4,661,444 shared rows for Anton and 5,043,861 for Livia. Both had zero differing keys,
+zero unmatched sites and no differences in GT, DP, quality, identifiers, filters, end or
+genotype tokens. Stripping the remaining `chr` prefix on non-primary contigs accounted for
+17,039 rows in Livia's direct loader comparison. PGS001108 matched 18,383 sites for Anton
+and 18,631 for Livia on both readers. DuckDB scores differed by less than 1e-12.
+See [ancestry results](sample-ancestry-methodology.md) for the panel comparison.

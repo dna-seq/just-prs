@@ -1366,7 +1366,7 @@ def ancestry_infer(
     if mode == "prive":
         pr = catalog.infer_ancestry_prive(vcf_path, sample_build=build)
         if pr is None:
-            console.print("[yellow]Privé reference not built locally (see just_prs.ancestry.prive.build_prive_reference).[/yellow]")
+            console.print("[yellow]Privé reference not built locally (see just_vcf.ancestry.build_prive_reference).[/yellow]")
             raise typer.Exit(code=1)
         console.print(f"[bold]Privé continental:[/bold] {_fmt_dist(pr['continental'])}  "
                       f"({pr['n_variants_used']:,} variants)")
@@ -1388,7 +1388,7 @@ def ancestry_infer(
             console.print(f"[bold]Privé (21-group → continental):[/bold] {_fmt_dist(prive_m['distribution'])}")
     color = "green" if con.confidence >= 0.8 else "yellow"
     console.print(f"[bold {color}]Consensus:[/bold {color}] {con.consensus_superpopulation}  "
-                  f"(posterior {con.confidence:.2f}, fused {len(con.methods)} methods across {len(con.per_panel)} panels)")
+                  f"(support {con.confidence:.2f}, pooled {len(con.methods)} methods across {len(con.per_panel)} panels)")
     console.print(f"    {_fmt_dist(con.posterior)}")
 
 

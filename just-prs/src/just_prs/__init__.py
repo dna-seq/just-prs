@@ -5,7 +5,7 @@ from just_prs.scoring import resolve_cache_dir
 
 os.environ.setdefault("JUST_VCF_CACHE_DIR", str(resolve_cache_dir() / "just-vcf"))
 
-from just_prs.ancestry import infer_ancestry
+from just_prs.ancestry_adapter import infer_ancestry
 from just_prs.array_scoring import compute_array_prs
 from just_prs.arrays import detect_array_format, detect_chip_generation, normalize_array
 from just_prs.chip_coverage import (
@@ -30,6 +30,7 @@ from just_prs.models import (
     AncestryCoherence,
     AncestryConsensus,
     AncestryInference,
+    SampleAncestry,
     ArrayPRSResult,
     ChipGeneration,
     EnrichedPRSResult,

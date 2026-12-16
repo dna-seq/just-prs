@@ -1,22 +1,16 @@
-"""Regression tests for ancestry dosage extraction on arrays and no-call GTs."""
-
-from __future__ import annotations
+"""Ancestry adapter boundaries, including PR #14 array and no-call cases."""
 
 from pathlib import Path
 
 import numpy as np
 import polars as pl
 import pytest
+from just_vcf.ancestry.sites import facet_of, panel_sites, site_dosages
+from just_vcf.schema import BLOCKS, CALLS, FACETS
 
-from just_prs.ancestry import (
-    DEFAULT_MISSING,
-    _sample_dosage_vector,
-    build_ancestry_model,
-    infer_ancestry,
-)
-from just_prs.ancestry.prive import build_prive_reference, estimate_prive_proportions
-from just_prs.arrays import normalize_array
-from just_prs.vcf import site_allele_match_expr
+from just_prs import PRSCatalog, normalize_array
+from just_prs.ancestry_adapter import build_pca_panel, load_pca_panel, loaded_from_genotypes
+from just_prs.hf import pull_ancestry_model
 
 
 def _synthetic_ancestry_model(model_dir: Path, seed: int = 11) -> tuple[pl.DataFrame, np.ndarray, np.random.Generator]:
@@ -41,7 +35,7 @@ def _synthetic_ancestry_model(model_dir: Path, seed: int = 11) -> tuple[pl.DataF
         "superpop": ["EUR"] * na + ["EAS"] * nb,
         "population": ["CEU"] * na + ["CHB"] * nb,
     })
-    build_ancestry_model(x, sites, labels, panel="1000g", build="GRCh38", model_dir=model_dir)
+    build_pca_panel(x, sites, labels, panel="1000g", assembly="GRCh38", panel_dir=model_dir)
     return sites, freq_eas, rng
 
 
@@ -62,148 +56,48 @@ def test_normalized_array_homozygous_sites_scored_and_classified(tmp_path: Path)
     norm_parquet = normalize_array(raw_array, tmp_path / "eas_23andme.parquet", genome_build="GRCh38")
 
     arr_lf = pl.scan_parquet(norm_parquet)
-    dose = _sample_dosage_vector(sites, arr_lf, assume_homref_absent=False)
-
-    expected = true_dosage.astype(np.float64)
-    expected[0] = DEFAULT_MISSING
-    np.testing.assert_array_equal(dose, expected)
-
-    res = infer_ancestry(model_dir, arr_lf, panel="1000g", build="GRCh38", assume_homref_absent=False)
-    assert res.superpopulation == "EAS"
-    assert res.coverage == pytest.approx((sites.height - 1) / sites.height)
-    assert res.confidence >= 0.9
-    assert res.mixture is not None and res.mixture["EAS"] > 0.8
-
-
-def test_site_allele_match_expr_truth_table() -> None:
-    """Every record form at an A/G site, beside whether it is a usable call there."""
-    cases = [
-        ("A", "G", "0/1", True),    # same orientation
-        ("G", "A", "0/1", True),    # swapped
-        ("A", "A", "1/1", True),    # homozygous array call, site REF
-        ("G", "G", "1/1", True),    # homozygous array call, site ALT
-        ("A", "G", "1", True),      # haploid call
-        ("T", "T", "1/1", False),   # homozygous array call of a third base
-        ("A", "T", "0/1", False),   # another ALT
-        ("A", "G|T", "0/1", False),  # multi-allelic ALT: whole strings are compared
-        ("A", "G", "./.", False),
-        ("A", "G", "./1", False),
-        ("G", "G", "./.", False),   # a no-call outranks the array form
-        ("A", None, "0/1", False),
-        ("A", "G", None, False),
-        (None, None, None, False),  # absent from the sample after a left join
-    ]
-    df = pl.DataFrame(
-        {
-            "site_ref": ["A"] * len(cases),
-            "site_alt": ["G"] * len(cases),
-            "ref": [c[0] for c in cases],
-            "alt": [c[1] for c in cases],
-            "GT": [c[2] for c in cases],
-        },
-        schema_overrides={"ref": pl.Utf8, "alt": pl.Utf8, "GT": pl.Utf8},
-    )
-    got = df.select(m=site_allele_match_expr("site_ref", "site_alt"))["m"].to_list()
-    assert got == [c[3] for c in cases]
+    loaded = loaded_from_genotypes(arr_lf, "GRCh38")
+    facet = facet_of(loaded)
+    assert facet.absence_means == "unknown"
+    assert loaded.calls.collect_schema() == CALLS
+    assert loaded.facets.collect_schema() == FACETS
+    assert loaded.blocks.collect_schema() == BLOCKS
+    panel = panel_sites(sites.rename({"ref": "ref_allele", "alt": "effect_allele"}))
+    counts = site_dosages(loaded, facet, panel)
+    assert counts.n_observed == sites.height - 1
+    assert counts.n_absent_as_reference == 0
+    np.testing.assert_array_equal(counts.dosage[1:], true_dosage[1:])
+    result = PRSCatalog(cache_dir=tmp_path).infer_ancestry(norm_parquet)
+    assert result.superpopulation == "EAS"
+    assert result.coverage == pytest.approx((sites.height - 1) / sites.height)
 
 
-def test_homozygous_array_wrong_allele_is_missing() -> None:
-    """A homozygous array call with an allele outside {ref, alt} remains missing."""
-    sites = pl.DataFrame({
-        "chrom": ["1", "1", "1"],
-        "pos": [10, 20, 30],
-        "ref": ["A", "A", "A"],
-        "alt": ["G", "G", "G"],
+def test_no_calls_and_wrong_alleles_are_unknown_even_on_wgs() -> None:
+    frame = pl.LazyFrame({
+        "chrom": ["1"] * 5, "pos": [1, 2, 3, 4, 5],
+        "ref": ["A", "G", "A", "A", "T"], "alt": ["A", "G", "G", "G", "T"],
+        "GT": ["1/1", "1/1", "./.", "./1", "1/1"],
+        "genotype": [["A", "A"], ["G", "G"], [], ["G"], ["T", "T"]],
     })
-    sample = pl.DataFrame({
-        "chrom": ["1", "1", "1"],
-        "pos": [10, 20, 30],
-        "ref": ["A", "G", "T"],
-        "alt": ["A", "G", "T"],
-        "GT": ["1/1", "1/1", "1/1"],
-    }).lazy()
-
-    dose = _sample_dosage_vector(sites, sample, assume_homref_absent=False)
-    assert dose.tolist() == [0.0, 2.0, DEFAULT_MISSING]
-
-
-def test_vcf_no_call_gt_treated_as_missing() -> None:
-    """Explicit VCF no-call GTs map to DEFAULT_MISSING rather than dosage 0."""
-    sites = pl.DataFrame({
-        "chrom": ["1"] * 9,
-        "pos": list(range(1, 10)),
-        "ref": ["A"] * 9,
-        "alt": ["G"] * 9,
-    })
-    sample = pl.DataFrame({
-        "chrom": ["1"] * 8,
-        "pos": [1, 2, 3, 4, 5, 6, 7, 8],
-        "ref": ["A"] * 8,
-        "alt": ["G"] * 8,
-        "GT": ["0/0", "0/1", "1/1", "./.", ".|.", ".", "./1", "1/."],
-    }).lazy()
-
-    dose_homref = _sample_dosage_vector(sites, sample, assume_homref_absent=True)
-    assert dose_homref.tolist() == [
-        0.0, 1.0, 2.0,
-        DEFAULT_MISSING, DEFAULT_MISSING, DEFAULT_MISSING, DEFAULT_MISSING, DEFAULT_MISSING,
-        0.0,
-    ]
-
-    dose_array = _sample_dosage_vector(sites, sample, assume_homref_absent=False)
-    assert dose_array.tolist() == [
-        0.0, 1.0, 2.0,
-        DEFAULT_MISSING, DEFAULT_MISSING, DEFAULT_MISSING, DEFAULT_MISSING, DEFAULT_MISSING,
-        DEFAULT_MISSING,
-    ]
+    sites = panel_sites(pl.DataFrame({
+        "chrom": ["1"] * 6, "pos": [1, 2, 3, 4, 5, 6],
+        "ref_allele": ["A"] * 6, "effect_allele": ["G"] * 6,
+    }))
+    loaded = loaded_from_genotypes(frame, "GRCh38")
+    facet = facet_of(loaded)
+    assert facet.absence_means == "weak_reference"
+    counts = site_dosages(loaded, facet, sites)
+    assert counts.dosage[:2].tolist() == [0, 2]
+    assert counts.n_unusable == 3
+    assert (counts.dosage[2:5] < 0).all()
+    assert counts.n_absent_as_reference == 1 and counts.dosage[5] == 0
 
 
-def test_prive_handles_homozygous_array_and_excludes_nocalls(tmp_path: Path) -> None:
-    """Privé projection scores homozygous array calls and excludes VCF no-calls."""
-    freq_csv = tmp_path / "freq.csv"
-    proj_csv = tmp_path / "proj.csv"
-    base = {
-        "chr": ["1", "1", "1", "1"],
-        "pos": [10, 20, 30, 40],
-        "a0": ["A", "C", "G", "A"],
-        "a1": ["G", "T", "A", "C"],
-        "rsid": ["rs1", "rs2", "rs3", "rs4"],
-    }
-    pl.DataFrame({
-        **base,
-        "Italy": [0.1, 0.1, 0.9, 0.2],
-        "Japan": [0.9, 0.8, 0.1, 0.8],
-    }).write_csv(freq_csv)
-    pcols = dict(base)
-    for i in range(1, 17):
-        pcols[f"PC{i}"] = [0.1 * i, 0.05 * i, -0.08 * i, 0.03 * i]
-    pl.DataFrame(pcols).write_csv(proj_csv)
-
-    ref_dir = tmp_path / "prive"
-    build_prive_reference(freq_csv, proj_csv, ref_dir)
-
-    raw_array = tmp_path / "sample.txt"
-    raw_array.write_text(
-        "# This data file generated by 23andMe\n"
-        "# rsid\tchromosome\tposition\tgenotype\n"
-        "rs1\t1\t10\tGG\n"
-        "rs2\t1\t20\tCT\n"
-        "rs3\t1\t30\tGG\n"
-        "rs4\t1\t40\tTT\n"  # wrong allele, must be dropped
-    )
-    arr_parquet = normalize_array(raw_array, tmp_path / "sample.parquet", genome_build="GRCh37")
-    res_array = estimate_prive_proportions(ref_dir, pl.scan_parquet(arr_parquet), sample_build="GRCh37")
-
-    vcf_equiv = pl.DataFrame({
-        "chrom": ["1", "1", "1", "1"],
-        "pos": [10, 20, 30, 40],
-        "ref": ["A", "C", "G", "A"],
-        "alt": ["G", "T", "A", "C"],
-        "GT": ["1/1", "0/1", "0/0", "./."],  # pos 40 is no-call, must be dropped
-    }).lazy()
-    res_vcf = estimate_prive_proportions(ref_dir, vcf_equiv, sample_build="GRCh37")
-
-    assert res_array["n_variants_used"] == 3
-    assert res_vcf["n_variants_used"] == 3
-    assert res_array["proportions"] == res_vcf["proportions"]
-    assert res_array["continental"] == res_vcf["continental"]
+@pytest.mark.network
+@pytest.mark.parametrize("panel", ["1000g", "hgdp_1kg"])
+def test_published_panel_loads(tmp_path: Path, panel: str) -> None:
+    assert pull_ancestry_model(tmp_path, panel, "GRCh38") == tmp_path
+    model = load_pca_panel(tmp_path, panel, "GRCh38")
+    assert model.assembly == "GRCh38" and model.name == panel
+    assert model.sites.height == model.pca.U.shape[0] > 0
+    assert len(model.populations) == len(model.superpops) == model.pca.V.shape[0] > 0

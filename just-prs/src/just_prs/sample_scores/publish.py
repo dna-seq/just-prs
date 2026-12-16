@@ -460,10 +460,10 @@ def write_sample_scores_manifest(
 
 
 def _ancestry_model_pin(model_dir: Path, panel: str, build: str) -> tuple[str | None, str | None]:
-    from just_prs.ancestry import artifact_paths
+    from just_prs.ancestry_adapter import panel_paths
     from just_prs.sample_scores.identity import source_sha256
 
-    paths = artifact_paths(model_dir, panel, build)
+    paths = panel_paths(model_dir, panel, build)
     meta = paths["meta"]
     sites = paths["sites"]
     if not meta.exists() or not sites.exists():
@@ -488,15 +488,14 @@ def infer_public_sample_ancestry(cache_dir: Path) -> list[SampleAncestryRecord]:
         parquet = cache_dir / "normalized" / "sample_scores" / f"{sample.sample_id}.parquet"
         if not parquet.exists():
             raise ValueError(f"normalized public genome missing for {sample.sample_id}: {parquet}")
-        lf = pl.scan_parquet(parquet)
         broad = catalog.infer_ancestry(
-            genotypes_lf=lf,
+            genotypes_path=parquet,
             panel="1000g",
             sample_build=sample.genome_build,
             resolution="superpop",
         )
         fine = catalog.infer_ancestry(
-            genotypes_lf=lf,
+            genotypes_path=parquet,
             panel="1000g",
             sample_build=sample.genome_build,
             resolution="population",

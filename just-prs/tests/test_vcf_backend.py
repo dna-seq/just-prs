@@ -138,3 +138,10 @@ def test_multiple_samples_need_selection(tmp_path: Path) -> None:
 def test_non_primary_contigs_keep_legacy_spelling(tmp_path: Path) -> None:
     src = _write(tmp_path, "chrUn_test 100 . A C . PASS . GT 0/1\n")
     assert read_genotypes(src).select("chrom").collect().item() == "Un_test"
+
+
+def test_replacing_input_invalidates_scan(tmp_path: Path) -> None:
+    src = _write(tmp_path, _CALL)
+    assert read_genotypes(src).select("pos").collect().item() == 101
+    _write(tmp_path, _CALL.replace("101", "1000"))
+    assert read_genotypes(src).select("pos").collect().item() == 1000

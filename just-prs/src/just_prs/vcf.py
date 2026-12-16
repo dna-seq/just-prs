@@ -1,5 +1,7 @@
 """VCF input through just-vcf and scoring expressions."""
 
+import os
+from functools import lru_cache
 from pathlib import Path
 
 import just_vcf
@@ -14,6 +16,24 @@ from just_prs.io_utils import open_maybe_compressed
 BLOCKS_MARKER = "_just_prs_blocks"
 
 
+@lru_cache(maxsize=2)
+def _load_version(
+    path: Path, version: tuple[int, int, int], spill_dir: str | None, extra: tuple[str, ...],
+) -> just_vcf.Loaded:
+    """Share lazy spill scans across build detection, normalization and repeated scoring.
+
+    A just-vcf load writes the whole genome even on a stats-cache hit. Key
+    by source version and spill root so replacements and test caches isolate.
+    """
+    return just_vcf.load(path, keep_fields=extra)
+
+
+def _load(path: Path, extra: tuple[str, ...] = ()) -> just_vcf.Loaded:
+    stat = path.stat()
+    version = stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns
+    return _load_version(path.resolve(), version, os.getenv("JUST_VCF_CACHE_DIR"), extra)
+
+
 def detect_genome_build(vcf_path: Path | str) -> str | None:
     """Return the facet assembly label or the build saved during normalization."""
     path = Path(vcf_path)
@@ -22,7 +42,7 @@ def detect_genome_build(vcf_path: Path | str) -> str | None:
 
         return read_genotype_provenance(path).get("genome_build")
     try:
-        loaded = just_vcf.load(path)
+        loaded = _load(path)
     except just_vcf.NoSampleError:
         # Sites-only files have no facet. Use the loader's two sources.
         source = just_vcf.sniff(path)
@@ -54,7 +74,7 @@ _FORMAT = {
 def load_vcf_frame(path: Path, format_fields: list[str]) -> tuple[pl.LazyFrame, dict[str, str]]:
     """Project the called sites once for both raw scoring and parquet normalization."""
     extra = [f"format.{field}" for field in format_fields if field not in _FORMAT]
-    loaded = just_vcf.load(path, keep_fields=extra)
+    loaded = _load(path, tuple(extra))
     if loaded.calls.select(pl.col("split_signal").is_not_null().any()).collect().item():
         loaded = just_vcf.rejoin_split(loaded)
     facet = loaded.facets.select(
@@ -292,35 +312,6 @@ def biallelic_dosage_expr(
         .cast(pl.Int64)
         .alias("dosage")
     )
-
-
-def site_allele_match_expr(
-    site_ref_col: str,
-    site_alt_col: str,
-    ref_col: str = "ref",
-    alt_col: str = "alt",
-    gt_col: str = "GT",
-) -> pl.Expr:
-    """Whether a sample record is a usable call at a biallelic reference site.
-
-    For panels whose sites are biallelic SNVs (the ancestry models). True when the
-    GT is called and the record's alleles are the site's, in one of three forms:
-
-    - the same orientation (``ref``/``alt`` equal the site's);
-    - swapped (``ref`` is the site's ALT and the reverse);
-    - a homozygous consumer-array call, which ``just_prs.arrays`` writes as
-      ``ref=alt=a``, ``GT="1/1"``, when ``a`` is one of the site's two alleles.
-
-    Never null: a no-call, another allele set or a missing column value is False.
-    Alleles are compared as whole strings, so a multi-allelic ``alt`` (``G|T``)
-    does not match even when the sample carries only the site's alleles.
-    """
-    site_ref, site_alt = pl.col(site_ref_col), pl.col(site_alt_col)
-    ref, alt = pl.col(ref_col), pl.col(alt_col)
-    same = (ref == site_ref) & (alt == site_alt)
-    swapped = (ref == site_alt) & (alt == site_ref)
-    hom_array = (ref == alt) & ((ref == site_ref) | (ref == site_alt))
-    return (~gt_no_call_expr(gt_col) & (same | swapped | hom_array)).fill_null(False)
 
 
 def compute_dosage_expr(

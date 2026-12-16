@@ -13,7 +13,7 @@ HASH_SCHEMA_VERSION = 1
 SCORE_ALGORITHM_VERSION = "1"
 NORMALIZATION_PROFILE_ID = "public-wgs-pass-v1"
 DEFAULT_SAMPLE_SCORES_REPO = "just-dna-seq/prs-sample-scores"
-ANCESTRY_INFERENCE_VERSION = "1000g-knn-v1"
+ANCESTRY_INFERENCE_VERSION = "1000g-knn-v2"
 PRIVATE_INGEST_ALIASES: dict[str, str] = {"oksana": "o-mom"}
 EXPECTED_PUBLIC_SAMPLE_ANCESTRY: dict[str, tuple[str, str]] = {
     "anton": ("EUR", "CEU"),

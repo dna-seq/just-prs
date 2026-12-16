@@ -246,6 +246,15 @@ class TestPercentileCurveChoice:
 
     def test_quarantined_scores_are_dropped_from_the_per_sex_curves(self, tmp_path: Path) -> None:
         catalog = _offline_catalog(tmp_path)
+        # Quarantine takes the best-performance fallback. Keep it offline too.
+        meta = catalog.metadata_dir
+        meta.mkdir(exist_ok=True)
+        for name in ("scores", "performance", "best_performance"):
+            pl.DataFrame(schema={"pgs_id": pl.String}).write_parquet(meta / f"{name}.parquet")
+        pl.DataFrame(schema={"pgp_id": pl.String}).write_parquet(meta / "publications.parquet")
+        pl.DataFrame(schema={
+            "pgs_id": pl.String, "dev_ancestry_broad": pl.String, "dev_ancestry_distribution": pl.String,
+        }).write_parquet(meta / "score_development_ancestry.parquet")
         pl.DataFrame({"pgs_id": ["PGS1"], "severity": ["ERROR"]}).write_parquet(
             tmp_path / "percentiles" / "1000g_distribution_quality_issues.parquet"
         )

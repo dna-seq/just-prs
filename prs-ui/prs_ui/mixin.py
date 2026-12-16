@@ -23,6 +23,7 @@ import polars as pl
 import reflex as rx
 from reflex_mui_datagrid.lazyframe_grid import (
     LazyFrameGridMixin,
+    _cache_registry,
     _get_cache,
     apply_filter_model,
 )
@@ -1805,6 +1806,73 @@ def loaded_grid_selection_model(
         if row.get("__row_id__") is not None and str(row.get(key_field)) in selected
     ]
     return {"type": "include", "ids": ids}
+
+
+VISITOR_TABLE_MARK = "#visitor-"
+MAX_VISITOR_TABLES = 2000
+
+
+def set_visitor_lazyframe(self: Any, lf: pl.LazyFrame, **kwargs: Any) -> Any:
+    """``LazyFrameGridMixin.set_lazyframe``, with a table of the visitor's own.
+
+    reflex-mui-datagrid (0.3.14) files the table under the state's class name, one for
+    the whole server: the next visitor's table replaced it, and a scroll or sort then
+    showed this visitor the other one's rows, their genome included. The table is moved
+    to an id only this state holds. Use it as ``set_lazyframe`` in every grid state.
+
+    The oldest tables go once ``MAX_VISITOR_TABLES`` are held. Their visitors get no
+    new rows until they load the grid again. Pass scans or shared frames, not copies.
+    """
+    shared = type(self).__name__
+    own = self._lf_grid_cache_id
+    if VISITOR_TABLE_MARK not in own:
+        own = f"{shared}{VISITOR_TABLE_MARK}{uuid4().hex}"
+    try:
+        yield from LazyFrameGridMixin.set_lazyframe(self, lf, **kwargs)
+    finally:
+        table = _cache_registry.pop(shared, None)
+        _cache_registry.pop(own, None)
+        if table is not None:
+            _cache_registry[own] = table
+        self._lf_grid_cache_id = own
+        held = [key for key in _cache_registry if VISITOR_TABLE_MARK in key]
+        for key in held[: max(0, len(held) - MAX_VISITOR_TABLES)]:
+            del _cache_registry[key]
+
+
+def with_tie_breakers(sort_model: list[dict[str, Any]], *fields: str) -> list[dict[str, Any]]:
+    """Add last sort keys, so that tied rows keep one order from page to page.
+
+    Every scrolled page sorts anew. Without this, tied rows change places between pages
+    and some are shown twice while others never appear.
+    """
+    used = {item.get("field") for item in sort_model}
+    return [*sort_model, *({"field": f, "sort": "asc"} for f in fields if f not in used)] if sort_model else sort_model
+
+
+def first_fields(state: Any, n: int = 4) -> list[str]:
+    """Leading columns of the loaded table: tie breakers where no single column is unique."""
+    return [str(column["field"]) for column in state.lf_grid_columns[:n]]
+
+
+def header_checkbox_click(
+    rows: list[dict[str, Any]], selection: list[str], model: dict[str, Any], key_field: str, row_count: int,
+) -> str | None:
+    """``"all"`` or ``"none"`` when a selection event is the header checkbox, else None.
+
+    The header stands for every match, loaded or not. MUI reports its tick as "exclude
+    nothing", or under a column filter as all loaded rows, and its untick as no rows.
+    A single click changes one row, so a change of several at once is the header.
+    """
+    ids = {int(i) for i in model.get("ids", [])}
+    if model.get("type", "include") == "exclude":
+        return None if ids else "all"
+    chosen = set(selection)
+    ticked = sum(str(row.get(key_field)) in chosen for row in rows)
+    if not ids:
+        return "none" if ticked > 1 else None
+    whole_page = row_count > len(rows) and ids >= {int(row["__row_id__"]) for row in rows}
+    return "all" if whole_page and len(rows) - ticked > 1 else None
 
 
 def merge_loaded_grid_selection(
@@ -4650,6 +4718,8 @@ class PRSComputeStateMixin(rx.State, mixin=True):
         self._selected_in_view = view
         return changed
 
+    set_lazyframe = set_visitor_lazyframe
+
     def _load_score_frame(self, frame: pl.DataFrame) -> Any:
         self._compute_scores_lf = frame.lazy()
         self._grid_score_ids = frame["pgs_id"].to_list()
@@ -4692,10 +4762,18 @@ class PRSComputeStateMixin(rx.State, mixin=True):
         - {type: "exclude", ids: [...]} -- all rows EXCEPT listed are selected
         - {type: "exclude", ids: []} -- all rows selected (header checkbox)
         """
-        # Header "select all" (exclude with no explicit ids) -> add the full
-        # filtered set to the existing selection.
-        if model.get("type", "include") == "exclude" and not model.get("ids", []):
+        # The header checkbox stands for every match, not only the loaded rows.
+        header = header_checkbox_click(
+            self.lf_grid_rows, self.selected_pgs_ids, model, "pgs_id", self.lf_grid_row_count,  # type: ignore[attr-defined]
+        )
+        if header == "all":
             self.select_filtered_scores()
+            return
+        if header == "none":
+            matching = set(self._matching_score_ids())
+            self.selected_pgs_ids = [i for i in self.selected_pgs_ids if i not in matching]
+            self._sync_loaded_grid_selection(self.selected_pgs_ids)
+            self.status_message = f"Selected {len(self.selected_pgs_ids)} scores"  # type: ignore[attr-defined]
             return
 
         # Map the event onto the rows currently loaded in the grid. Only these
@@ -4722,7 +4800,7 @@ class PRSComputeStateMixin(rx.State, mixin=True):
 
     def handle_lf_grid_sort(self, sort_model: list) -> Any:
         """Apply a server-side sort, then restore selection on the new view."""
-        yield from LazyFrameGridMixin.handle_lf_grid_sort(self, sort_model)
+        yield from LazyFrameGridMixin.handle_lf_grid_sort(self, with_tie_breakers(sort_model, "pgs_id"))
         self._sync_loaded_grid_selection(self.selected_pgs_ids)
 
     def clear_lf_grid_filters(self) -> Any:
@@ -4735,6 +4813,17 @@ class PRSComputeStateMixin(rx.State, mixin=True):
         yield from LazyFrameGridMixin.handle_lf_grid_scroll_end(self, params)
         self._sync_loaded_grid_selection(self.selected_pgs_ids)
 
+    def _matching_score_ids(self) -> list[str]:
+        """Every PGS ID under the applied search and column filters, loaded or not."""
+        lf = self._compute_scores_lf
+        if lf is None:
+            return []
+        if self._lf_grid_filter and self._lf_grid_filter.get("items"):  # type: ignore[attr-defined]
+            cache = _get_cache(self._lf_grid_cache_id) if self._lf_grid_cache_id else None  # type: ignore[attr-defined]
+            lf = apply_filter_model(lf, self._lf_grid_filter, cache.schema if cache else None)  # type: ignore[attr-defined]
+            return [str(i) for i in lf.select("pgs_id").collect()["pgs_id"]]
+        return [str(i) for i in self._grid_score_ids]
+
     def select_filtered_scores(self) -> None:
         """Add PGS IDs matching the current grid filter to the selection.
 
@@ -4744,15 +4833,7 @@ class PRSComputeStateMixin(rx.State, mixin=True):
         """
         if self._compute_scores_lf is None:
             return
-        lf = self._compute_scores_lf
-        if self._lf_grid_filter and self._lf_grid_filter.get("items"):  # type: ignore[attr-defined]
-            cache = _get_cache(self._lf_grid_cache_id) if self._lf_grid_cache_id else None  # type: ignore[attr-defined]
-            schema = cache.schema if cache else None
-            lf = apply_filter_model(lf, self._lf_grid_filter, schema)  # type: ignore[attr-defined]
-            ids = lf.select("pgs_id").collect()["pgs_id"].to_list()
-        else:
-            ids = self._grid_score_ids
-        merged = list(dict.fromkeys([*self.selected_pgs_ids, *(str(i) for i in ids)]))
+        merged = list(dict.fromkeys([*self.selected_pgs_ids, *self._matching_score_ids()]))
         added = len(merged) - len(self.selected_pgs_ids)
         self.selected_pgs_ids = merged
         self._sync_loaded_grid_selection(merged)

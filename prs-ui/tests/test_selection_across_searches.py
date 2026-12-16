@@ -153,3 +153,52 @@ def test_scores_accumulate_over_searches(catalog: PRSCatalog) -> None:
     visitor.include_harmonized = False
     list(visitor.load_compute_scores())
     assert visitor.selected_pgs_ids == []
+
+
+def test_header_untick_takes_back_every_match_not_only_the_loaded_rows(catalog: PRSCatalog) -> None:
+    visitor = _by_trait()
+    _search_traits(visitor, "asthma")
+    visitor.select_filtered_traits()
+    _search_traits(visitor, "trait")
+    visitor.handle_lf_grid_row_selection({"type": "exclude", "ids": []})
+    assert len(visitor.selected_traits) == N_TRAITS - 1 and len(visitor.lf_grid_rows) == 500
+    visitor.handle_lf_grid_row_selection({"type": "include", "ids": []})
+    assert visitor.selected_traits == ["asthma"] and len(visitor.selected_pgs_ids) == 2
+
+    scores = state.ComputeGridState(_reflex_internal_init=True)
+    list(scores.load_compute_scores())
+    scores.handle_lf_grid_row_selection({"type": "exclude", "ids": []})
+    assert len(scores.selected_pgs_ids) == N_TRAITS + 1
+    scores.handle_lf_grid_row_selection({"type": "include", "ids": []})
+    assert scores.selected_pgs_ids == []
+
+
+def test_header_tick_under_a_column_filter_takes_every_match(catalog: PRSCatalog) -> None:
+    """MUI then sends the ids of the loaded rows instead of "exclude nothing"."""
+    visitor = _by_trait()
+    list(visitor.handle_lf_grid_filter({"items": [{"field": "trait", "operator": "contains", "value": "trait"}]}))
+    ids = [row["__row_id__"] for row in visitor.lf_grid_rows]
+    visitor.handle_lf_grid_row_selection({"type": "include", "ids": ids})
+    assert len(ids) == 500 and len(visitor.selected_traits) == N_TRAITS - 2
+
+
+def test_one_click_is_not_the_header(catalog: PRSCatalog) -> None:
+    visitor = _by_trait()
+    ids = [row["__row_id__"] for row in visitor.lf_grid_rows]
+    visitor.handle_lf_grid_row_selection({"type": "include", "ids": ids[:1]})
+    visitor.handle_lf_grid_row_selection({"type": "include", "ids": []})
+    assert visitor.selected_traits == []
+    visitor.handle_lf_grid_row_selection({"type": "include", "ids": ids[:-1]})
+    visitor.handle_lf_grid_row_selection({"type": "include", "ids": ids})
+    assert len(visitor.selected_traits) == 500
+
+
+@pytest.mark.parametrize("sort", ["asc", "desc"])
+def test_a_sort_with_ties_shows_every_row_once(catalog: PRSCatalog, sort: str) -> None:
+    for visitor, key in ((_by_trait(), "trait"), (state.ComputeGridState(_reflex_internal_init=True), "pgs_id")):
+        if key == "pgs_id":
+            list(visitor.load_compute_scores())
+        list(visitor.handle_lf_grid_sort([{"field": "n_models" if key == "trait" else "n_variants", "sort": sort}]))
+        while len(visitor.lf_grid_rows) < visitor.lf_grid_row_count:
+            list(visitor.handle_lf_grid_scroll_end({}))
+        assert len({row[key] for row in visitor.lf_grid_rows}) == visitor.lf_grid_row_count

@@ -16,6 +16,7 @@ import hashlib
 import os
 from pathlib import Path
 from typing import Any, ClassVar
+from uuid import uuid4
 
 import polars as pl
 import reflex as rx
@@ -54,16 +55,20 @@ from prs_ui.mixin import (
     SHEET_LABELS,
     SHEET_NAMES,
     SUPERPOPULATION_LABELS,
+    first_fields,
+    header_checkbox_click,
     loaded_grid_selection_model,
     merge_loaded_grid_selection,
     sample_color,
     sample_label_from_path,
+    set_visitor_lazyframe,
+    trait_group_frame,
+    with_tie_breakers,
     _ancestry_chip_text,
     _needs_selector_warmup,
     _resolve_cache_dir,
     _resolve_preloaded_vcf_path,
     _resolve_preselect_query,
-    trait_group_frame,
 )
 
 
@@ -126,6 +131,7 @@ class MetadataGridState(LazyFrameGridMixin, AppState):
     """Grid state for the metadata browser + scoring file viewer."""
 
     metadata_selected_ids: list[str] = []
+    set_lazyframe = set_visitor_lazyframe
 
     def load_sheet(self, sheet: str) -> Any:
         """Download (or load cached) a metadata sheet and display in the metadata grid."""
@@ -133,8 +139,8 @@ class MetadataGridState(LazyFrameGridMixin, AppState):
         self.status_message = f"Loading {SHEET_LABELS.get(sheet, sheet)}..."
         cache_path = Path(self.cache_dir) / "metadata" / "raw" / f"{sheet}.parquet"
         df = download_metadata_sheet(sheet, cache_path)  # type: ignore[arg-type]
-        lf = df.lazy()
-        yield from self.set_lazyframe(lf, chunk_size=500)
+        # A scan, so that visitors share the file and not each hold a copy.
+        yield from self.set_lazyframe(pl.scan_parquet(cache_path), chunk_size=500)
         self.status_message = f"Loaded {SHEET_LABELS.get(sheet, sheet)} ({df.height} rows)"
 
     def load_scoring(self) -> Any:
@@ -189,7 +195,9 @@ class MetadataGridState(LazyFrameGridMixin, AppState):
 
     def handle_lf_grid_sort(self, sort_model: list) -> Any:
         """Apply a server-side sort, then restore the selection."""
-        yield from LazyFrameGridMixin.handle_lf_grid_sort(self, sort_model)
+        yield from LazyFrameGridMixin.handle_lf_grid_sort(
+            self, with_tie_breakers(sort_model, *first_fields(self)),
+        )
         self._sync_loaded_metadata_selection()
 
     def handle_lf_grid_filter(self, filter_model: dict) -> Any:
@@ -249,6 +257,14 @@ class GenomicGridState(LazyFrameGridMixin, AppState):
 
     #: Consumer state classes fed by this source.  Set at app-wiring time.
     _consumer_states: ClassVar[list[type]] = []
+
+    set_lazyframe = set_visitor_lazyframe
+
+    def handle_lf_grid_sort(self, sort_model: list) -> Any:
+        """Sort the visitor's own genome preview, tied rows by position."""
+        yield from LazyFrameGridMixin.handle_lf_grid_sort(
+            self, with_tie_breakers(sort_model, "chrom", "pos", "ref", "alt"),
+        )
 
     normalized_parquet_path: str = ""
     normalize_status: str = ""
@@ -334,9 +350,12 @@ class GenomicGridState(LazyFrameGridMixin, AppState):
         return len(self.vcf_samples) > 1
 
     def _normalized_parquet_path(self, src: Path) -> Path:
-        """Deterministic output path for a normalized VCF parquet."""
+        """Deterministic output path for a normalized VCF parquet, one per uploaded content."""
         out_dir = Path(self.cache_dir) / "normalized"
-        return out_dir / (src.stem.removesuffix(".vcf") + ".parquet")
+        name = src.stem.removesuffix(".vcf")
+        if src.parent.parent == _input_vcf_dir():
+            name = f"{name}-{src.parent.name}"
+        return out_dir / f"{name}.parquet"
 
     def _set_vcf_source(self, path: Path, label_prefix: str) -> str:
         """Record a VCF path and detect its genome build.
@@ -533,15 +552,15 @@ class GenomicGridState(LazyFrameGridMixin, AppState):
             if _has_gzip_magic(contents) and not filename.casefold().endswith((".gz", ".bgz")):
                 filename = f"{filename}.gz"
                 self.vcf_filename = filename
-            dest = upload_dir / filename
-
-            # Skip writing identical content so the VCF mtime stays unchanged and
-            # the downstream mtime-based normalization cache remains valid.
-            new_hash = hashlib.md5(contents).digest()
-            if dest.exists() and hashlib.md5(dest.read_bytes()).digest() == new_hash:
-                pass  # identical file already on disk — keep its mtime
-            else:
-                dest.write_bytes(contents)
+            # One folder per content: two visitors may both upload a "sample.vcf", and
+            # neither may replace the other's genome. Identical content keeps its file
+            # and mtime, so its normalized parquet stays valid.
+            dest = upload_dir / hashlib.sha256(contents).hexdigest()[:32] / filename
+            if not dest.exists() or dest.stat().st_size != len(contents):
+                dest.parent.mkdir(parents=True, exist_ok=True)
+                partial = dest.with_name(f".{uuid4().hex}.part")
+                partial.write_bytes(contents)
+                partial.replace(dest)
 
             build = self._set_vcf_source(dest, label_prefix="Uploaded")
             for event in self.normalize_uploaded_vcf(str(dest)):
@@ -853,8 +872,17 @@ class TraitBrowserState(PRSComputeStateMixin, LazyFrameGridMixin, AppState):
         scope (off-page / filtered out) are preserved, so changing the
         sort/filter never drops them.
         """
-        if model.get("type", "include") == "exclude" and not model.get("ids", []):
+        header = header_checkbox_click(
+            self.lf_grid_rows, self.selected_traits, model, "trait", self.lf_grid_row_count,  # type: ignore[attr-defined]
+        )
+        if header == "all":
             self.select_filtered_traits()
+            return
+        if header == "none":
+            matching = set(self._matching_traits())
+            self.selected_traits = [trait for trait in self.selected_traits if trait not in matching]
+            self._resolve_pgs_ids_from_traits()
+            self._sync_loaded_trait_selection()
             return
 
         self.selected_traits = merge_loaded_grid_selection(
@@ -865,7 +893,7 @@ class TraitBrowserState(PRSComputeStateMixin, LazyFrameGridMixin, AppState):
 
     def handle_lf_grid_sort(self, sort_model: list) -> Any:
         """Apply a server-side sort, then restore the trait selection."""
-        yield from LazyFrameGridMixin.handle_lf_grid_sort(self, sort_model)
+        yield from LazyFrameGridMixin.handle_lf_grid_sort(self, with_tie_breakers(sort_model, "trait"))
         self._sync_loaded_trait_selection()
 
     def handle_lf_grid_filter(self, filter_model: dict) -> Any:
@@ -883,18 +911,21 @@ class TraitBrowserState(PRSComputeStateMixin, LazyFrameGridMixin, AppState):
         yield from LazyFrameGridMixin.handle_lf_grid_scroll_end(self, params)
         self._sync_loaded_trait_selection()
 
-    def select_filtered_traits(self) -> None:
-        """Add every trait matching the applied search and column filters, loaded or not yet scrolled to."""
-        if not self.traits_loaded:
-            return
+    def _matching_traits(self) -> list[str]:
+        """Every trait under the applied search and column filters, loaded or not yet scrolled to."""
         lf = trait_group_frame(
             mixin._catalog, self.genome_build, self.include_harmonized, self.trait_group_by, self._applied_trait_query,
         ).lazy()
         if self._lf_grid_filter and self._lf_grid_filter.get("items"):  # type: ignore[attr-defined]
             cache = _get_cache(self._lf_grid_cache_id) if self._lf_grid_cache_id else None  # type: ignore[attr-defined]
             lf = apply_filter_model(lf, self._lf_grid_filter, cache.schema if cache else None)  # type: ignore[attr-defined]
-        traits = lf.select("trait").collect()["trait"].to_list()
-        self.selected_traits = list(dict.fromkeys([*self.selected_traits, *traits]))
+        return lf.select("trait").collect()["trait"].to_list()
+
+    def select_filtered_traits(self) -> None:
+        """Add every matching trait to the selection."""
+        if not self.traits_loaded:
+            return
+        self.selected_traits = list(dict.fromkeys([*self.selected_traits, *self._matching_traits()]))
         self._resolve_pgs_ids_from_traits()
         self._sync_loaded_trait_selection()
 
@@ -943,6 +974,8 @@ class CurationGridState(LazyFrameGridMixin, AppState):
     (``published_curation_browser``), the same data By PRS and By Trait results
     use. Selected PGS IDs can be handed to ``ComputeGridState`` for scoring.
     """
+
+    set_lazyframe = set_visitor_lazyframe
 
     curation_view: str = "scores"
     curation_status: str = "all"
@@ -1063,7 +1096,9 @@ class CurationGridState(LazyFrameGridMixin, AppState):
         self.curation_message = f"Selected {len(self.curation_selected_ids)} curated scores"
 
     def handle_lf_grid_sort(self, sort_model: list) -> Any:
-        yield from LazyFrameGridMixin.handle_lf_grid_sort(self, sort_model)
+        yield from LazyFrameGridMixin.handle_lf_grid_sort(
+            self, with_tie_breakers(sort_model, *(first_fields(self) if self.curation_view == "clusters" else ("pgs_id",))),
+        )
         self._sync_curation_selection()
 
     def handle_lf_grid_filter(self, filter_model: dict) -> Any:

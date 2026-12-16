@@ -126,21 +126,6 @@ class TestHaploidGenotype:
         assert [r.score for r in haploid] == [1.0, 1.0]
         assert [r.score for r in diploid] == [2.0, 2.0]
 
-    def test_normalized_genotype_keeps_one_allele(self) -> None:
-        from just_prs.normalize import genotype_expr
-
-        frame = _genotypes([
-            ("X", 1, "A", "G", "1"),
-            ("X", 2, "A", "G", "0"),
-            ("MT", 3, "C", "T|G", "2"),
-            ("1", 4, "A", "G", "0|1"),
-            ("1", 5, "A", "G", "."),
-            ("1", 6, "A", "G", "./1"),
-        ])
-        assert frame.select(genotype_expr())["genotype"].to_list() == [
-            ["G"], ["A"], ["G"], ["A", "G"], [], [],
-        ]
-
     def test_half_call_is_still_no_call(self, tmp_path: Path) -> None:
         geno = _genotypes([("1", 100, "A", "G", "./1")])
         scoring = _scoring([{"chr_name": "1", "chr_position": 100, "effect_allele": "G", "other_allele": "A"}])

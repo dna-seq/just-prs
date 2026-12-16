@@ -1,5 +1,10 @@
 # just-prs: The Polygenic Risk Score (PRS) Toolbox
 
+**VCF reader change.** just-vcf now reads VCF and gVCF files. For split multi-allelic
+records (for example `bcftools norm -m-`), compatible rows are rejoined before scoring.
+This fixes calls that previously counted another ALT as REF. See [VCF input flow](docs/vcf_flow.md).
+
+
 [![PyPI version](https://badge.fury.io/py/just-prs.svg)](https://pypi.org/project/just-prs/)
 [![PyPI version](https://badge.fury.io/py/prs-ui.svg)](https://pypi.org/project/prs-ui/)
 [![Python 3.13+](https://img.shields.io/badge/python-3.13+-blue.svg)](https://www.python.org/downloads/)

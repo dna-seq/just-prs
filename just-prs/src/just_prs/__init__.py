@@ -1,4 +1,9 @@
+import os
 from importlib.metadata import metadata
+
+from just_prs.scoring import resolve_cache_dir
+
+os.environ.setdefault("JUST_VCF_CACHE_DIR", str(resolve_cache_dir() / "just-vcf"))
 
 from just_prs.ancestry import infer_ancestry
 from just_prs.array_scoring import compute_array_prs
@@ -119,7 +124,7 @@ from just_prs.score_direction import (
     direction_tone,
     higher_score_means,
 )
-from just_prs.scoring import ensure_scoring_file, resolve_cache_dir
+from just_prs.scoring import ensure_scoring_file
 from just_prs.trait_summary import (
     TraitSummaryStats,
     axis_aligned_rows,

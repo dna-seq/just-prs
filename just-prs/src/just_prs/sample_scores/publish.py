@@ -9,9 +9,7 @@ used for canary flags, but are never written to the published store.
 
 from __future__ import annotations
 
-import gzip
 import json
-import shutil
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
@@ -23,7 +21,7 @@ from pydantic import BaseModel, Field
 
 from just_prs.canary_audit import CanarySample
 from just_prs.models import PRSResult
-from just_prs.normalize import normalize_vcf
+from just_prs.normalize import normalize_vcf, normalized_cache_is_current
 from just_prs.sample_scores.fingerprints import reference_universe_fingerprint
 from just_prs.sample_scores.identity import (
     cached_genotype_sha256,
@@ -223,36 +221,14 @@ def is_publication_allowed(label: str) -> bool:
     return bool(spec is not None and spec.publication_allowed)
 
 
-def _plain_vcf_from_gzip(vcf_path: Path, dest: Path) -> Path:
-    """Decompress a gzip/BGZF VCF so polars-bio can scan it as plain text."""
-    if dest.exists() and dest.stat().st_mtime >= vcf_path.stat().st_mtime:
-        return dest
-    dest.parent.mkdir(parents=True, exist_ok=True)
-    tmp = dest.with_suffix(dest.suffix + ".tmp")
-    with gzip.open(vcf_path, "rb") as incoming, tmp.open("wb") as outgoing:
-        shutil.copyfileobj(incoming, outgoing)
-    tmp.replace(dest)
-    return dest
-
-
 def normalized_public_parquet(cache_dir: Path, sample_id: str, vcf_path: Path) -> Path:
     """Normalize a public WGS VCF with ``public-wgs-pass-v1`` (PASS / .)."""
     out_dir = cache_dir / "normalized" / "sample_scores"
     out_dir.mkdir(parents=True, exist_ok=True)
     out_path = out_dir / f"{sample_id}.parquet"
-    if out_path.exists() and out_path.stat().st_mtime >= vcf_path.stat().st_mtime:
+    if normalized_cache_is_current(out_path, vcf_path):
         return out_path
-    config = PUBLIC_WGS_PASS_V1.to_filter_config()
-    try:
-        return normalize_vcf(vcf_path, out_path, config=config)
-    except pl.exceptions.ComputeError as exc:
-        if "invalid BGZF" not in str(exc):
-            raise
-        plain = _plain_vcf_from_gzip(
-            vcf_path,
-            out_dir / f"{sample_id}.plain.vcf",
-        )
-        return normalize_vcf(plain, out_path, config=config)
+    return normalize_vcf(vcf_path, out_path, config=PUBLIC_WGS_PASS_V1.to_filter_config())
 
 
 def build_sample_record(

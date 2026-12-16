@@ -478,7 +478,7 @@ def extract_prs_contributions(
             if requested_mode != GenotypeInputMode.AUTO:
                 resolved_mode = requested_mode
         elif genotypes_parquet is not None:
-            geno_mode_lf = _normalize_genotype_columns(pl.scan_parquet(genotypes_parquet))
+            geno_mode_lf = read_genotypes(genotypes_parquet)
             resolved_mode = _resolve_genotype_input_mode(genotype_input_mode, geno_mode_lf)
         elif genotypes_lf is not None:
             geno_mode_lf = _normalize_genotype_columns(genotypes_lf)

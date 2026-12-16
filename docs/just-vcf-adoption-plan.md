@@ -1,6 +1,6 @@
 # Adopting just-vcf as the genotype backend
 
-**Status (2026-12-16): plan, nothing built.** Branch `build/just-vcf`. Pin: `just-vcf[ancestry]>=0.1.0` from PyPI.
+**Status (2026-12-16): Phase 1 implemented.** Branch `build/just-vcf`. Pin: `just-vcf[ancestry]>=0.1.0` from PyPI.
 
 winternewt, 2026-12-16: "see just-dna-lite just-vcf branch and do same. Adopt as backend, retire our superseeded
 code, suggest our code for adoption if you see it as belonging there"; and "Yes, ancestry moves there".
@@ -18,7 +18,7 @@ is replacing an original with its maintained copy.
   just-dna-lite or just-prs-mcp import. They stay as the entry points, with just-vcf behind them.
 - The scoring engines: allele matching, dosage, restoration, karyotype-aware copies. They are about scores, not files.
 
-## Phase 1: the VCF reader
+## Phase 1: the VCF reader (done)
 
 `normalize_vcf` and `read_genotypes` (a raw VCF given to `prs compute`) load through `just_vcf.load`.
 
@@ -50,7 +50,7 @@ Behaviour to pin, each with a test that fails on a plain swap:
 9. **just-vcf's spill directory** is `<cache>/just-vcf` (`JUST_VCF_CACHE_DIR` when set), listed in
    `cache_audit.CACHE_MANIFEST`; tests point it at pytest's temp directory.
 
-A multi-sample VCF is refused by just-vcf (`MultiSampleError`). What our reader does with one today is checked first.
+The old multi-sample scan failed looking for a top-level GT. just-vcf now gives an explicit `sample=` selection error.
 
 ## Phase 2: ancestry
 

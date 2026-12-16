@@ -1,5 +1,6 @@
 """Shared test fixtures for just-prs tests."""
 
+import os
 import platform
 import shutil
 import stat
@@ -25,6 +26,11 @@ PLINK2_PLATFORM_MAP: dict[tuple[str, str], str] = {
     ("Darwin", "x86_64"): f"plink2_mac_{PLINK2_VERSION_DATE}.zip",
     ("Windows", "AMD64"): f"plink2_win64_{PLINK2_VERSION_DATE}.zip",
 }
+
+
+@pytest.fixture(scope="session", autouse=True)
+def _vcf_spill_dir(tmp_path_factory: pytest.TempPathFactory) -> None:
+    os.environ["JUST_VCF_CACHE_DIR"] = str(tmp_path_factory.mktemp("just-vcf"))
 
 
 def pytest_addoption(parser: pytest.Parser) -> None:

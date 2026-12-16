@@ -223,6 +223,13 @@ class PRSCatalog:
         self._ref_dist_refresh_attempted: set[str] = set()
         self._ref_dist_source: dict[str, str] = {}
 
+    def __getstate__(self) -> dict[str, Path]:
+        """Send configuration only. Locks, scans and materialized data are process-local."""
+        return {"_cache_dir": self._cache_dir}
+
+    def __setstate__(self, state: dict[str, Path]) -> None:
+        PRSCatalog.__init__(self, cache_dir=state["_cache_dir"])
+
     def _cached[T](self, key: tuple[object, ...], build: Callable[[], T]) -> T:
         """Share immutable snapshots, including UI projections, for this catalog only."""
         cache = self._derived

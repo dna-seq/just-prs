@@ -2,9 +2,11 @@
 
 import asyncio
 import json
+import multiprocessing
+import pickle
 import sys
 from collections.abc import Callable
-from concurrent.futures import Future, ThreadPoolExecutor
+from concurrent.futures import Future, ProcessPoolExecutor, ThreadPoolExecutor
 from copy import deepcopy
 from cProfile import Profile
 from pathlib import Path
@@ -396,3 +398,33 @@ def test_summary_in_worker_without_open_chart(catalog: CountingCatalog, empty: b
     assert columns == visitor.trait_summary_columns
     assert visitor.trait_summary_visible == (not empty)
     assert visitor.selected_result_id == "PGS000000"
+
+
+def _init_worker(catalog: PRSCatalog) -> None:
+    mixin._catalog = catalog
+    mixin.warm_prs_ui_caches()
+
+
+def _worker_ready() -> bool:
+    return ("ui_ready", "GRCh38", True) in mixin._catalog._derived
+
+
+def test_catalog_spawn_and_deepcopy(catalog: CountingCatalog) -> None:
+    mixin.warm_prs_ui_caches(catalog)
+    results, samples = _render_inputs()
+    grid = mixin.build_results_grid(results, samples=samples)
+    summary = mixin.build_trait_summary_rows(results, samples=samples, view_mode="individual")
+    for other in (deepcopy(catalog), pickle.loads(pickle.dumps(catalog))):
+        assert other.cache_dir == catalog.cache_dir
+        assert other._cache_lock is not catalog._cache_lock
+        assert not other._derived
+    with ProcessPoolExecutor(
+        max_workers=1, mp_context=multiprocessing.get_context("spawn"),
+        initializer=_init_worker, initargs=(catalog,),
+    ) as pool:
+        assert pool.submit(_worker_ready).result(timeout=60)
+        assert pool.submit(mixin.build_results_grid, results, samples=samples).result() == grid
+        for kwargs in ({}, {"catalog": catalog}):
+            assert pool.submit(
+                mixin.build_trait_summary_rows, results, samples=samples, view_mode="individual", **kwargs,
+            ).result() == summary

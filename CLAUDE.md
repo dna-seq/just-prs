@@ -632,6 +632,37 @@ summaries return an empty mapping. `_apply_trait_summary` updates visibility,
 status and the open chart and caches that report for this summary. Other trait
 reports render on demand. Workers never access Reflex state or publish reports.
 
+#### Rendering in a spawn process pool
+
+Pickle and deepcopy carry the catalog's cache directory. Each copy starts with
+fresh locks and empty in-memory caches. Put the initializer in an importable
+module and create the pool once in the backend lifespan, after Reflex forks.
+
+```python
+from concurrent.futures import ProcessPoolExecutor
+from multiprocessing import get_context
+
+from just_prs.prs_catalog import PRSCatalog
+from prs_ui import mixin
+
+
+def init_prs_worker(catalog: PRSCatalog) -> None:
+    mixin._catalog = catalog
+    mixin.warm_prs_ui_caches()
+
+
+def create_prs_pool(catalog: PRSCatalog) -> ProcessPoolExecutor:
+    return ProcessPoolExecutor(
+        max_workers=1, mp_context=get_context("spawn"),
+        initializer=init_prs_worker, initargs=(catalog,),
+    )
+```
+
+Use `pool` in place of `None` in both executor calls above. Omit `catalog=catalog`
+from `make_summary` so tasks reuse the initialized worker catalog. Passing a
+catalog with each task creates a fresh copy each time. Keep the snapshot and
+publication steps in the parent. Shut down the pool at backend shutdown.
+
 ### Reflex-specific patterns (CRITICAL)
 
 - **Nothing imported by the app may run a Polars operation at import (CRITICAL).** Reflex forks its server from the process that imported the app, and a fork keeps none of the threads of Polars' pool, which starts with the first Polars operation. A pool started at import therefore leaves every Polars call in the server waiting forever, while the server still answers pings: the page stays at "Loading traits...". `import just_vcf` 0.1.0 does this, so `just_vcf` and `just_prs.ancestry_adapter` are imported inside the functions that use them, never at module level (`just_prs.vcf`). Test: `prs-ui/tests/test_import_fork_safety.py`. Unit tests cannot see it: before a release that touches the UI, open the page in a browser and wait for the grid.

@@ -3852,6 +3852,7 @@ class PRSComputeStateMixin(rx.State, mixin=True):
     """
 
     selected_pgs_ids: list[str] = []
+    _selected_in_view: tuple[Any, ...] = ()
     prs_results: list[dict] = []
     prs_results_rows: list[dict] = []
     prs_results_columns: list[dict] = []
@@ -4628,13 +4629,26 @@ class PRSComputeStateMixin(rx.State, mixin=True):
             yield type(self).prepare_prs_selectors("scores")
             return
         frame = compute_scores_grid_frame(_catalog, self.genome_build, self.include_harmonized, self.prs_catalog_query)
-        self.selected_pgs_ids = []
+        if self._selection_view_changed():
+            self.selected_pgs_ids = []
         yield from self._load_score_frame(frame)
+        self._sync_loaded_grid_selection(self.selected_pgs_ids)
         total = frame.height
         harmonized = frame["is_harmonized"].sum()
         self.status_message = f"Loaded {total} scores for {self.genome_build}"
         if harmonized:
             self.status_message += f" ({total - harmonized} native, {harmonized} harmonized)"
+
+    def _selection_view(self) -> tuple[Any, ...]:
+        """What the selectable rows depend on. A search is not part of it: it only narrows what is shown."""
+        return self.genome_build, self.include_harmonized  # type: ignore[attr-defined]
+
+    def _selection_view_changed(self) -> bool:
+        """Whether the selection was made on another catalogue view, and so must be cleared. Records this one."""
+        view = self._selection_view()
+        changed = self._selected_in_view not in ((), view)  # () is before the first load
+        self._selected_in_view = view
+        return changed
 
     def _load_score_frame(self, frame: pl.DataFrame) -> Any:
         self._compute_scores_lf = frame.lazy()
@@ -4780,6 +4794,7 @@ class PRSComputeStateMixin(rx.State, mixin=True):
             yield type(self).prepare_prs_selectors("preselect", term)
             return
         frame = compute_scores_grid_frame(_catalog, self.genome_build, self.include_harmonized, term)
+        self._selection_view_changed()
         yield from self._load_score_frame(frame)
         self.selected_pgs_ids = sorted(set(frame["pgs_id"]))
         self._sync_loaded_grid_selection(self.selected_pgs_ids)

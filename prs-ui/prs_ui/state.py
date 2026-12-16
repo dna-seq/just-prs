@@ -758,16 +758,19 @@ class TraitBrowserState(PRSComputeStateMixin, LazyFrameGridMixin, AppState):
     trait_query: str = ""
 
     _trait_to_pgs: dict[str, list[str]] = {}
+    _applied_trait_query: str = ""
     _traits_initialized: bool = False
 
     def _build_trait_df(self) -> pl.DataFrame:
-        """Keep only the visitor's visible trait selection mapping on state."""
+        """Map the traits on show, and those still selected from an earlier search, to their scores."""
         frame = trait_group_frame(
             mixin._catalog, self.genome_build, self.include_harmonized, self.trait_group_by, self.trait_query,
         )
-        self._trait_to_pgs = {
+        kept = {trait: self._trait_to_pgs[trait] for trait in self.selected_traits if trait in self._trait_to_pgs}
+        self._trait_to_pgs = kept | {
             trait: ids.split(", ") for trait, ids in frame.select("trait", "pgs_ids").iter_rows()
         }
+        self._applied_trait_query = self.trait_query
         return frame
 
     def set_trait_query(self, value: str) -> None:
@@ -790,17 +793,23 @@ class TraitBrowserState(PRSComputeStateMixin, LazyFrameGridMixin, AppState):
         if _needs_selector_warmup(mixin._catalog, self.genome_build, self.include_harmonized):
             yield type(self).prepare_prs_selectors("traits")
             return
+        if self._selection_view_changed():
+            self.selected_traits = []
+            self.selected_pgs_ids = []
         trait_df = self._build_trait_df()
         self.traits_loaded = True
-        self.selected_traits = []
-        self.selected_pgs_ids = []
         yield from self.set_lazyframe(  # type: ignore[attr-defined]
             trait_df.lazy(),
             chunk_size=500,
             eager_value_options_row_limit=0,
             column_overrides=_build_trait_column_overrides(),
         )
+        self._sync_loaded_trait_selection()
         self.status_message = f"Loaded {trait_df.height} traits for {self.genome_build}"  # type: ignore[attr-defined]
+
+    def _selection_view(self) -> tuple[Any, ...]:
+        """Grouping renames the traits, so it makes another view too."""
+        return *PRSComputeStateMixin._selection_view(self), self.trait_group_by
 
     def initialize_traits(self) -> Any:
         """Auto-load traits on first access."""
@@ -845,8 +854,7 @@ class TraitBrowserState(PRSComputeStateMixin, LazyFrameGridMixin, AppState):
         sort/filter never drops them.
         """
         if model.get("type", "include") == "exclude" and not model.get("ids", []):
-            self._select_all_traits()
-            self._sync_loaded_trait_selection()
+            self.select_filtered_traits()
             return
 
         self.selected_traits = merge_loaded_grid_selection(
@@ -875,59 +883,18 @@ class TraitBrowserState(PRSComputeStateMixin, LazyFrameGridMixin, AppState):
         yield from LazyFrameGridMixin.handle_lf_grid_scroll_end(self, params)
         self._sync_loaded_trait_selection()
 
-    def _sync_loaded_trait_selection(self) -> None:
-        """Project durable trait selection onto the currently loaded grid rows."""
-        selected = set(self.selected_traits)
-        ids: list[int] = []
-        for row in self.lf_grid_rows:  # type: ignore[attr-defined]
-            trait = str(row.get("trait") or "")
-            row_id = row.get("__row_id__")
-            if trait in selected and row_id is not None:
-                ids.append(int(row_id))
-        self.lf_grid_row_selection_model = {"type": "include", "ids": ids}  # type: ignore[assignment]
-
-    def handle_lf_grid_filter(self, filter_model: dict) -> Any:
-        """Apply trait-grid filters, then restore trait checkbox selection."""
-        yield from LazyFrameGridMixin.handle_lf_grid_filter(self, filter_model)
-        self._sync_loaded_trait_selection()
-
-    def handle_lf_grid_sort(self, sort_model: list) -> Any:
-        """Apply trait-grid sorting, then restore trait checkbox selection."""
-        yield from LazyFrameGridMixin.handle_lf_grid_sort(self, sort_model)
-        self._sync_loaded_trait_selection()
-
-    def clear_lf_grid_filters(self) -> Any:
-        """Clear trait-grid filters, then restore trait checkbox selection."""
-        yield from LazyFrameGridMixin.clear_lf_grid_filters(self)
-        self._sync_loaded_trait_selection()
-
-    def handle_lf_grid_scroll_end(self, params: dict) -> Any:
-        """Load another trait-grid chunk, then restore checkbox selection."""
-        yield from LazyFrameGridMixin.handle_lf_grid_scroll_end(self, params)
-        self._sync_loaded_trait_selection()
-
-    def _select_all_traits(self) -> None:
-        """Select all traits (and their PGS IDs)."""
-        self.selected_traits = list(self._trait_to_pgs.keys())
-        pgs_ids: list[str] = []
-        for ids in self._trait_to_pgs.values():
-            pgs_ids.extend(ids)
-        self.selected_pgs_ids = pgs_ids
-        self.status_message = (  # type: ignore[attr-defined]
-            f"Selected all {len(self.selected_traits)} traits "
-            f"({len(self.selected_pgs_ids)} PGS IDs)"
-        )
-
     def select_filtered_traits(self) -> None:
-        """Select traits matching the current grid filter (additive)."""
+        """Add every trait matching the applied search and column filters, loaded or not yet scrolled to."""
         if not self.traits_loaded:
             return
-        loaded_traits = [
-            str(row.get("trait"))
-            for row in self.lf_grid_rows  # type: ignore[attr-defined]
-            if row.get("trait")
-        ]
-        self.selected_traits = list(dict.fromkeys([*self.selected_traits, *loaded_traits]))
+        lf = trait_group_frame(
+            mixin._catalog, self.genome_build, self.include_harmonized, self.trait_group_by, self._applied_trait_query,
+        ).lazy()
+        if self._lf_grid_filter and self._lf_grid_filter.get("items"):  # type: ignore[attr-defined]
+            cache = _get_cache(self._lf_grid_cache_id) if self._lf_grid_cache_id else None  # type: ignore[attr-defined]
+            lf = apply_filter_model(lf, self._lf_grid_filter, cache.schema if cache else None)  # type: ignore[attr-defined]
+        traits = lf.select("trait").collect()["trait"].to_list()
+        self.selected_traits = list(dict.fromkeys([*self.selected_traits, *traits]))
         self._resolve_pgs_ids_from_traits()
         self._sync_loaded_trait_selection()
 

@@ -46,6 +46,7 @@ from just_prs.scoring import (
     read_scoring_header,
 )
 from just_prs.vcf import (
+    BLOCKS_MARKER,
     allele_compatible_expr,
     biallelic_dosage_expr,
     biallelic_snv_record_expr,
@@ -266,7 +267,7 @@ def prepare_genotype_tables(
             path = Path(raw_path)
             if not path.is_file():
                 raise FileNotFoundError(f"Genotype parquet for {key!r} not found: {path}")
-            geno_lf = _normalize_genotype_columns(pl.scan_parquet(path))
+            geno_lf = read_genotypes(path)
             modes[key] = (
                 _infer_genotype_input_mode(geno_lf)
                 if requested == GenotypeInputMode.AUTO
@@ -551,9 +552,11 @@ def _infer_genotype_input_mode(genotypes_lf: pl.LazyFrame) -> GenotypeInputMode:
     detect those conservatively and otherwise default to variant-only semantics.
     """
     cols = genotypes_lf.collect_schema().names()
+    if BLOCKS_MARKER in cols:
+        return GenotypeInputMode.ALL_SITES
     sample_exprs: list[pl.Expr] = []
     if "alt" in cols:
-        sample_exprs.append(pl.col("alt").cast(pl.Utf8).str.contains("NON_REF", literal=True).any().alias("has_non_ref"))
+        sample_exprs.append(pl.col("alt").cast(pl.Utf8).str.contains_any(["NON_REF", "<*>"]).any().alias("has_non_ref"))
     if "filter" in cols:
         sample_exprs.append(pl.col("filter").cast(pl.Utf8).str.contains("RefCall", literal=True).any().alias("has_refcall"))
     if not sample_exprs:
@@ -1753,7 +1756,7 @@ def compute_prs_duckdb(
             if requested_mode != GenotypeInputMode.AUTO:
                 resolved_mode = requested_mode
         elif genotypes_parquet is not None:
-            geno_mode_lf = _normalize_genotype_columns(pl.scan_parquet(genotypes_parquet))
+            geno_mode_lf = read_genotypes(genotypes_parquet)
             resolved_mode = _resolve_genotype_input_mode(genotype_input_mode, geno_mode_lf)
         elif genotypes_lf is not None:
             geno_mode_lf = _normalize_genotype_columns(genotypes_lf)

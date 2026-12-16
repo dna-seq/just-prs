@@ -1,6 +1,11 @@
+import os
 from importlib.metadata import metadata
 
-from just_prs.ancestry import infer_ancestry
+from just_prs.scoring import resolve_cache_dir
+
+os.environ.setdefault("JUST_VCF_CACHE_DIR", str(resolve_cache_dir() / "just-vcf"))
+
+from just_prs.ancestry_adapter import infer_ancestry
 from just_prs.array_scoring import compute_array_prs
 from just_prs.arrays import detect_array_format, detect_chip_generation, normalize_array
 from just_prs.chip_coverage import (
@@ -25,6 +30,7 @@ from just_prs.models import (
     AncestryCoherence,
     AncestryConsensus,
     AncestryInference,
+    SampleAncestry,
     ArrayPRSResult,
     ChipGeneration,
     EnrichedPRSResult,
@@ -119,7 +125,7 @@ from just_prs.score_direction import (
     direction_tone,
     higher_score_means,
 )
-from just_prs.scoring import ensure_scoring_file, resolve_cache_dir
+from just_prs.scoring import ensure_scoring_file
 from just_prs.trait_summary import (
     TraitSummaryStats,
     axis_aligned_rows,

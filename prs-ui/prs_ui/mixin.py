@@ -47,6 +47,7 @@ from just_prs.score_direction import (
 )
 from just_prs.scoring import resolve_cache_dir
 from just_prs.trait_search import group_aliases
+from just_prs.vcf import read_genotypes
 from just_prs.trait_summary import (
     TraitSummaryStats,
     NO_MAPPED_H2,
@@ -4261,7 +4262,7 @@ class PRSComputeStateMixin(rx.State, mixin=True):
         """
         self.prs_genotypes_path = path
         if path and Path(path).exists():
-            self._prs_genotypes_lf = pl.scan_parquet(path)
+            self._prs_genotypes_lf = read_genotypes(path)
             self.prs_samples = [
                 {
                     "label": sample_label_from_path(path),
@@ -4353,7 +4354,7 @@ class PRSComputeStateMixin(rx.State, mixin=True):
                 path = str(sample.get("path") or "")
                 if not path or not Path(path).exists():
                     continue
-                lf = _normalize_genotypes_lf(pl.scan_parquet(path))
+                lf = _normalize_genotypes_lf(read_genotypes(path))
                 resolved.append((str(sample.get("label") or ""), path, lf))
             return resolved
         lf = self._get_genotypes_lf()
@@ -4371,7 +4372,7 @@ class PRSComputeStateMixin(rx.State, mixin=True):
         if self._prs_genotypes_lf is not None:
             return _normalize_genotypes_lf(self._prs_genotypes_lf)
         if self.prs_genotypes_path and Path(self.prs_genotypes_path).exists():
-            return _normalize_genotypes_lf(pl.scan_parquet(self.prs_genotypes_path))
+            return _normalize_genotypes_lf(read_genotypes(self.prs_genotypes_path))
         return None
 
     def _reference_percentiles_all_populations(

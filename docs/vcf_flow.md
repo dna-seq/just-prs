@@ -11,22 +11,23 @@ restoration interface.
 file on disk
   │  (no extension trust — compression is detected by CONTENT)
   ├─ VCF  ─────────► normalize_vcf()            [normalize.py]
-  │                    pb.scan_vcf(path)  ← polars-bio sniffs BGZF/gzip magic bytes
-  │                    strip chr prefix, compute genotype, PASS/DP/QUAL filter
+  │                    just_vcf.load(path) → rejoin_split for flagged sites
+  │                    project source REF and GT, sort alleles,, PASS/DP/QUAL filter
   │                    → normalized parquet (chrom,pos,ref,alt,GT,genotype)
   │
   └─ array ───────► normalize_array()           [arrays.py]
-       (23andMe/      _read_array_text() ← open_maybe_compressed() (magic bytes) / .zip
+       (23andMe/      _read_array_text() ← just_prs.genome_build / .zip
         Ancestry)     observed-allele encoding → SAME normalized parquet schema
 
 normalized parquet
   │
-  ├─ detect_genome_build()        [vcf.py]  ← open_maybe_compressed() (magic bytes)
-  │     ##reference= / ##contig= lengths → "GRCh37" | "GRCh38" | None
+  ├─ detect_genome_build()        [vcf.py]  ← just_prs.genome_build
+  │     raw VCF → facet assembly_label
   │
   ├─ genotype_input_mode resolution  [prs.py _resolve_genotype_input_mode]
   │     "auto" → _infer_genotype_input_mode():
-  │         alt has <NON_REF>  OR  filter has RefCall   → ALL_SITES
+  │         absence_means = blocks                 → ALL_SITES
+  │         <NON_REF>, <*> in alt or RefCall filter   → ALL_SITES
   │         otherwise                                   → VARIANT_ONLY
   │
   ├─ scoring join              [prs.py compute_prs / compute_prs_duckdb]
@@ -39,22 +40,27 @@ normalized parquet
         absent locus scores as hom-ref — within the chosen scope.
 ```
 
-## Compression: detect by content, not extension (the gz bug)
+## The reader boundary
 
-polars-bio's reader sniffs the BGZF/gzip magic bytes (`1f 8b`) when reading a VCF, so
-a BGZF stream named `.vcf` (no `.gz`) normalizes fine. **But two code paths historically
-chose their opener from the filename suffix**, which silently mis-handled that case:
+`normalize_vcf` and raw `read_genotypes` share the just-vcf projection. A multi-sample
+file needs explicit selection with `just_vcf.load(path, sample=...)`. Gzip and BGZF are
+recognized by content even with a `.vcf` suffix. The loader spills genotype data under
+`JUST_VCF_CACHE_DIR` (default `<cache>/just-vcf`). The UI, canary and public-score
+workers reuse readable parquets only when both file age and `just_prs.normalization_version` agree.
 
-- `detect_genome_build()` opened with `gzip.open if name.endswith((".gz",".bgz")) else open`.
-  A BGZF-named-`.vcf` was read as plain text → garbage header → build returned `None`
-  (the symptom: "build detection failed" on a file that scores fine). Commit `42ed0e8a`
-  had band-aided this by adding `.bgz` to the suffix list.
-- `arrays._read_array_text()` had the same `.gz`-suffix assumption.
+Coordinates are 1-based. `chrM` becomes `MT` and non-primary contigs retain the old
+prefix stripping. REF comes from `source_ref`. GT preserves phase and copy count,
+including haploid X and diploid-written X. Rejoined and VCF 4.4+ calls reconstruct
+GT from indices and phase. A partial no-call has an empty genotype. DP comes from FORMAT.
+When asked for PL, the reader converts just-vcf's log likelihoods back to phred units.
+If both GL and PL are declared, just-vcf combines them without retaining the source per
+row, so request GL. Requesting PL for that ambiguous case raises a clear error.
+The facet decides the build. A DRAGEN command line on its own can now give an unknown
+build. Sites-only files have no facet, so build detection uses just-vcf header evidence.
 
-**Fix:** `just_prs.io_utils.open_maybe_compressed(path)` decides by the magic bytes
-(`is_gzip()` reads the first two bytes; BGZF is gzip-compatible so `gzip.open` reads it),
-extension-independent. Both call sites now use it. `.zip` arrays stay special-cased.
-Regression test: `tests/test_io_utils.py` (BGZF written as `.vcf` → correct build).
+Reference blocks are separate from calls. `read_genotypes` carries the parquet's
+`just_prs.absence_means=blocks` on the lazy scan even when no calls remain.
+For an external frame stripped of metadata and block markers, pass `genotype_input_mode="all_sites"`.
 
 ## genotype_input_mode semantics
 
@@ -86,7 +92,7 @@ anchor base with any SNV at the same position.
 - The other allele is `other_allele`, or else the `/`-separated
   `hm_inferOtherAllele` candidates. With none known, an indel row needs only its
   effect allele among the record's alleles.
-- Multi-allelic ALTs (`G|T` from polars-bio, `G,T` in VCF text) are split, so a
+- Multi-allelic ALTs (`G|T` in normalized parquet, `G,T` in VCF text) are split, so a
   GT index selects its own allele. A third allele at an SNV (scoring `T/C`,
   sample `T/G`) still counts the REF copy.
 - A position whose only records fail the check is scored as an **absent** locus

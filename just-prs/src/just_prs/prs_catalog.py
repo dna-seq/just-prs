@@ -20,6 +20,7 @@ from typing import Any, Concatenate, cast
 import polars as pl
 from eliot import log_message, start_action
 
+from just_prs import ancestry_adapter
 from just_prs.cleanup import (
     best_performance_per_score,
     clean_performance_metrics,
@@ -42,6 +43,7 @@ from just_prs.hf import (
 )
 from just_prs.karyotype import XChromosomeCoding, reference_curve_sex
 from just_prs.models import (
+    AncestryConsensus, AncestryInference, SampleAncestry,
     AbsoluteRisk,
     AbsoluteRiskBundle,
     PercentileResult,
@@ -1158,16 +1160,15 @@ class PRSCatalog:
         Mirrors the ``_load_chip_coverage`` lazy-pull pattern. Returns None when the
         model is unavailable (e.g. offline first run with nothing cached).
         """
-        from just_prs.ancestry import artifact_paths
-
         model_dir = self.ancestry_dir
-        if not needs_pull(artifact_paths(model_dir, panel, build)["sites"]):
+        paths = ancestry_adapter.panel_paths(model_dir, panel, build)
+        if not any(needs_pull(path) for path in paths.values()):
             return model_dir
         try:
             pull_ancestry_model(model_dir, panel, build)
         except Exception as exc:  # noqa: BLE001 - lazy pull is best-effort
             logger.debug("Ancestry model HF pull failed: %s", exc)
-        return model_dir if artifact_paths(model_dir, panel, build)["sites"].exists() else None
+        return model_dir if all(not needs_pull(path) for path in paths.values()) else None
 
     def infer_ancestry(
         self,
@@ -1177,7 +1178,7 @@ class PRSCatalog:
         panel: str = "1000g",
         sample_build: str | None = None,
         resolution: str = "superpop",
-    ):
+    ) -> AncestryInference:
         """Infer a sample's genetic ancestry (super-population) — see AncestryInference.
 
         ``resolution="population"`` classifies at the model's fine-population level (e.g.
@@ -1191,37 +1192,15 @@ class PRSCatalog:
 
         Provide either ``genotypes_path`` (VCF/array/normalized parquet) or ``genotypes_lf``.
         """
-        from just_prs.ancestry import infer_ancestry as _infer
-        from just_prs.models import AncestryInference
-        from just_prs.vcf import detect_genome_build, read_genotypes
-
-        if genotypes_lf is None:
-            if genotypes_path is None:
-                raise ValueError("provide genotypes_path or genotypes_lf")
-            build = sample_build or detect_genome_build(genotypes_path) or "GRCh38"
-            genotypes_lf = read_genotypes(genotypes_path)
-        else:
-            build = sample_build or "GRCh38"
-
-        # Ancestry models are GRCh38-only — canonicalize by lifting non-GRCh38 samples to
-        # GRCh38 (the hom-ref-absent imputation runs at the GRCh38 model's pruned sites
-        # post-lift, so a native GRCh37 model would be redundant).
+        frame, build = ancestry_adapter.ancestry_input(genotypes_path, genotypes_lf, sample_build)
         model_build = _ANCESTRY_PANEL_BUILD.get(panel, "GRCh38")
-        if build != model_build:
-            from just_prs.liftover import lift_frame
-
-            lifted, _ = lift_frame(
-                genotypes_lf.collect(), build, model_build, chrom_col="chrom", pos_col="pos"
-            )
-            genotypes_lf = lifted.lazy()
-
         model_dir = self._ensure_ancestry_model(panel, model_build)
         if model_dir is None:
-            return AncestryInference(
-                panel=panel, genome_build=model_build, superpopulation="UNKNOWN",
-                confidence=0.0,
-            )
-        return _infer(model_dir, genotypes_lf, panel=panel, build=model_build, resolution=resolution)
+            return AncestryInference(panel=panel, genome_build=model_build, superpopulation="UNKNOWN")
+        return ancestry_adapter.infer_ancestry(
+            model_dir, ancestry_adapter.frame_for_build(frame, build, model_build),
+            panel=panel, build=model_build, resolution=resolution,
+        )
 
     def infer_ancestry_consensus(
         self,
@@ -1233,100 +1212,17 @@ class PRSCatalog:
         include_prive: bool = False,
         include_aadr: bool = False,
         resolution: str = "superpop",
-    ):
-        """Bayesian consensus ancestry fused across panels and methods — AncestryConsensus.
-
-        Runs single-panel inference on each panel and fuses every available method — each
-        panel's KNN posterior and PCA-NNLS mixture — into one consensus super-population via
-        a Laplace-smoothed product-of-experts (:func:`just_prs.ancestry.bayesian_consensus`).
-        The sample is read once; each panel's genotypes are lifted to that panel's model
-        build on demand (GRCh38 panels use the frame as-is, GRCh37 panels such as
-        ``aadr_ho`` are lifted 38→37), and lifts are memoized so each build is computed once.
-        When ``include_prive`` and the Privé reference is built locally, its continental
-        rollup is added as a third independent view (GRCh37 reference; lifted internally).
-        ``include_aadr`` appends the local-only AADR Human Origins panel to ``panels``.
-        ``resolution="population"`` makes each per-panel view carry its fine-population call
-        (``AncestryInference.fine_population``); the fused posterior stays at super-pop.
-        """
-        from just_prs.ancestry import bayesian_consensus
-        from just_prs.ancestry import infer_ancestry as _infer
-        from just_prs.models import AncestryConsensus
-        from just_prs.vcf import detect_genome_build, read_genotypes
-
-        if genotypes_lf is None:
-            if genotypes_path is None:
-                raise ValueError("provide genotypes_path or genotypes_lf")
-            build = sample_build or detect_genome_build(genotypes_path) or "GRCh38"
-            genotypes_lf = read_genotypes(genotypes_path)
-        else:
-            build = sample_build or "GRCh38"
-        # Materialize the sample once in its native build; lift per panel on demand.
-        native_frame = genotypes_lf.collect()
-        panel_list = list(panels)
-        if include_aadr and "aadr_ho" not in panel_list:
-            panel_list.append("aadr_ho")
-
-        _lift_cache: dict[str, pl.LazyFrame] = {build: native_frame.lazy()}
-
-        def _frame_for(model_build: str) -> pl.LazyFrame:
-            if model_build not in _lift_cache:
-                from just_prs.liftover import lift_frame
-
-                lifted, _ = lift_frame(
-                    native_frame, build, model_build, chrom_col="chrom", pos_col="pos"
-                )
-                _lift_cache[model_build] = lifted.lazy()
-            return _lift_cache[model_build]
-
-        per_panel: dict[str, object] = {}
-        methods: list[dict] = []
-        dists: list[dict[str, float]] = []
-        for panel in panel_list:
-            model_build = _ANCESTRY_PANEL_BUILD.get(panel, "GRCh38")
-            model_dir = self._ensure_ancestry_model(panel, model_build)
-            if model_dir is None:
-                continue
-            res = _infer(
-                model_dir, _frame_for(model_build),
-                panel=panel, build=model_build, resolution=resolution,
-            )
-            per_panel[panel] = res
-            if res.superpopulation == "UNKNOWN":
-                continue
-            methods.append({
-                "panel": panel, "method": "knn",
-                "superpopulation": res.superpopulation, "distribution": res.probabilities,
-            })
-            dists.append(res.probabilities)
-            if res.mixture:
-                top = max(res.mixture, key=res.mixture.get)
-                methods.append({
-                    "panel": panel, "method": "mixture",
-                    "superpopulation": top, "distribution": res.mixture,
-                })
-                dists.append(res.mixture)
-
-        if include_prive:
-            prive = self.infer_ancestry_prive(genotypes_lf=native_frame.lazy(), sample_build=build)
-            if prive and prive.get("continental"):
-                cont = prive["continental"]
-                methods.append({
-                    "panel": "prive", "method": "qp",
-                    "superpopulation": max(cont, key=cont.get), "distribution": cont,
-                })
-                dists.append(cont)
-
-        if not dists:
-            return AncestryConsensus(
-                consensus_superpopulation="UNKNOWN", per_panel=per_panel
-            )
-        label, posterior = bayesian_consensus(dists)
-        return AncestryConsensus(
-            consensus_superpopulation=label,
-            posterior=posterior,
-            confidence=posterior.get(label, 0.0),
-            methods=methods,
-            per_panel=per_panel,
+    ) -> AncestryConsensus:
+        """Pool panel readings with just-vcf, sharing one prepared facet per assembly."""
+        frame, build = ancestry_adapter.ancestry_input(genotypes_path, genotypes_lf, sample_build)
+        requested = (*panels, "aadr_ho") if include_aadr else panels
+        models = {}
+        for panel in dict.fromkeys(requested):
+            assembly = _ANCESTRY_PANEL_BUILD.get(panel, "GRCh38")
+            if self._ensure_ancestry_model(panel, assembly) is not None:
+                models[panel] = assembly
+        return ancestry_adapter.infer_panels(
+            frame, build, self.ancestry_dir, models, resolution, include_prive,
         )
 
     def infer_ancestry_prive(
@@ -1336,28 +1232,12 @@ class PRSCatalog:
         genotypes_lf: pl.LazyFrame | None = None,
         sample_build: str | None = None,
     ) -> dict[str, object] | None:
-        """Privé/bigsnpr 21-group ancestry proportions (finer resolution) — see prive.py.
-
-        Returns ``{"proportions": {group: frac}, "continental": {superpop: frac},
-        "n_variants_used": int}`` or None when the Privé reference is not built locally
-        (it is not published to HF — large GPL data; build via
-        ``just_prs.ancestry.prive.build_prive_reference``). GRCh38 samples are lifted to
-        the GRCh37 reference internally.
-        """
-        from just_prs.ancestry.prive import _ref_paths, estimate_prive_proportions
-        from just_prs.vcf import detect_genome_build, read_genotypes
-
-        ref_dir = self.ancestry_dir / "prive"
-        if not _ref_paths(ref_dir)["parquet"].exists():
+        """Return Privé group proportions and their continental rollup if installed."""
+        directory = self.ancestry_dir / "prive"
+        if not ancestry_adapter.prive_available(directory):
             return None
-        if genotypes_lf is None:
-            if genotypes_path is None:
-                raise ValueError("provide genotypes_path or genotypes_lf")
-            build = sample_build or detect_genome_build(genotypes_path) or "GRCh38"
-            genotypes_lf = read_genotypes(genotypes_path)
-        else:
-            build = sample_build or "GRCh38"
-        return estimate_prive_proportions(ref_dir, genotypes_lf, sample_build=build)
+        frame, build = ancestry_adapter.ancestry_input(genotypes_path, genotypes_lf, sample_build)
+        return ancestry_adapter.infer_prive(frame, build, directory)
 
     def assess_ancestry_coherence(
         self,
@@ -1583,7 +1463,7 @@ class PRSCatalog:
         sample_build: str | None = None,
         include_prive: bool = False,
         include_aadr: bool = False,
-    ):
+    ) -> SampleAncestry | None:
         """Compact :class:`SampleAncestry` summary for attaching to PRS results.
 
         Two complementary readouts from one VCF read: (1) the **super-population** comes
@@ -1596,17 +1476,7 @@ class PRSCatalog:
         canonicalize to super-pops and would flatten the consensus. Returns ``None`` when
         the super-pop is UNKNOWN (no model available or coverage below the floor).
         """
-        from just_prs.models import SampleAncestry
-        from just_prs.vcf import detect_genome_build, read_genotypes
-
-        # Read the genotypes once and reuse for both the super-pop consensus and the
-        # fine call (VCF read is the expensive step).
-        if genotypes_lf is None:
-            if genotypes_path is None:
-                raise ValueError("provide genotypes_path or genotypes_lf")
-            sample_build = sample_build or detect_genome_build(genotypes_path) or "GRCh38"
-            genotypes_lf = read_genotypes(genotypes_path)
-        genotypes_lf = genotypes_lf.collect().lazy()
+        genotypes_lf, sample_build = ancestry_adapter.ancestry_input(genotypes_path, genotypes_lf, sample_build)
 
         con = self.infer_ancestry_consensus(
             genotypes_lf=genotypes_lf, panels=panels, sample_build=sample_build,
@@ -1616,7 +1486,7 @@ class PRSCatalog:
             return None
 
         # Fine population: finest panel that is actually in play.
-        in_play = set(con.per_panel.keys()) | ({"aadr_ho"} if include_aadr else set())
+        in_play = set(con.per_panel)
         fine_panel = next((p for p in self._FINE_PANEL_PRIORITY if p in in_play), None)
         fine_pop = fine_conf = fine_mix = None
         if fine_panel is not None:

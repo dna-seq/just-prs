@@ -7,7 +7,7 @@ from eliot import start_action
 from pydantic import BaseModel, Field
 
 from just_prs.karyotype import Karyotype, infer_karyotype
-from just_prs.vcf import detect_genome_build, read_vcf_provenance, scan_vcf
+from just_prs.vcf import load_vcf_frame
 
 
 class VcfFilterConfig(BaseModel):
@@ -48,8 +48,8 @@ def _find_column_ci(schema_names: list[str], target: str) -> str | None:
 def _expand_pass_filters(pass_filters: list[str]) -> list[str]:
     """Expand the FILTER allow-list to cover the VCF "missing" sentinel.
 
-    The VCF spec uses ``.`` for an unfiltered/missing FILTER, but ``polars-bio``
-    decodes ``.`` as an empty string ``""``. So a config of ``["PASS", "."]``
+    The VCF spec uses ``.`` for an unfiltered/missing FILTER. Our normalized
+    frame stores that value as an empty string ``""``. So a config of ``["PASS", "."]``
     would never match GATK HaplotypeCaller-style records (FILTER=".") and would
     drop every row. Treat ``.`` and ``""`` as the same "no filter applied" value.
     """
@@ -57,64 +57,6 @@ def _expand_pass_filters(pass_filters: list[str]) -> list[str]:
     if "." in allowed or "" in allowed:
         allowed.update({".", ""})
     return list(allowed)
-
-
-def genotype_expr(
-    gt_col: str = "GT", ref_col: str = "ref", alt_col: str = "alt"
-) -> pl.Expr:
-    """Build a ``List[Utf8]`` genotype column from GT indices + REF/ALT alleles.
-
-    Allele indices in the GT string (e.g. ``"0/1"``) are mapped to actual allele
-    strings using REF (index 0) and ALT (index 1+).  polars-bio encodes
-    multi-allelic ALTs with ``|`` as separator (e.g. ``"A|G"``).
-
-    The two resolved alleles are sorted alphabetically so that ``["A","T"]``
-    and ``["T","A"]`` both become ``["A","T"]``.  A haploid GT (``"1"``, male
-    chrX/chrY, chrM) is one allele (``["G"]``).  Missing genotypes
-    (``"./."``, ``"."`` , or any unparseable GT) yield an empty list.
-    """
-    gt = pl.col(gt_col)
-    ref = pl.col(ref_col)
-    alt = pl.col(alt_col)
-
-    gt_normalized = gt.cast(pl.Utf8).str.replace_all(r"\|", "/")
-    parts = gt_normalized.str.split("/")
-
-    idx0_str = parts.list.get(0, null_on_oob=True)
-    # A haploid call ("1" on male chrX / chrM) has one allele, as in
-    # just_prs.vcf.gt_allele_indices.
-    haploid = parts.list.len() == 1
-    idx1_str = parts.list.get(1, null_on_oob=True)
-
-    is_missing = (
-        idx0_str.is_null()
-        | (idx0_str == ".")
-        | (~haploid & (idx1_str.is_null() | (idx1_str == ".")))
-    )
-
-    idx0 = idx0_str.cast(pl.Int64, strict=False)
-    idx1 = idx1_str.cast(pl.Int64, strict=False)
-
-    alleles = pl.concat_list([ref.cast(pl.Utf8)]).list.concat(
-        alt.cast(pl.Utf8).str.split("|")
-    )
-
-    allele0 = alleles.list.get(idx0, null_on_oob=True)
-    allele1 = alleles.list.get(idx1, null_on_oob=True)
-
-    pair = pl.concat_list([allele0, allele1]).list.sort()
-    empty = pl.lit([], dtype=pl.List(pl.Utf8))
-
-    return (
-        pl.when(is_missing | idx0.is_null() | allele0.is_null())
-        .then(empty)
-        .when(haploid)
-        .then(pl.concat_list([allele0]))
-        .when(idx1.is_null() | allele1.is_null())
-        .then(empty)
-        .otherwise(pair)
-        .alias("genotype")
-    )
 
 
 def normalize_vcf(
@@ -148,53 +90,9 @@ def normalize_vcf(
         output_path=str(output_path),
         format_fields=format_fields,
     ) as action:
-        lf = scan_vcf(
-            vcf_path,
-            info_fields=[],
-            format_fields=format_fields,
-        )
-
-        columns = lf.collect_schema().names()
-
-        select_exprs: list[pl.Expr] = [
-            pl.col("chrom").cast(pl.Utf8).str.replace("(?i)^chr", "").alias("chrom"),
-            pl.col("start").cast(pl.Int64),
-            pl.col("end").cast(pl.Int64),
-            pl.col("start").cast(pl.Int64).alias("pos"),
-        ]
-
-        id_col = _find_column_ci(columns, "id")
-        if id_col is not None:
-            select_exprs.append(pl.col(id_col).cast(pl.Utf8).alias("rsid"))
-
-        select_exprs.append(pl.col("ref").cast(pl.Utf8))
-        select_exprs.append(pl.col("alt").cast(pl.Utf8))
-
-        qual_col = _find_column_ci(columns, "qual")
-        if qual_col is not None:
-            select_exprs.append(pl.col(qual_col).cast(pl.Float64).alias("qual"))
-
-        filter_col = _find_column_ci(columns, "filter")
-        if filter_col is not None:
-            select_exprs.append(pl.col(filter_col).cast(pl.Utf8).alias("filter"))
-
-        for ff in format_fields:
-            actual = _find_column_ci(columns, ff)
-            if actual is not None:
-                if ff.upper() == "DP":
-                    select_exprs.append(pl.col(actual).cast(pl.Int64, strict=False).alias("DP"))
-                elif ff.upper() == "GT":
-                    select_exprs.append(pl.col(actual).cast(pl.Utf8).alias("GT"))
-                else:
-                    select_exprs.append(pl.col(actual).alias(ff))
-
-        lf = lf.select(select_exprs)
-
-        lf = lf.with_columns(genotype_expr())
-
-        # DataFusion-backed LazyFrames need collect() before aggregations
+        lf, provenance = load_vcf_frame(vcf_path, format_fields)
         df = lf.collect()
-        provenance = _genotype_provenance(vcf_path, df)
+        provenance = _genotype_provenance(provenance, df)
 
         # --- quality filters (applied on the materialized DataFrame) ---
         if config.pass_filters is not None:
@@ -262,9 +160,20 @@ def normalize_vcf(
 
 
 PROVENANCE_PREFIX = "just_prs."
+NORMALIZATION_VERSION = "2"
 
 
-def _genotype_provenance(vcf_path: Path, df: pl.DataFrame) -> dict[str, str]:
+def normalized_cache_is_current(output: Path, source: Path) -> bool:
+    """Reject stale, unreadable and pre-just-vcf normalizations."""
+    if not output.is_file() or output.stat().st_mtime_ns < source.stat().st_mtime_ns:
+        return False
+    try:
+        return read_genotype_provenance(output).get("normalization_version") == NORMALIZATION_VERSION
+    except (OSError, pl.exceptions.PolarsError):
+        return False
+
+
+def _genotype_provenance(provenance: dict[str, str], df: pl.DataFrame) -> dict[str, str]:
     """Header provenance plus the caller's ploidy model, read from the unfiltered calls.
 
     ``ploidy_model`` is ``sex_aware`` when the caller wrote a haploid X/Y GT,
@@ -272,10 +181,7 @@ def _genotype_provenance(vcf_path: Path, df: pl.DataFrame) -> dict[str, str]:
     ``diploid`` (every X/Y call written with two alleles, as DeepVariant 1.1.0
     does for a man).
     """
-    provenance = read_vcf_provenance(vcf_path)
-    build = detect_genome_build(vcf_path)
-    if build:
-        provenance["genome_build"] = build
+    provenance["normalization_version"] = NORMALIZATION_VERSION
     sex_contigs = df.filter(pl.col("chrom").is_in(["X", "Y"]))
     haploid_calls = sex_contigs.filter(
         pl.col("GT").is_not_null() & ~pl.col("GT").str.contains(r"[/|]") & (pl.col("GT") != ".")
@@ -305,7 +211,8 @@ def read_genotype_provenance(parquet_path: Path | str) -> dict[str, str]:
 
     Keys (when known): ``caller``, ``caller_version``, ``vcf_format``,
     ``declared_karyotype``, ``genome_build``, ``ploidy_model``, ``karyotype``,
-    ``karyotype_evidence`` (JSON), ``normalized_by``. Empty for a parquet
+    ``karyotype_evidence`` (JSON), ``normalized_by``, ``absence_means`` and
+    ``normalization_version``. Empty for a parquet
     written by something else.
     """
     metadata = pl.read_parquet_metadata(parquet_path)

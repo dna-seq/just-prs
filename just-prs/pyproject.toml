@@ -25,6 +25,7 @@ dependencies = [
     "numpy>=2.5.2,<3.0",
     "pyyaml>=6.0.3",
     "filelock>=3.12",
+    "just-vcf[ancestry]>=0.1.0",
 ]
 
 [project.optional-dependencies]
@@ -62,6 +63,7 @@ prs = "just_prs.cli:run"
 
 [tool.pytest.ini_options]
 markers = [
+    "network: requires access to external data services",
     "plink2: tests that require the PLINK2 binary (auto-downloaded if not in PATH)",
 ]
 

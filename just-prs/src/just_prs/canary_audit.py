@@ -465,13 +465,13 @@ def upsert_canary_score_rows(cache_dir: Path, rows: pl.DataFrame) -> Path:
 
 
 def _normalized_canary_parquet(cache_dir: Path, sample: CanarySample) -> Path:
-    from just_prs.normalize import normalize_vcf
+    from just_prs.normalize import normalize_vcf, normalized_cache_is_current
 
     out_dir = cache_dir / "normalized" / "canary"
     out_dir.mkdir(parents=True, exist_ok=True)
     out_path = out_dir / f"{sample.label}.parquet"
     source = sample.vcf_path
-    if out_path.exists() and out_path.stat().st_mtime >= source.stat().st_mtime:
+    if normalized_cache_is_current(out_path, source):
         return out_path
     return normalize_vcf(source, out_path)
 

@@ -55,7 +55,7 @@ def test_manifest_parses_to_plausible_marker_count(cache_dir: Path) -> None:
 def test_typed_positions_unique_and_cached(cache_dir: Path, typed_positions: pl.DataFrame) -> None:
     """Typed positions are unique (chr, pos) and survive a parquet round-trip."""
     assert typed_positions.height == typed_positions.unique(["chr_norm", "pos"]).height
-    cache_path = cache_dir / "chip_manifests" / "gsa_v3_positions.parquet"
+    cache_path = cache_dir / "chip_manifests" / "gsa_v3_GRCh38_positions.parquet"
     assert cache_path.exists()
     reread = chip_typed_positions("gsa_v3", cache_dir)
     assert reread.height == typed_positions.height

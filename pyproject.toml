@@ -50,5 +50,6 @@ dev = [
 
 [tool.pytest.ini_options]
 markers = [
+    "network: requires access to external data services",
     "plink2: tests that require the PLINK2 binary (auto-downloaded if not in PATH)",
 ]

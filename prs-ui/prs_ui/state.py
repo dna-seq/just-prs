@@ -27,9 +27,9 @@ from just_prs.ftp import (
     download_metadata_sheet,
     stream_scoring_file,
 )
-from just_prs.normalize import VcfFilterConfig, normalize_vcf
+from just_prs.normalize import VcfFilterConfig, normalize_vcf, normalized_cache_is_current
 from just_prs.scoring import ensure_scoring_file
-from just_prs.vcf import detect_genome_build
+from just_prs.vcf import detect_genome_build, read_genotypes
 from just_prs.viz import (
     FINE_POPULATION_LABELS,
     IGSR_POPULATION_URL,
@@ -418,7 +418,7 @@ class GenomicGridState(LazyFrameGridMixin, AppState):
         (coverage below the floor) so the upload flow never breaks on it.
         """
         try:
-            genotypes_lf = pl.scan_parquet(parquet_path)
+            genotypes_lf = read_genotypes(parquet_path)
             inference = mixin._catalog.infer_ancestry(
                 genotypes_lf=genotypes_lf,
                 sample_build=build or "GRCh38",
@@ -626,14 +626,7 @@ class GenomicGridState(LazyFrameGridMixin, AppState):
         output_path = self._normalized_parquet_path(src)
         output_path.parent.mkdir(parents=True, exist_ok=True)
 
-        # Content-aware cache: reuse an existing normalized parquet when it is at
-        # least as recent as the source VCF.  Re-normalizing a large VCF on every
-        # upload is the main cause of the "normalization never finishes" regression.
-        cache_fresh = (
-            output_path.exists()
-            and output_path.stat().st_mtime >= src.stat().st_mtime
-        )
-        if not cache_fresh:
+        if not normalized_cache_is_current(output_path, src):
             config = VcfFilterConfig(
                 pass_filters=["PASS", "."],
                 sex=sex if sex else None,

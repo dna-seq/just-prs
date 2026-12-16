@@ -105,6 +105,10 @@ class ManifestEntry(BaseModel):
 #: ``scores`` and ``reference_panel`` are classified per-file (see ``_classify_*``)
 #: because they mix classes; the entry here documents their default.
 CACHE_MANIFEST: dict[str, ManifestEntry] = {
+    "just-vcf": ManifestEntry(
+        artifact_class=ArtifactClass.RUNTIME,
+        note="just-vcf input spills and reader statistics",
+    ),
     "metadata": ManifestEntry(
         artifact_class=ArtifactClass.RUNTIME,
         note="Cleaned PGS Catalog metadata parquets",

@@ -56,15 +56,13 @@ def detect_genome_build(vcf_path: Path | str) -> str | None:
     from just_vcf.assembly import infer_assembly
     from just_vcf.loaders.vcf import read_header
 
-    try:
-        loaded = _load(path)
-    except just_vcf.NoSampleError:
-        # Sites-only files have no facet. Use the loader's two sources.
-        source = just_vcf.sniff(path)
-        with just_vcf.open_payload(source) as stream:
-            header, _ = read_header(stream)
-        return source.build or infer_assembly(header.contigs).label
-    return loaded.facets.select("assembly_label").unique().collect().item()
+    # The header alone decides, from the two sources a load's facet uses: the build it
+    # states, else its contig lengths. A load reads the whole genome (47 s on a WGS VCF),
+    # and web apps call this from an event handler.
+    source = just_vcf.sniff(path)
+    with just_vcf.open_payload(source) as stream:
+        header, _ = read_header(stream)
+    return source.build or infer_assembly(header.contigs).label
 
 
 def _gt_text() -> pl.Expr:

@@ -181,3 +181,36 @@ def test_optional_format_fields(tmp_path: Path) -> None:
     src.write_text(src.read_text().replace("#CHROM", declarations + "#CHROM"))
     out = normalize_vcf(src, tmp_path / "n.parquet", format_fields=["AD", "PL", "XX"])
     assert pl.read_parquet(out).select("GT", "AD", "PL", "XX").rows() == [("0/1", [10, 7], [21, 0, 88], 12)]
+
+
+_CONTIGS = {
+    "GRCh38": "##contig=<ID=chr1,length=248956422>\n##contig=<ID=chr2,length=242193529>\n##contig=<ID=chr3,length=198295559>\n",
+    "GRCh37": "##contig=<ID=1,length=249250621>\n##contig=<ID=2,length=243199373>\n##contig=<ID=3,length=198022430>\n",
+}
+
+
+@pytest.mark.parametrize(("header", "expected"), [
+    (_CONTIGS["GRCh38"], "GRCh38"),
+    (_CONTIGS["GRCh37"], "GRCh37"),
+    ("##reference=file:///ref/hg19.fa\n", "GRCh37"),
+    ("##reference=hg19\n" + _CONTIGS["GRCh38"], "GRCh37"),  # a stated build wins over the lengths
+    ("", None),
+])
+def test_build_detection_reads_the_header_only(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, header: str, expected: str | None,
+) -> None:
+    """Web apps call it from an event handler: it must not load the genome, and must agree with a load."""
+    import just_vcf
+
+    spill = tmp_path / "spill"
+    monkeypatch.setenv("JUST_VCF_CACHE_DIR", str(spill))
+    path = tmp_path / "sample.vcf"
+    path.write_text(
+        "##fileformat=VCFv4.2\n" + header
+        + '##FORMAT=<ID=GT,Number=1,Type=String,Description="Genotype">\n'
+        + "#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\tS\n1\t100\t.\tA\tG\t.\tPASS\t.\tGT\t0/1\n"
+    )
+    assert detect_genome_build(path) == expected
+    assert not list(spill.rglob("*.parquet"))
+    assert just_vcf.load(path).facets.select("assembly_label").collect().item() == expected
+    assert list(spill.rglob("*.parquet"))  # a load does spill, so the check above can fail

@@ -1207,7 +1207,7 @@ requires-dist = [
     { name = "h5py", marker = "extra == 'prscs'", specifier = ">=3.16.0" },
     { name = "httpx", specifier = ">=0.28.1" },
     { name = "huggingface-hub", specifier = ">=1.29.0,<2.0" },
-    { name = "just-vcf", extras = ["ancestry"], specifier = ">=0.1.0" },
+    { name = "just-vcf", extras = ["ancestry"], specifier = ">=0.1.0,<0.2" },
     { name = "numpy", specifier = ">=2.5.2,<3.0" },
     { name = "pgenlib", marker = "sys_platform != 'win32' and extra == 'reference'", specifier = ">=0.94.1" },
     { name = "platformdirs", specifier = ">=4.11.7" },

@@ -1,6 +1,6 @@
 # Adopting just-vcf as the genotype backend
 
-**Status (2026-12-16): Phases 1 and 2 implemented.** Branch `build/just-vcf`. Pin: `just-vcf[ancestry]>=0.1.0` from PyPI.
+**Status (2026-12-16): Phases 1 and 2 implemented. Phase 3 trial complete.** Branch `build/just-vcf`. Pin: `just-vcf[ancestry]>=0.1.0` from PyPI.
 
 winternewt, 2026-12-16: "see just-dna-lite just-vcf branch and do same. Adopt as backend, retire our superseeded
 code, suggest our code for adoption if you see it as belonging there"; and "Yes, ancestry moves there".
@@ -71,7 +71,7 @@ just-dna-lite read, and the plink2 panel build in prs-pipeline, which calls `jus
 - `vcf.site_allele_match_expr` (added 2026-12-16 for PR #14) goes with its two callers. PR #14's cases (homozygous array
   calls, no-calls) become tests of the adapter, so the contributor's fix stays pinned.
 
-## Phase 3: consumer arrays, after a look at their REF
+## Phase 3: consumer arrays (trial done)
 
 just-vcf loads many more vendors, and detects chips better than `arrays.detect_chip_generation`. But it gives an array
 row no REF until `resolve_ref` reads one from a local reference store (about 1 GB per build), while `normalize_array`
@@ -116,3 +116,24 @@ genotype tokens. Stripping the remaining `chr` prefix on non-primary contigs acc
 17,039 rows in Livia's direct loader comparison. PGS001108 matched 18,383 sites for Anton
 and 18,631 for Livia on both readers. DuckDB scores differed by less than 1e-12.
 See [ancestry results](sample-ancestry-methodology.md) for the panel comparison.
+
+## Array trial without a reference store
+
+On 2026-12-16, `just_vcf.load` 0.1.0 accepted all four rows of a synthetic
+23andMe TSV with a build 37 header. It recognized `23andme`, `GRCh37` and
+`callset_type=array` with `absence_means=unknown`. It warned that four rows
+were too few to identify a chip generation. It refused no rows and produced
+no blocks.
+
+| Contig | `source_gt` | `gt_alleles` |
+|---|---|---|
+| 1 | `AG` | `["A", "G"]` |
+| 1 | `GG` | `["G", "G"]` |
+| 1 | `--` | `[null, null]` |
+| X | `T` | `["T"]` |
+
+Identifiers and positions survived. `ref`, `source_ref`, `alts` and numeric
+`gt` were null throughout. The observed letters suffice for our current
+encoding, including `ref=alt` for homozygotes, provided null alleles are
+handled as missing. This trial leaves `arrays.py` unchanged. It did not
+test full-size chip detection, other vendors, strand conventions or indels.

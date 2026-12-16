@@ -1,11 +1,14 @@
 """Offline grid and dashboard tests against the real catalog and Reflex states."""
 
 import asyncio
+import json
 import sys
-from concurrent.futures import ThreadPoolExecutor
+from collections.abc import Callable
+from concurrent.futures import Future, ThreadPoolExecutor
+from copy import deepcopy
 from cProfile import Profile
 from pathlib import Path
-from threading import Barrier
+from threading import Barrier, Thread
 from types import FrameType
 
 import polars as pl
@@ -251,3 +254,145 @@ def test_select_by_query_uses_warmed_frames(catalog: CountingCatalog) -> None:
     mixin.PRSComputeStateMixin.select_filtered_scores(visitor)
     assert visitor.selected_pgs_ids == ["PGS000002", "PGS000003"]
     assert catalog.builds == 2
+
+
+def _render_inputs() -> tuple[list[dict], list[dict]]:
+    samples = [
+        {"label": "a", "color": "#113377", "ancestry": "EUR"},
+        {"label": "b", "color": "#662244", "ancestry": "AFR"},
+    ]
+    results = [
+        {
+            "pgs_id": f"PGS{i:06}", "sample": sample["label"], "trait": trait,
+            "trait_reported": trait, "trait_efo": trait.lower(), "trait_efo_id": "OBA_000001",
+            "score": 0.2, "match_rate": 90.0, "quality_label": "High",
+            "synthetic_quality": 90.0, "synthetic_quality_label": "High",
+            "percentile": str(60 + j), "pct_AFR": str(54 + j), "pct_EUR": str(70 + j),
+            "risk_estimate_methods": ["OR per SD"], "risk_estimates_by_method": {"OR per SD": "2.5%"},
+            "build_mismatch": True, "detected_genome_build": "GRCh38",
+        }
+        for i, trait in enumerate(("Height", "Weight"))
+        for j, sample in enumerate(samples)
+    ]
+    return results, samples
+
+
+def _in_worker[T](build: Callable[[], T]) -> T:
+    """Return a worker's actual output and propagate any exception to pytest."""
+    output: Future[T] = Future()
+
+    def run() -> None:
+        try:
+            output.set_result(build())
+        except BaseException as exc:
+            output.set_exception(exc)
+
+    thread = Thread(target=run)
+    thread.start()
+    thread.join(timeout=60)
+    return output.result(timeout=0)
+
+
+@pytest.mark.parametrize("show_risk", [True, False])
+def test_build_results_grid_in_worker(show_risk: bool) -> None:
+    from prs_ui import build_results_grid
+
+    results, samples = _render_inputs()
+    original = deepcopy((results, samples))
+    grid = _in_worker(lambda: build_results_grid(
+        results, samples=samples, selected_ancestry="AFR", selected_reference_populations=["AFR", "EUR"],
+        genome_build="GRCh37", show_all_risk_estimates=show_risk,
+    ))
+    assert (results, samples) == original
+    json.dumps(grid)
+
+    visitor = state.ComputeGridState(_reflex_internal_init=True)
+    visitor.prs_results = results
+    visitor.prs_samples = samples
+    visitor.selected_ancestry = "AFR"
+    visitor.selected_reference_populations = ["AFR", "EUR"]
+    visitor.genome_build = "GRCh37"
+    visitor.show_all_risk_estimates = show_risk
+    visitor._build_prs_results_grid()
+    assert grid == (visitor.prs_results_rows, visitor.prs_results_columns, visitor.prs_results_column_groups)
+    assert [group["groupId"] for group in grid[2]] == (
+        ["pop_percentiles", "risk_estimates"] if show_risk else ["pop_percentiles"]
+    )
+
+
+@pytest.mark.parametrize(("selected", "expected"), [("weight", "weight"), ("PGS000000", "height")])
+def test_build_trait_summary_in_worker(catalog: CountingCatalog, selected: str, expected: str) -> None:
+    from prs_ui import build_trait_summary_rows
+
+    pl.DataFrame({
+        "pgs_id": ["PGS000000", "PGS000001"], "superpopulation": ["AFR", "AFR"],
+        "mean": [0., 0.], "std": [1., 1.], "n": [200, 200], "n_variants": [100, 90],
+        "trait_reported": ["Height", "Weight"],
+    }).write_parquet(catalog.percentiles_dir / "1000g_distributions.parquet")
+    pl.DataFrame(schema={"pgs_id": pl.String, "severity": pl.String}).write_parquet(
+        catalog.percentiles_dir / "1000g_distribution_quality_issues.parquet"
+    )
+    results, samples = _render_inputs()
+    original = deepcopy((results, samples))
+    reports_before = dict(mixin._TRAIT_CHART_CACHE)
+    rows, columns, charts = _in_worker(lambda: build_trait_summary_rows(
+        results, "ontology", "high_moderate", "AFR", "selected",
+        samples=samples, selected_result_id=selected, catalog=catalog,
+        large_chart_threshold=1, large_chart_height=460, large_chart_max_width=1700,
+    ))
+    assert (results, samples) == original
+    assert mixin._TRAIT_CHART_CACHE == reports_before
+    json.dumps((rows, columns, charts))
+
+    visitor = state.TraitBrowserState(_reflex_internal_init=True)
+    visitor.prs_results = results
+    visitor.prs_samples = samples
+    visitor.trait_dashboard_population = "AFR"
+    visitor.trait_group_by = "ontology"
+    visitor.selected_result_id = selected
+    mixin.PRSComputeStateMixin.build_trait_summary(visitor, 1, 460, 1700)
+    assert rows == visitor.trait_summary_rows
+    assert columns == visitor.trait_summary_columns
+    assert visitor.selected_result_id == expected
+    assert visitor.selected_result_html
+    assert charts == {expected: {
+        "spec": visitor.selected_result_spec, "html": visitor.selected_result_html,
+        "height": visitor.selected_result_html_height, "info": visitor.selected_result_info,
+    }}
+
+    # The embedder can publish the same output without calling the renderer again.
+    recipient = state.TraitBrowserState(_reflex_internal_init=True)
+    recipient.trait_dashboard_population = "AFR"
+    recipient.trait_group_by = "ontology"
+    recipient._apply_trait_summary(rows, columns, charts)
+    assert recipient.selected_result_info == visitor.selected_result_info
+    assert recipient.selected_result_html == visitor.selected_result_html
+    assert recipient.status_message == visitor.status_message
+    assert recipient._trait_chart_scope != visitor._trait_chart_scope
+    assert mixin.get_cached_trait_chart(recipient._trait_chart_cache_key(expected)) == {
+        key: charts[expected][key] for key in ("spec", "html", "height")
+    }
+
+
+@pytest.mark.parametrize("empty", [True, False])
+def test_summary_in_worker_without_open_chart(catalog: CountingCatalog, empty: bool) -> None:
+    from prs_ui import build_trait_summary_rows
+
+    results, samples = _render_inputs()
+    mode = "grouped" if empty else "individual"
+    results = [] if empty else results[:1]
+    samples = [] if empty else samples[:1]
+    rows, columns, charts = _in_worker(lambda: build_trait_summary_rows(
+        results, samples=samples, view_mode=mode, catalog=catalog,
+    ))
+    assert charts == {}
+    visitor = state.ComputeGridState(_reflex_internal_init=True)
+    visitor.prs_results = results
+    visitor.prs_samples = samples
+    visitor.prs_view_mode = mode
+    visitor.selected_result_id = "PGS000000"
+    mixin.PRSComputeStateMixin.build_trait_summary(visitor)
+    assert rows == visitor.trait_summary_rows
+    assert columns == visitor.trait_summary_columns
+    assert visitor.trait_summary_visible == (not empty)
+    assert visitor.selected_result_id == "PGS000000"

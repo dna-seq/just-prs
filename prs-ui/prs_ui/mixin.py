@@ -123,7 +123,6 @@ def overflow_result_rows(rows: list[dict[str, Any]], limit: int = VISIBLE_RESULT
 
 # Rendered trait reports are rebuilt from already-computed rows. Cache them so
 # switching Heart disease ↔ Intelligence does not re-run Altair + HTML each click.
-_DISTRIBUTIONS_DF: pl.DataFrame | None = None
 _TRAIT_CHART_CACHE: dict[str, dict[str, Any]] = {}
 
 
@@ -183,9 +182,7 @@ def clear_cached_trait_charts() -> None:
 
 
 def clear_chart_caches() -> None:
-    """Drop cached distributions and rendered trait reports."""
-    global _DISTRIBUTIONS_DF
-    _DISTRIBUTIONS_DF = None
+    """Drop rendered reports. The catalog invalidates distributions on refresh."""
     clear_cached_trait_charts()
 
 
@@ -1841,6 +1838,1991 @@ def merge_loaded_grid_selection(
     return list(dict.fromkeys([*preserved, *within_scope]))
 
 
+def _detected_sample_ancestries(samples: list[dict]) -> list[str]:
+    """Distinct 1000G superpopulations inferred for loaded samples."""
+    codes: list[str] = []
+    seen: set[str] = set()
+    for sample in samples:
+        code = str(sample.get("ancestry") or "").upper()
+        if code not in SUPERPOPULATIONS or code in seen:
+            continue
+        seen.add(code)
+        codes.append(code)
+    return codes
+
+
+def _sample_ancestry_for_row(row: dict[str, Any], samples: list[dict], selected_ancestry: str) -> str:
+    """Detected superpopulation for this result row's sample, else the majority."""
+    label = str(row.get("sample") or "")
+    if label:
+        for sample in samples:
+            if str(sample.get("label") or "") != label:
+                continue
+            code = str(sample.get("ancestry") or "").upper()
+            if code in SUPERPOPULATIONS:
+                return code
+            break
+    return selected_ancestry
+
+
+def _sample_color_map(samples: list[dict]) -> dict[str, str]:
+    """``{label: color}`` from the sample registry (CLI palette order)."""
+    return {
+        str(s.get("label") or ""): str(s.get("color") or sample_color(i))
+        for i, s in enumerate(samples)
+    }
+
+
+def _build_trait_summary_columns() -> list[dict]:
+    """Build column definitions for the trait-level summary grid."""
+    from reflex_mui_datagrid.models import ColumnDef
+
+    _SIGNAL_COLORS: dict[str, str] = {
+        "Consistently elevated": "#c62828",
+        "Elevated in some models": "#e65100",
+        "Mixed": "#f57f17",
+        "Possible outlier": "#6a1b9a",
+        "Only one model": "#757575",
+        "Mostly average": "#2e7d32",
+        "Consistently high (favourable)": "#2e7d32",
+        "High in some models (favourable)": "#2e7d32",
+        "Consistently high": "#1565c0",
+        "High in some models": "#1565c0",
+    }
+    _SIGNAL_BG: dict[str, str] = {
+        "Consistently elevated": "#ffebee",
+        "Elevated in some models": "#fff3e0",
+        "Mixed": "#fffde7",
+        "Possible outlier": "#f3e5f5",
+        "Only one model": "#f5f5f5",
+        "Mostly average": "#e8f5e9",
+        "Consistently high (favourable)": "#e8f5e9",
+        "High in some models (favourable)": "#e8f5e9",
+        "Consistently high": "#e3f2fd",
+        "High in some models": "#e3f2fd",
+    }
+    _CONSISTENCY_COLORS: dict[str, str] = {
+        "Consistent": "#2e7d32",
+        "Some variation": "#f57f17",
+        "Wide spread": "#c62828",
+        "Possible outlier": "#6a1b9a",
+        "Only one model": "#757575",
+    }
+    _CONSISTENCY_BG: dict[str, str] = {
+        "Consistent": "#e8f5e9",
+        "Some variation": "#fff3e0",
+        "Wide spread": "#ffebee",
+        "Possible outlier": "#f3e5f5",
+        "Only one model": "#f5f5f5",
+    }
+    _QUALITY_COLORS: dict[str, str] = {
+        "High": "#2e7d32",
+        "Normal": "#1565c0",
+        "Moderate": "#f57f17",
+        "Low": "#c62828",
+        "Very Low": "#c62828",
+        "N/A": "#757575",
+    }
+    _QUALITY_BG: dict[str, str] = {
+        "High": "#e8f5e9",
+        "Normal": "#e3f2fd",
+        "Moderate": "#fff3e0",
+        "Low": "#ffebee",
+        "Very Low": "#ffebee",
+        "N/A": "#f5f5f5",
+    }
+
+    _RELIABILITY_COLORS: dict[str, str] = {
+        "Reliable": "#2e7d32",
+        "Partial match": "#f57f17",
+        "⚠ UNRELIABLE": "#ffffff",
+        "No percentile": "#757575",
+    }
+    _RELIABILITY_BG: dict[str, str] = {
+        "Reliable": "#e8f5e9",
+        "Partial match": "#fff3e0",
+        "⚠ UNRELIABLE": "#c62828",
+        "No percentile": "#f5f5f5",
+    }
+
+    columns = [
+        ColumnDef(field="trait", header_name="Trait", min_width=180, flex=1),
+        ColumnDef(
+            field="higher_percentile_means",
+            header_name="Higher percentile means",
+            min_width=220,
+            flex=1,
+            description=(
+                "The curated concept axis the percentiles are aligned to. Models that "
+                "point the other way are flipped; models in curation review or without a "
+                "curated direction are listed but not counted."
+            ),
+        ),
+        ColumnDef(
+            field="not_counted", header_name="Not counted", type="number", min_width=110,
+            description="Models listed in the group but left out of its numbers (in review, uncurated, or another concept).",
+        ),
+        ColumnDef(
+            field="reported_traits",
+            header_name="Reported Trait",
+            min_width=280,
+            flex=2,
+            description=(
+                "PGS Catalog reported phenotype(s). Several reported outcomes "
+                "can share one mapped ontology term."
+            ),
+        ),
+        ColumnDef(field="trait_efo_id", header_name="EFO ID", min_width=140),
+        ColumnDef(
+            field="heritability",
+            header_name="Heritability (h²)",
+            min_width=260,
+            description=(
+                "Population-level heritability: the fraction of trait variation "
+                "statistically associated with genetic differences in a studied population."
+            ),
+        ),
+        ColumnDef(
+            field="reliability", header_name="Data Reliability", min_width=160,
+            cell_renderer_type="badge",
+            cell_renderer_config={
+                "colorMap": _RELIABILITY_COLORS,
+                "bgColorMap": _RELIABILITY_BG,
+            },
+        ),
+        ColumnDef(
+            field="overall_signal", header_name="Signal", min_width=170,
+            cell_renderer_type="badge",
+            cell_renderer_config={
+                "colorMap": _SIGNAL_COLORS,
+                "bgColorMap": _SIGNAL_BG,
+            },
+        ),
+        ColumnDef(
+            field="best_model_pctl", header_name="Percentile (most reliable model)", type="number", min_width=200,
+            description="Percentile from the highest-quality model with usable model coverage (≥50%) — quality ranking, not best outcome",
+            cell_renderer_type="progress_bar",
+            cell_renderer_config={
+                "color": "#5b5bd6", "trackColor": "#e0e0e0", "showValue": True,
+            },
+        ),
+        ColumnDef(
+            field="typical_percentile", header_name="Median Pctl (usable models)", type="number", min_width=200,
+            description="Median percentile across models with model coverage ≥50% only",
+            cell_renderer_type="progress_bar",
+            cell_renderer_config={
+                "color": "#7c7cc9", "trackColor": "#e0e0e0", "showValue": True,
+            },
+        ),
+        ColumnDef(
+            field="highest_percentile", header_name="Highest Pctl.", type="number", min_width=140,
+            cell_renderer_type="progress_bar",
+            cell_renderer_config={
+                "color": "#c62828", "trackColor": "#ffcdd2", "showValue": True,
+            },
+        ),
+        ColumnDef(field="best_absolute_risk", header_name="Abs. Risk (median)", min_width=170),
+        ColumnDef(field="risk_vs_average", header_name="vs Average", min_width=110),
+        ColumnDef(field="n_models", header_name="Models", type="number", min_width=90),
+        ColumnDef(field="usable_models", header_name="Usable Models", type="number", min_width=130,
+                  description="Models with model coverage ≥50%"),
+        ColumnDef(field="high_confidence_models", header_name="High Quality Models", type="number", min_width=150),
+        ColumnDef(field="high_confidence_median", header_name="High Quality Median", min_width=160),
+        ColumnDef(field="percentile_range", header_name="Pctl. Range", min_width=110),
+        ColumnDef(
+            field="consistency", header_name="Consistency", min_width=140,
+            cell_renderer_type="badge",
+            cell_renderer_config={
+                "colorMap": _CONSISTENCY_COLORS,
+                "bgColorMap": _CONSISTENCY_BG,
+            },
+        ),
+        ColumnDef(
+            field="best_quality", header_name="Best Quality", min_width=120,
+            cell_renderer_type="badge",
+            cell_renderer_config={
+                "colorMap": _QUALITY_COLORS,
+                "bgColorMap": _QUALITY_BG,
+            },
+        ),
+        ColumnDef(field="best_metric", header_name="Best Metric", min_width=150),
+        ColumnDef(
+            field="best_match_rate", header_name="Best Coverage", type="number", min_width=130,
+            cell_renderer_type="progress_bar",
+            cell_renderer_config={
+                "color": "#43a047", "trackColor": "#e8e8e8", "showValue": True,
+            },
+        ),
+        ColumnDef(field="outlier_ids", header_name="Outlier IDs", min_width=140),
+        ColumnDef(field="pgs_ids", header_name="PGS IDs", min_width=220),
+    ]
+    return [column.dict() for column in columns]
+
+
+def _set_container_width(spec: dict) -> dict:
+    """Patch a Vega-Lite spec to use responsive container width."""
+    spec["width"] = "container"
+    if "vconcat" in spec:
+        for sub in spec["vconcat"]:
+            sub["width"] = "container"
+    if "hconcat" in spec:
+        for sub in spec["hconcat"]:
+            sub["width"] = "container"
+    return spec
+
+
+def _generate_default_spec() -> dict:
+    """Placeholder bell curve spec shown when no result is selected."""
+    import altair as alt
+
+    curve = _std_bell_curve_data(n_points=150)
+    source = alt.Data(values=curve)
+    area = (
+        alt.Chart(source)
+        .mark_area(opacity=0.15, color="#455A64")
+        .encode(
+            x=alt.X("z_score:Q", title="Z-Score"),
+            y=alt.Y("density:Q", title="Density"),
+        )
+    )
+    line = (
+        alt.Chart(source)
+        .mark_line(color="#455A64", strokeWidth=1.5, opacity=0.5)
+        .encode(x="z_score:Q", y="density:Q")
+    )
+    label = (
+        alt.Chart(alt.Data(values=[{"z_score": 0, "density": 0.42, "text": "Select a result to view its distribution"}]))
+        .mark_text(fontSize=14, color="#999")
+        .encode(x="z_score:Q", y="density:Q", text="text:N")
+    )
+    chart = (
+        alt.layer(area, line, label)
+        .properties(width="container", height=300, title="PRS Distribution")
+        .configure_axis(grid=False)
+        .configure_view(strokeWidth=0)
+    )
+    return chart.to_dict()
+
+
+def _empty_trait_chart_payload() -> dict[str, Any]:
+    return {
+        "spec": _generate_default_spec(),
+        "html": "",
+        "height": "900px",
+    }
+
+
+def _trait_row_for_display(summary_rows: list[dict], trait_display: str) -> dict[str, Any] | None:
+    """Find the current trait-summary row for a concise or raw trait label."""
+    wanted = _concise_trait_label(trait_display)
+    for tr in summary_rows:
+        row_trait = str(tr.get("trait") or "")
+        if row_trait == trait_display or _concise_trait_label(row_trait) == wanted:
+            return tr
+    return None
+
+
+def _trait_result_info(trait: str, trait_row: dict[str, Any] | None) -> dict[str, Any]:
+    info: dict[str, Any] = {"trait": trait}
+    if not trait_row:
+        return info
+    info.update({
+        "n_models": trait_row.get("n_scoped", trait_row.get("n_models")),
+        "typical_percentile": trait_row.get("typical_percentile"),
+        "best_model_pctl": trait_row.get("best_model_pctl"),
+        "best_pgs_id": trait_row.get("best_pgs_id"),
+        "reliability": trait_row.get("reliability"),
+        "overall_signal": trait_row.get("overall_signal"),
+        "best_absolute_risk": trait_row.get("best_absolute_risk"),
+        "population_average": trait_row.get("population_average"),
+        "scope_label": trait_row.get("scope_label"),
+    })
+    return info
+
+
+def _chart_distributions(catalog: PRSCatalog) -> pl.DataFrame | None:
+    """Share only public reference data across renders of the same catalog."""
+    try:
+        return catalog._cached(
+            ("ui_distributions",), lambda: catalog.reference_distributions(panel="1000g").collect()
+        )
+    except Exception:
+        return None
+
+
+def _render_trait_chart(
+    trait_display: str,
+    trait_row: dict[str, Any] | None,
+    results: list[dict],
+    *,
+    catalog: PRSCatalog,
+    ancestry: str,
+    percentile_source: str,
+    model_scope: str,
+    multi: bool,
+    genotypes_path: str,
+) -> dict[str, Any]:
+    """Render the same report for an initial selection and a later row click."""
+    dist_df = _chart_distributions(catalog)
+    if dist_df is None or dist_df.height == 0:
+        return _empty_trait_chart_payload()
+
+    pgs_ids: set[str] = set()
+    if trait_row and trait_row.get("pgs_ids"):
+        pgs_ids = {pid.strip() for pid in str(trait_row["pgs_ids"]).split(",") if pid.strip()}
+
+    user_results = [
+        r for r in results
+        if r.get("pgs_id") in pgs_ids and r.get("score") is not None
+    ] if pgs_ids else [
+        r for r in results
+        if r.get("score") is not None
+    ]
+    chart_user_results = []
+    for row in user_results:
+        chart_row = dict(row)
+        absolute_risk_percent = row.get("absolute_risk_percent")
+        population_average_percent = row.get("population_average_percent")
+        chart_row["absolute_risk"] = (
+            float(absolute_risk_percent) / 100.0
+            if isinstance(absolute_risk_percent, int | float)
+            else row.get("absolute_risk")
+        )
+        chart_row["population_prevalence"] = (
+            float(population_average_percent) / 100.0
+            if isinstance(population_average_percent, int | float)
+            else None
+        )
+        chart_row["risk_ratio"] = (
+            float(row["risk_ratio_value"])
+            if isinstance(row.get("risk_ratio_value"), int | float)
+            else None
+        )
+        pct, _panel = resolve_row_percentile(
+            chart_row,
+            percentile_source=percentile_source,
+            selected_ancestry=ancestry,
+        )
+        if pct is not None:
+            chart_row["percentile"] = pct
+        if percentile_source == "selected":
+            chart_row.pop("z_score", None)
+        chart_row = refresh_row_absolute_risk(
+            chart_row,
+            catalog,
+            percentile_source=percentile_source,
+            selected_ancestry=ancestry,
+        )
+        chart_user_results.append(chart_row)
+
+    # Multi-sample: group per-sample rows CLI-style ({label: rows}), keep
+    # the first sample's rows as the primary ``user_results`` list.  The
+    # report deliberately gets no ``sample_files`` legend table — the UI
+    # already shows every sample (with build + ancestry) in the source
+    # rows above, so the embedded report would only duplicate them.
+    multi_results: dict[str, list[dict]] | None = None
+    report_sample_name = _genome_file_label(genotypes_path)
+    if multi:
+        grouped = {
+            label: rows
+            for label, rows in _group_rows_by_sample(chart_user_results).items()
+            if label
+        }
+        if len(grouped) > 1:
+            multi_results = grouped
+            chart_user_results = grouped[next(iter(grouped))]
+            report_sample_name = ", ".join(grouped)
+
+    display_trait = _concise_trait_label(str(trait_row.get("trait") or trait_display)) if trait_row else _concise_trait_label(trait_display)
+    search_trait = user_results[0].get("trait", "") if user_results else display_trait
+    n_chart_models = len(
+        {str(r.get("pgs_id") or "") for r in chart_user_results}
+    )
+    chart_title = (
+        f"{display_trait} — {n_chart_models} models"
+        if chart_user_results else display_trait
+    )
+    if pgs_ids:
+        dist_df = dist_df.filter(pl.col("pgs_id").is_in(list(pgs_ids)))
+
+    try:
+        chart = plot_trait_scores(
+            search_trait,
+            dist_df,
+            user_results=chart_user_results,
+            ancestry=ancestry,
+            ancestries=["AFR", "AMR", "EAS", "EUR", "SAS"],
+            default_visible_ancestries=[ancestry],
+            title=chart_title,
+            width=560,
+            height=300,
+            show_table=False,
+            max_scores=max(25, n_chart_models),
+            model_scope=model_scope,
+            percentile_source=percentile_source,
+            multi_user_results=multi_results,
+            pgs_ids=sorted(pgs_ids) if pgs_ids else None,
+        )
+        html = trait_report_html(
+            chart,
+            display_trait,
+            chart_user_results,
+            ancestry,
+            sample_name=report_sample_name,
+            model_scope=model_scope,
+            percentile_source=percentile_source,
+            multi_user_results=multi_results,
+        )
+        # Bandaid for the residual "jumping height": estimate the report
+        # height from the model count (stat cards + chart + AI buttons ≈
+        # 900px base, then ~3 median rows + one row per model at ~40px) so
+        # the iframe mounts near its final size.  Capped so a huge trait
+        # group doesn't produce an absurd frame; postMessage trims the rest.
+        n_samples = len(multi_results) if multi_results else 1
+        height = f"{min(900 + (n_chart_models + 3 + n_samples * 2) * 40, 4200)}px"
+        return {
+            "spec": _set_container_width(chart.to_dict()),
+            "html": html,
+            "height": height,
+        }
+    except Exception:
+        import traceback
+        traceback.print_exc()
+        return _empty_trait_chart_payload()
+
+
+def build_trait_summary_rows(
+    results: list[dict[str, Any]],
+    group_by: str = TRAIT_GROUP_BY_CONCEPT,
+    model_scope: str = "high_moderate",
+    ancestry: str = "EUR",
+    percentile_source: str = "native",
+    *,
+    samples: list[dict] | None = None,
+    sample_colors: dict[str, str] | None = None,
+    genotypes_path: str = "",
+    view_mode: str = "grouped",
+    selected_result_id: str = "",
+    catalog: PRSCatalog | None = None,
+    large_chart_threshold: int = 4,
+    large_chart_height: int = 400,
+    large_chart_max_width: int = 1800,
+) -> tuple[list[dict], list[dict], dict[str, dict[str, Any]]]:
+    """Build summary rows, column definitions and the initially visible report.
+
+    Pass plain result and sample snapshots. In grouped mode the chart mapping
+    contains the retained or first trait ID and its spec, HTML, height and info.
+    Other reports stay lazy. An empty summary or individual mode has no chart.
+    """
+    columns = _build_trait_summary_columns()
+    if not results:
+        return [], columns, {}
+    catalog = _catalog if catalog is None else catalog
+    samples = samples or []
+    sample_ancestries = _detected_sample_ancestries(samples)
+    if sample_colors is None:
+        sample_colors = _sample_color_map(samples)
+    multi = len(samples) > 1
+    genome_file = (
+        ", ".join(str(s.get("label") or "") for s in samples)
+        if multi else _genome_file_label(genotypes_path)
+    )
+
+    def summarize(group: list[dict[str, Any]]) -> TraitSummaryStats:
+        return summarize_trait_rows(
+            group,
+            model_scope=model_scope,
+            selected_ancestry=ancestry,
+            percentile_source=percentile_source,
+            sample_ancestries=sample_ancestries,
+        )
+
+    summary_rows: list[dict[str, Any]] = []
+    for index, rows in enumerate(_group_prs_rows_by_trait(results, group_by)):
+        rows.sort(key=lambda r: float(r.get("synthetic_quality") or 0), reverse=True)
+
+        trait, reported_traits = _trait_group_display_label(
+            rows, group_by
+        )
+        efo_id = str(rows[0].get("trait_efo_id") or "")
+        pgs_ids = list(dict.fromkeys(
+            str(row.get("pgs_id", "")) for row in rows if row.get("pgs_id")
+        ))
+        refreshed_rows = [
+            refresh_row_absolute_risk(
+                row,
+                catalog,
+                percentile_source=percentile_source,
+                selected_ancestry=ancestry,
+            )
+            for row in rows
+        ]
+        # In a comparison, the first sample supplies the headline.
+        # A pooled summary would just be discarded.
+        sample_stats: dict[str, TraitSummaryStats] = {}
+        if multi:
+            by_sample = _group_rows_by_sample(refreshed_rows)
+            by_sample.pop("", None)
+            if len(by_sample) > 1:
+                sample_stats = {label: summarize(group) for label, group in by_sample.items()}
+        stats = next(iter(sample_stats.values())) if sample_stats else summarize(refreshed_rows)
+        confidence_segments = [
+            _trait_segment_card(
+                f"Median (selected) — {stats.scope_label}",
+                stats.scoped_rows,
+                stats.pct_by_id,
+                "good" if stats.n_scoped > 0 else "danger",
+            ),
+        ]
+
+        scoped_rows = stats.scoped_rows
+        pct_by_id = stats.pct_by_id
+        median_pct = stats.median_pct
+        mean_pct = stats.mean_pct
+        std_pct = stats.std_pct
+        min_pct = stats.min_pct
+        max_pct = stats.max_pct
+        spread = stats.spread
+        outliers = stats.outliers
+        outlier_detail = stats.outlier_detail
+        overall_signal = curated_trait_signal(
+            stats.overall_signal, stats.axis_aligned, stats.curated_valence
+        )
+        n_usable = stats.n_usable
+        reliability = stats.reliability
+        high_confidence_rows = stats.high_quality_rows
+        high_confidence_median = stats.high_quality_median
+        best_usable_row = stats.best_row
+        best_model_pctl = stats.best_model_pctl
+        best_row = stats.best_row or {}
+        worst_row = stats.worst_row or best_row
+        best_risk = stats.absolute_risk
+        best_pgs_id = str(best_row.get("pgs_id", ""))
+        heritability = stats.heritability_text
+        heritability_detail = stats.heritability_detail
+        heritability_metrics = stats.heritability_metrics
+        best_quality = str(best_row.get("synthetic_quality_label", "")) or "N/A"
+        best_user_pct = stats.user_risk_pct
+        pop_avg_pct = stats.pop_avg_pct
+        risk_vs_average = stats.risk_vs_average
+        consistency = stats.consistency
+
+        # Percentile spread chart: each PRS model as a data point
+        # Shape = quality tier (star/pentagon/square/triangle-down)
+        # Fill = range status: filled+green = in range with good match,
+        # dot+grey = extreme or low match, open+red = outlier.
+        sq_label_by_id: dict[str, str] = {
+            str(row.get("pgs_id", "")): str(row.get("synthetic_quality_label") or "")
+            for row in rows
+        }
+        row_by_id: dict[str, dict[str, Any]] = {
+            str(row.get("pgs_id", "")): row
+            for row in rows
+            if row.get("pgs_id")
+        }
+        model_items: list[dict[str, Any]] = []
+        model_outlier_labels: list[str] = []
+        if sample_stats:
+            # Comparison mode: per-sample median diamonds + per-model dots,
+            # all colored by sample (CLI look).  Quality still drives the
+            # marker shape.
+            for s_index, (s_label, s_stats) in enumerate(sample_stats.items()):
+                s_color = sample_colors.get(s_label, sample_color(s_index))
+                sample_outliers = set(s_stats.outliers)
+                if s_stats.median_pct is not None:
+                    model_items.append({
+                        "label": f"{s_label} median",
+                        "value": round(s_stats.median_pct, 1),
+                        "symbol": "diamond",
+                        "markerSize": 13,
+                        "markerColor": s_color,
+                    })
+                for s_pgs_id, s_pct in sorted(
+                    s_stats.pct_by_id.items(), key=lambda item: item[1], reverse=True
+                ):
+                    base_shape = _quality_marker_shape(sq_label_by_id.get(s_pgs_id, ""))
+                    item_label = f"{s_pgs_id} · {s_label}"
+                    model_items.append({
+                        "label": item_label,
+                        "value": s_pct,
+                        "symbol": (
+                            f"{base_shape}-open"
+                            if s_pgs_id in sample_outliers
+                            else base_shape
+                        ),
+                        "markerColor": s_color,
+                    })
+                    if s_pgs_id in sample_outliers:
+                        model_outlier_labels.append(item_label)
+        else:
+            outlier_ids = set(outliers)
+            for pgs_id, pct in sorted(pct_by_id.items(), key=lambda item: item[1], reverse=True):
+                is_outlier = pgs_id in outlier_ids
+                quality_label = sq_label_by_id.get(pgs_id, "")
+                base_shape = _quality_marker_shape(quality_label)
+                match_rate_val = float(row_by_id.get(pgs_id, {}).get("match_rate") or 100.0)
+                symbol, marker_color = _bell_curve_marker(base_shape, pct, is_outlier, match_rate_val)
+                panel = stats.panel_by_id.get(pgs_id, "")
+                model_items.append({
+                    "label": f"{pgs_id} ({panel})" if panel else pgs_id,
+                    "value": pct,
+                    "symbol": symbol,
+                    "markerColor": marker_color,
+                })
+                if is_outlier:
+                    model_outlier_labels.append(pgs_id)
+
+        match_rate_items: list[dict[str, Any]] = []
+        for row in sorted(scoped_rows or rows, key=lambda item: float(item.get("match_rate") or 0.0), reverse=True):
+            pgs_id = str(row.get("pgs_id", ""))
+            if not pgs_id:
+                continue
+            match_rate_pct = float(row.get("match_rate") or 0.0)  # already 0-100 scale
+            sq_label = str(row.get("synthetic_quality_label") or "N/A")
+            tier_metric = str(row.get("quality_tier_metric") or "No metric")
+            row_sample = _result_sample(row)
+            item_label = (
+                f"{pgs_id} · {row_sample} ({sq_label})"
+                if sample_stats and row_sample
+                else f"{pgs_id} ({sq_label})"
+            )
+            match_rate_items.append({
+                "label": item_label,
+                "value": f"{match_rate_pct:.1f}%",
+                "tone": _match_rate_tone(match_rate_pct),
+                "subtext": tier_metric,
+            })
+
+        sample_median_texts = [
+            f"{s_label} {s_stats.median_pct:.0f}"
+            for s_label, s_stats in sample_stats.items()
+            if s_stats.median_pct is not None
+        ]
+        percentile_chart: dict[str, Any] = {
+            "score": None if sample_stats else median_pct,
+            "scoreLabel": (
+                f"Medians — {' · '.join(sample_median_texts)}"
+                if sample_stats and sample_median_texts
+                else f"Median: {format_percentile_with_panel(median_pct, stats.typical_panel)}"
+                if median_pct is not None else "No data"
+            ),
+            "items": model_items,
+            "outliers": model_outlier_labels,
+            "match_rate_items": match_rate_items,
+            "summary": (
+                (
+                    f"Comparing {len(sample_stats)} samples × {len(pgs_ids)} models. "
+                    + "Color = sample (diamond = sample median). "
+                    + "Shape = model quality (\u2605 High, \u2B1F Normal, \u25A0 Moderate, \u25BC Low); "
+                    + "open shape = outlier within that sample."
+                )
+                if sample_stats
+                else (
+                    f"{stats.direction_note} "
+                    + f"{len(pct_by_id)} models plotted. "
+                    + (f"Range: {min_pct:.1f}–{max_pct:.1f}. " if min_pct is not None and max_pct is not None else "")
+                    + (f"Outliers marked: {', '.join(model_outlier_labels)}. " if model_outlier_labels else "No outliers detected. ")
+                    + "Shape = model quality (\u2605 High, \u2B1F Normal, \u25A0 Moderate, \u25BC Low). "
+                    + "Filled green = in typical range (25\u201375th pctl) with good match, "
+                    + "dot grey = extreme or low match, open red = outlier."
+                )
+            ),
+        }
+        if len(rows) > large_chart_threshold:
+            percentile_chart["rendererConfig"] = {
+                "height": large_chart_height,
+                "maxWidth": large_chart_max_width,
+                "showSidePanel": False,
+                "summaryPlacement": "none",
+                "labelTiers": 12,
+                "labelMaxVisible": 24,
+                "labelMinGapZ": 0.18,
+            }
+
+        trait_header: list[dict[str, Any]] = [{
+            "label": "Trait",
+            "value": trait,
+            "tone": "info",
+            "subtext": (
+                f"{efo_id} · {stats.scope_label} ({len(rows)} total)"
+                if efo_id
+                else f"{stats.scope_label} ({len(rows)} total)"
+            ),
+        }]
+        if stats.axis_aligned:
+            trait_header.append({
+                "label": "Curated concept",
+                "value": stats.curated_concept,
+                "tone": "info",
+                "subtext": f"Axis: {stats.curated_axis}" if stats.curated_axis else stats.curated_cluster,
+            })
+
+        # Key metrics as structured data for metric_list renderer.  Keep
+        # four headline cards first so the expanded trait panel scans well.
+        reliability_metrics: list[dict[str, Any]] = []
+        headline_metrics: list[dict[str, Any]] = []
+        secondary_metrics: list[dict[str, Any]] = []
+        if reliability == "⚠ UNRELIABLE":
+            reliability_metrics.append({
+                "label": "⚠ DATA UNRELIABLE",
+                "value": f"0 of {len(rows)} models usable",
+                "tone": "danger",
+                "subtext": "Low model coverage; interpret cautiously.",
+            })
+        elif reliability == "Partial match":
+            reliability_metrics.append({
+                "label": "⚠ Partial data",
+                "value": f"{n_usable} of {len(rows)} models usable",
+                "tone": "warning",
+                "subtext": "Percentiles use usable models only.",
+            })
+        # Median leads: it is the robust headline number.  The quality-best
+        # model's percentile is context — labeled "most reliable", never
+        # "best", because for direction-dependent traits (intelligence,
+        # longevity) "best" reads as "best outcome".
+        if sample_stats:
+            for s_label, s_stats in sample_stats.items():
+                headline_metrics.append({
+                    "label": f"Median — {s_label}",
+                    "value": (
+                        format_percentile_with_panel(s_stats.median_pct, s_stats.typical_panel)
+                        if s_stats.median_pct is not None
+                        else "N/A"
+                    ),
+                    "tone": s_stats.median_tone if s_stats.median_pct is not None else "neutral",
+                    "subtext": f"{s_stats.scope_label} · {s_label}",
+                })
+        else:
+            headline_metrics.append({
+                "label": "Typical / Median (selected)",
+                "value": (
+                    format_percentile_with_panel(median_pct, stats.typical_panel)
+                    if median_pct is not None
+                    else "N/A"
+                ),
+                "tone": stats.median_tone if median_pct is not None else "neutral",
+                "subtext": stats.scope_label,
+            })
+        if best_model_pctl is not None:
+            best_usable_id = str(best_usable_row.get("pgs_id", "")) if best_usable_row else ""
+            headline_metrics.append({
+                "label": f"Most Reliable Model ({best_usable_id})",
+                "value": format_percentile_with_panel(best_model_pctl, stats.best_model_panel),
+                "tone": _stats_percentile_tone(stats, best_model_pctl),
+                "subtext": f"Most reliable of {stats.n_scoped} {stats.model_scope.replace('_', '-')} model(s)",
+            })
+        else:
+            headline_metrics.append({
+                "label": "Most Reliable Model",
+                "value": "N/A",
+                "tone": "neutral",
+                "subtext": (
+                    stats.scope_label
+                    if stats.n_scoped == 0
+                    else f"No {stats.model_scope.replace('_', '-')} model with reference data"
+                ),
+            })
+        headline_metrics.append({
+            "label": "Heritability (h²)",
+            "value": heritability,
+            "tone": "neutral" if heritability != NO_MAPPED_H2 else "warning",
+            "subtext": (
+                "Population-level heredity context, not an individual causal percentage"
+                if heritability != NO_MAPPED_H2
+                else "No mapped population-level estimate for this trait"
+            ),
+        })
+        headline_metrics.append({
+            "label": "Models",
+            "value": f"{stats.n_scoped} in scope / {len(rows)} total",
+            "tone": "danger" if stats.n_scoped == 0 else "warning" if stats.n_scoped < len(rows) else "neutral",
+            "subtext": stats.scope_label,
+        })
+        if stats.best_row is None:
+            headline_metrics.append({
+                "label": "Most Reliable Model",
+                "value": "N/A",
+                "tone": "neutral",
+                "subtext": stats.scope_label,
+            })
+        else:
+            best_sq = float(best_row.get("synthetic_quality") or 0)
+            best_sq_label = str(best_row.get("synthetic_quality_label") or "")
+            best_tier_metric = str(best_row.get("quality_tier_metric") or "No metric")
+            headline_metrics.append({
+                "label": f"Most Reliable Model ({best_pgs_id})",
+                "value": f"{best_tier_metric} — score {best_sq:.0f}",
+                "tone": _synthetic_quality_tone(best_sq_label),
+                "subtext": (
+                    f"Most reliable of {stats.n_scoped} {stats.model_scope.replace('_', '-')} "
+                    f"model(s); match {float(best_row.get('match_rate') or 0):.1f}%"
+                ),
+            })
+        if mean_pct is not None:
+            secondary_metrics.append({
+                "label": "Mean Percentile",
+                "value": f"{mean_pct:.1f}",
+                "tone": _stats_percentile_tone(stats, mean_pct),
+                "subtext": stats.scope_label,
+            })
+        if std_pct is not None:
+            secondary_metrics.append({
+                "label": "Model Spread (SD)",
+                "value": f"{std_pct:.1f} pts",
+                "tone": "warning" if std_pct > 15 else "neutral",
+                "subtext": "SD of model percentiles",
+            })
+        risk_ratio_val = _parse_risk_ratio(risk_vs_average)
+        risk_tone = "warning" if risk_ratio_val is not None and risk_ratio_val >= 1.05 else "neutral"
+        risk_basis = risk_basis_label(stats.n_risk_models)
+        if best_risk and not best_risk.startswith("N/A"):
+            secondary_metrics.append({
+                "label": "Absolute Risk",
+                "value": best_risk.split("(")[0].strip(),
+                "tone": risk_tone,
+                "subtext": (
+                    f"pop. avg: {pop_avg_pct:.1f}% · {risk_basis}"
+                    if pop_avg_pct is not None else risk_basis
+                ),
+            })
+        else:
+            secondary_metrics.append({
+                "label": "Absolute Risk",
+                "value": best_risk,
+                "tone": "neutral",
+                "subtext": stats.scope_label,
+            })
+        if len(scoped_rows) > 1:
+            worst_pgs_id = str(worst_row.get("pgs_id", ""))
+            worst_sq = float(worst_row.get("synthetic_quality") or 0)
+            worst_sq_label = str(worst_row.get("synthetic_quality_label") or "")
+            worst_tier_metric = str(worst_row.get("quality_tier_metric") or "No metric")
+            secondary_metrics.append({
+                "label": f"Worst Model ({worst_pgs_id})",
+                "value": f"{worst_tier_metric} — score {worst_sq:.0f}",
+                "tone": _synthetic_quality_tone(worst_sq_label),
+                "subtext": f"Rank: {worst_sq_label}; match {float(worst_row.get('match_rate') or 0):.1f}%",
+            })
+
+        if risk_vs_average != "N/A":
+            if risk_ratio_val is not None and risk_ratio_val >= 1.05:
+                risk_direction = "higher than population"
+            elif risk_ratio_val is not None and risk_ratio_val <= 0.95:
+                risk_direction = "lower than population"
+            else:
+                risk_direction = "similar to population"
+            secondary_metrics.append({
+                "label": "Risk vs Average",
+                "value": risk_vs_average,
+                "tone": risk_tone,
+                "subtext": f"{risk_direction} · {risk_basis}",
+            })
+        quality_dist = _quality_distribution(scoped_rows or rows)
+        quality_text = _format_quality_distribution(quality_dist)
+        if sum(quality_dist.values()) > 0:
+            secondary_metrics.append({
+                "label": "Quality Breakdown",
+                "value": quality_text,
+                "tone": _quality_distribution_tone(quality_dist),
+                "subtext": "Counts by PRS model quality label",
+            })
+        direction_metrics: list[dict[str, Any]] = [{
+            "label": "What the percentiles mean",
+            "value": (
+                f"Higher = {stats.curated_axis or stats.curated_concept}"
+                if stats.axis_aligned
+                else "Direction not curated"
+            ),
+            "tone": "info" if stats.axis_aligned else "neutral",
+            "subtext": stats.direction_note,
+        }]
+        if stats.not_counted:
+            direction_metrics.append({
+                "label": "Listed, not counted",
+                "value": f"{len(stats.not_counted)} of {stats.n_total} models",
+                "tone": "warning",
+                "subtext": "; ".join(
+                    f"{item['pgs_id']}{' · ' + item['sample'] if item['sample'] else ''}: {item['reason']}"
+                    for item in stats.not_counted
+                ),
+            })
+        if stats.risk_phenotype and stats.n_risk_models:
+            direction_metrics.append({
+                "label": "Absolute risk basis",
+                "value": stats.risk_phenotype.replace("_", " "),
+                "tone": "neutral",
+                "subtext": "Risk cards use this phenotype's models only; opposite phenotypes' risks do not compare.",
+            })
+        key_metrics = reliability_metrics + direction_metrics + headline_metrics + secondary_metrics
+
+        quick_flags: list[dict[str, Any]] = [
+            {"label": overall_signal, "tone": _trait_signal_tone(overall_signal)},
+            {
+                "label": f"Consistency: {consistency}",
+                "tone": _trait_consistency_tone(consistency),
+            },
+            {
+                "label": _percentile_badge_label(median_pct),
+                "tone": stats.median_tone,
+            },
+            {
+                "label": (
+                    f"{len(outliers)} outlier model(s)"
+                    if outliers
+                    else "No outliers detected"
+                ),
+                "tone": "warning" if outliers else "good",
+            },
+            {
+                "label": (
+                    f"{len(high_confidence_rows)} of {len(rows)} high quality"
+                    if len(high_confidence_rows) > 0
+                    else f"No high-quality models in {len(rows)}"
+                ),
+                "tone": "good" if len(high_confidence_rows) >= 1 else "warning",
+            },
+            {
+                "label": (
+                    f"Spread {spread:.0f} pctl pts" if spread is not None else "Spread N/A"
+                ),
+                "tone": (
+                    "danger"
+                    if spread is not None and spread >= 35
+                    else "warning"
+                    if spread is not None and spread >= 15
+                    else "good"
+                    if spread is not None
+                    else "neutral"
+                ),
+            },
+        ]
+        if reliability == "⚠ UNRELIABLE":
+            quick_flags.insert(0, {
+                "label": f"⚠ UNRELIABLE: 0 of {len(rows)} models have ≥50% model coverage",
+                "tone": "danger",
+            })
+        elif reliability == "Partial match":
+            quick_flags.insert(0, {
+                "label": f"⚠ Only {n_usable} of {len(rows)} models have ≥50% match — percentiles may be inaccurate",
+                "tone": "warning",
+            })
+
+        if best_risk and not best_risk.startswith("N/A"):
+            quick_flags.append({
+                "label": f"Best-model risk {best_risk.split('(')[0].strip()}",
+                "tone": (
+                    "warning"
+                    if best_user_pct is not None
+                    and pop_avg_pct is not None
+                    and best_user_pct > pop_avg_pct
+                    else "neutral"
+                ),
+            })
+        if len(reported_traits) > 1:
+            quick_flags.insert(0, {
+                "label": f"Ontology group includes: {'; '.join(reported_traits)}",
+                "tone": "info",
+            })
+        if stats.axis_aligned:
+            quick_flags.insert(0, {
+                "label": f"Curated axis: higher = {stats.curated_axis or stats.curated_concept}",
+                "tone": "info",
+            })
+            if stats.flipped_ids:
+                quick_flags.append({
+                    "label": f"{len(stats.flipped_ids)} model(s) point the other way, flipped onto the axis",
+                    "tone": "info",
+                })
+            in_review = [item for item in stats.not_counted if "review" in item["reason"]]
+            if in_review:
+                quick_flags.append({
+                    "label": f"{len(in_review)} model(s) in curation review, not counted",
+                    "tone": "warning",
+                })
+        else:
+            quick_flags.append({
+                "label": "Direction not curated: percentiles at face value",
+                "tone": "neutral",
+            })
+        if stats.inverted_deposit_ids:
+            quick_flags.append({
+                "label": f"Inverted deposit: {', '.join(stats.inverted_deposit_ids)}",
+                "tone": "warning",
+            })
+
+        summary_rows.append({
+            "id": index,
+            "trait": trait,
+            "higher_percentile_means": (
+                f"Higher = {stats.curated_axis or stats.curated_concept}"
+                if stats.axis_aligned
+                else "Not curated (face value)"
+            ),
+            "not_counted": len(stats.not_counted),
+            "reported_traits": "; ".join(reported_traits),
+            "trait_efo_id": efo_id,
+            "reliability": reliability,
+            "model_scope": stats.model_scope,
+            "n_scoped": stats.n_scoped,
+            "scope_label": stats.scope_label,
+            "selected_ancestry": stats.selected_ancestry,
+            "percentile_source": stats.percentile_source,
+            "n_models": len(rows),
+            "usable_models": n_usable,
+            "overall_signal": overall_signal,
+            "best_absolute_risk": best_risk,
+            "population_average": f"{pop_avg_pct:.1f}%" if pop_avg_pct is not None else "N/A",
+            "risk_vs_average": risk_vs_average,
+            "risk_agreement": stats.risk_agreement,
+            "heritability": heritability,
+            "heritability_detail": heritability_detail,
+            "heritability_metrics": heritability_metrics,
+            "genome_file": genome_file,
+            "best_model_pctl": (
+                format_percentile_with_panel(best_model_pctl, stats.best_model_panel)
+                if best_model_pctl is not None else "N/A"
+            ),
+            "highest_percentile": round(max_pct, 1) if max_pct is not None else "N/A",
+            "typical_percentile": (
+                " · ".join(sample_median_texts)
+                if sample_stats and sample_median_texts
+                else format_percentile_with_panel(median_pct, stats.typical_panel)
+                if median_pct is not None else "N/A"
+            ),
+            "high_confidence_models": len(high_confidence_rows),
+            "high_confidence_median": (
+                round(high_confidence_median, 1)
+                if high_confidence_median is not None
+                else "N/A"
+            ),
+            "percentile_range": (
+                f"{min_pct:.1f}–{max_pct:.1f}" if min_pct is not None and max_pct is not None else "N/A"
+            ),
+            "percentile_std": round(std_pct, 1) if std_pct is not None else "N/A",
+            "outlier_count": len(outliers),
+            "outlier_ids": ", ".join(outliers) if outliers else "",
+            "consistency": consistency,
+            "best_quality": best_quality,
+            "best_metric": str(best_row.get("quality_tier_metric") or "N/A"),
+            "best_pgs_id": best_pgs_id,
+            "best_match_rate": (
+                max(float(row.get("match_rate") or 0.0) for row in scoped_rows)
+                if scoped_rows else 0.0
+            ),
+            "pgs_ids": ", ".join(pgs_ids),
+            "pgs_links": _pgs_link_items(pgs_ids, quality_labels={
+                str(row.get("pgs_id", "")): str(row.get("synthetic_quality_label") or "")
+                for row in rows
+            }),
+            "publication_links": _publication_link_items(rows),
+            "trait_header": trait_header,
+            "key_metrics": key_metrics,
+            "confidence_segments": confidence_segments,
+            "percentile_chart": percentile_chart,
+            "trait_quick_flags": quick_flags,
+            "outlier_summary": outlier_detail,
+        })
+        summary_rows[-1]["ai_ask"] = json.dumps(
+            _build_ai_links("trait_summary", summary_rows[-1])
+        )
+
+    if view_mode != "grouped" or not summary_rows:
+        return summary_rows, columns, {}
+
+    # Keep the open trait if it survived regrouping. A PGS selection belongs
+    # to the individual view and must not override the first trait.
+    if (
+        not selected_result_id
+        or any(r.get("pgs_id") == selected_result_id for r in results)
+        or _trait_row_for_display(summary_rows, selected_result_id) is None
+    ):
+        selected_result_id = _concise_trait_label(str(summary_rows[0].get("trait") or ""))
+    if not selected_result_id:
+        return summary_rows, columns, {}
+
+    trait = _concise_trait_label(selected_result_id)
+    trait_row = _trait_row_for_display(summary_rows, trait)
+    chart = _render_trait_chart(
+        trait, trait_row, results, catalog=catalog, ancestry=ancestry,
+        percentile_source=percentile_source, model_scope=model_scope,
+        multi=multi, genotypes_path=genotypes_path,
+    )
+    chart["info"] = _trait_result_info(trait, trait_row)
+    return summary_rows, columns, {selected_result_id: chart}
+
+
+def build_results_grid(
+    rows: list[dict[str, Any]],
+    *,
+    samples: list[dict] | None = None,
+    sample_colors: dict[str, str] | None = None,
+    selected_ancestry: str = "EUR",
+    selected_reference_populations: list[str] | None = None,
+    genome_build: str = "GRCh38",
+    show_all_risk_estimates: bool = True,
+) -> tuple[list[dict], list[dict], list[dict]]:
+    """Build grid rows, column definitions and column groups from plain snapshots.
+
+    The sample registry supplies labels, colors and detected ancestries.
+    Pass sample_colors to override its palette. Restoration is recorded per row.
+    """
+    from reflex_mui_datagrid.models import ColumnDef
+
+    _POP_COLORS: dict[str, tuple[str, str]] = {
+        "AFR": ("#f57f17", "#fff9c4"),
+        "AMR": ("#d81b60", "#f8bbd0"),
+        "EAS": ("#388e3c", "#c8e6c9"),
+        "EUR": ("#1976d2", "#bbdefb"),
+        "SAS": ("#8e24aa", "#e1bee7"),
+    }
+    _MATCH_RELIABILITY_COLORS: dict[str, str] = {
+        "Usable": "#2e7d32",
+        "⚠ Low match": "#f57f17",
+        "⚠ UNRELIABLE": "#ffffff",
+    }
+    _MATCH_RELIABILITY_BG: dict[str, str] = {
+        "Usable": "#e8f5e9",
+        "⚠ Low match": "#fff3e0",
+        "⚠ UNRELIABLE": "#c62828",
+    }
+    samples = samples or []
+    selected_reference_populations = selected_reference_populations or []
+    is_multi = len(samples) > 1
+    if sample_colors is None:
+        sample_colors = _sample_color_map(samples)
+
+    cols: list[ColumnDef] = [
+        ColumnDef(
+            field="pgs_id", header_name="PGS ID", min_width=120,
+            cell_renderer_type="url",
+            cell_renderer_config={
+                "baseUrl": "https://www.pgscatalog.org/score/",
+                "suffixUrl": "/",
+                "color": "#1565c0",
+            },
+        ),
+    ]
+    if is_multi:
+        cols.append(ColumnDef(
+            field="sample", header_name="Sample", min_width=110,
+            cell_renderer_type="badge",
+            cell_renderer_config={
+                "colorMap": {label: "#ffffff" for label in sample_colors},
+                "bgColorMap": dict(sample_colors),
+            },
+        ))
+    cols.extend([
+        ColumnDef(
+            field="trait_reported",
+            header_name="Reported Trait",
+            min_width=220,
+            flex=1,
+            description=(
+                "PGS Catalog reported phenotype — the actual study outcome, "
+                "not the mapped ontology term."
+            ),
+        ),
+        ColumnDef(
+            field="trait_efo",
+            header_name="Mapped Trait",
+            min_width=140,
+            description=(
+                "Ontology term curators mapped this score to. Several reported "
+                "phenotypes can share one mapped trait."
+            ),
+        ),
+        ColumnDef(
+            field="higher_score_means",
+            header_name="Higher score means",
+            min_width=240,
+            flex=1,
+            description=(
+                "What a higher percentile means for this score, curated from its paper "
+                "with a verbatim quote. Colours follow the concept's valence: green is the "
+                "favourable end, red only the alarming one."
+            ),
+        ),
+        ColumnDef(
+            field="curation_badge", header_name="Direction", min_width=150,
+            description="Curation state of the score's direction (in review = shown, never coloured or counted).",
+            cell_renderer_type="badge",
+            cell_renderer_config=_CURATION_BADGE_STYLE,
+        ),
+        ColumnDef(
+            field="heritability",
+            header_name="Heritability (h²)",
+            min_width=260,
+            description=(
+                "Population-level heritability for the trait, not an individual causal percentage."
+            ),
+        ),
+        ColumnDef(
+            field="match_reliability", header_name="Reliability", min_width=150,
+            cell_renderer_type="badge",
+            cell_renderer_config={
+                "colorMap": _MATCH_RELIABILITY_COLORS,
+                "bgColorMap": _MATCH_RELIABILITY_BG,
+            },
+        ),
+        ColumnDef(
+            field="build_source", header_name="Build",
+            min_width=110,
+            cell_renderer_type="badge",
+            cell_renderer_config={
+                "colorMap": {
+                    "Native": "#2e7d32",
+                    "⚠ Harmonized": "#e65100",
+                },
+                "bgColorMap": {
+                    "Native": "#e8f5e9",
+                    "⚠ Harmonized": "#fff3e0",
+                },
+            },
+        ),
+        ColumnDef(field="score", header_name="PRS Score", type="number", min_width=110),
+        ColumnDef(
+            field="percentile_num", header_name="Percentile", type="number",
+            min_width=140,
+            cell_renderer_type="progress_bar",
+            cell_renderer_config={
+                "color": "#5b5bd6", "trackColor": "#e0e0e0", "showValue": True,
+            },
+        ),
+    ])
+
+    comparison_populations = [
+        sp
+        for sp in selected_reference_populations
+        if sp in SUPERPOPULATIONS
+    ]
+    if comparison_populations:
+        for sp in comparison_populations:
+            fg, bg = _POP_COLORS[sp]
+            cols.append(ColumnDef(
+                field=f"pct_{sp}_num",
+                header_name=SUPERPOPULATION_LABELS[sp],
+                description=f"{sp} — 1000 Genomes superpopulation",
+                type="number",
+                min_width=130,
+                cell_renderer_type="progress_bar",
+                cell_renderer_config={
+                    "color": fg, "trackColor": bg, "showValue": True,
+                },
+            ))
+        column_groups = [{
+            "groupId": "pop_percentiles",
+            "headerName": "Comparison Percentiles (1000G)",
+            "children": [{"field": f"pct_{sp}_num"} for sp in comparison_populations],
+        }]
+    else:
+        column_groups = []
+
+    cols.extend([
+        ColumnDef(
+            field="percentile_method", header_name="Pct. Method",
+            min_width=110,
+            cell_renderer_type="badge",
+            cell_renderer_config={
+                "colorMap": {
+                    "1000G ref": "#2e7d32",
+                    "theoretical": "#1565c0",
+                    "AUROC est.": "#e65100",
+                    "Insufficient coverage": "#c62828",
+                    "unavailable": "#757575",
+                },
+                "bgColorMap": {
+                    "1000G ref": "#e8f5e9",
+                    "theoretical": "#e3f2fd",
+                    "AUROC est.": "#fff3e0",
+                    "Insufficient coverage": "#ffebee",
+                    "unavailable": "#f5f5f5",
+                },
+            },
+        ),
+        ColumnDef(
+            field="reference_audit_label", header_name="Ref. Audit",
+            min_width=130,
+            cell_renderer_type="badge",
+            cell_renderer_config={
+                "colorMap": {
+                    "OK": "#2e7d32",
+                    "Warnings": "#e65100",
+                    "Errors": "#c62828",
+                    "No audit": "#757575",
+                },
+                "bgColorMap": {
+                    "OK": "#e8f5e9",
+                    "Warnings": "#fff3e0",
+                    "Errors": "#ffebee",
+                    "No audit": "#f5f5f5",
+                },
+            },
+        ),
+        ColumnDef(field="auroc", header_name="AUROC", type="number", min_width=80),
+        ColumnDef(
+            field="quality_label", header_name="Quality",
+            min_width=100,
+            cell_renderer_type="badge",
+            cell_renderer_config={
+                "colorMap": {
+                    "High": "#2e7d32", "Moderate": "#f57f17",
+                    "Low": "#c62828", "Very Low": "#c62828",
+                },
+                "bgColorMap": {
+                    "High": "#e8f5e9", "Moderate": "#fff3e0",
+                    "Low": "#ffebee", "Very Low": "#ffebee",
+                },
+            },
+        ),
+        ColumnDef(field="absolute_risk", header_name="Absolute Risk", min_width=180),
+        ColumnDef(
+            field="match_rate", header_name="Model Coverage", type="number",
+            min_width=130,
+            description=(
+                "How much of the PRS model was found in this genome file. "
+                "Low coverage means the result is less reliable."
+            ),
+            cell_renderer_type="progress_bar",
+            cell_renderer_config={
+                "color": "#43a047", "trackColor": "#e8e8e8", "showValue": True,
+            },
+        ),
+    ])
+
+    if show_all_risk_estimates:
+        risk_method_fields: list[str] = []
+        all_methods: list[str] = []
+        for r in rows:
+            for m in r.get("risk_estimate_methods", []):
+                if m not in all_methods:
+                    all_methods.append(m)
+
+        for method_label in all_methods:
+            field = f"risk_{method_label.replace(' ', '_').replace('²', '2').replace('(', '').replace(')', '')}"
+            risk_method_fields.append(field)
+            cols.append(ColumnDef(
+                field=field,
+                header_name=method_label,
+                min_width=130,
+                type="string",
+            ))
+
+        if risk_method_fields:
+            column_groups.append({
+                "groupId": "risk_estimates",
+                "headerName": "Absolute Risk by Method",
+                "children": [{"field": f} for f in risk_method_fields],
+            })
+
+    # Multi-sample: cross-sample percentile lookup so each row's bell curve
+    # can overlay every sample's marker for the same PGS ID (CLI-style).
+    sample_pcts_by_pgs: dict[str, list[tuple[str, float]]] = {}
+    if is_multi:
+        for rr in rows:
+            rr_pgs = str(rr.get("pgs_id") or "")
+            rr_label = _result_sample(rr)
+            rr_pct = _parse_percent_text(rr.get("percentile"))
+            if rr_pgs and rr_label and rr_pct is not None:
+                sample_pcts_by_pgs.setdefault(rr_pgs, []).append((rr_label, rr_pct))
+
+    output_rows: list[dict[str, Any]] = []
+    for i, r in enumerate(rows):
+        pct_str = r.get("percentile", "")
+        pct_num: float | str = "N/A"
+        if pct_str:
+            try:
+                pct_num = float(pct_str)
+            except (TypeError, ValueError):
+                pass
+
+        method_raw = r.get("percentile_method", "")
+        method_label = {
+            "reference_panel": "1000G ref",
+            "theoretical": "theoretical",
+            "auroc_approx": "AUROC est.",
+            "insufficient_coverage": "Insufficient coverage",
+            "": "unavailable",
+        }.get(method_raw, method_raw)
+
+        auroc_raw = r.get("auroc", "")
+        auroc_num: float | str = "N/A"
+        if auroc_raw:
+            try:
+                auroc_num = float(auroc_raw)
+            except (TypeError, ValueError):
+                pass
+
+        # Keep source labels compact; detailed methodology lives in the collapsible guide.
+        ref_source = r.get("reference_source", "")
+        ref_source_detail = ref_source
+        ref_audit_status = str(r.get("reference_audit_status") or "")
+        ref_audit_issues = _reference_audit_issue_text(str(r.get("reference_audit_issues") or ""))
+        ref_audit_warning_count = int(r.get("reference_audit_warning_count") or 0)
+        ref_audit_error_count = int(r.get("reference_audit_error_count") or 0)
+        if ref_audit_status in {"warning", "error"}:
+            ref_source_detail = (
+                f"{ref_source}; audit {ref_audit_status}: "
+                f"{ref_audit_error_count} error(s), {ref_audit_warning_count} warning(s)"
+                + (f" ({ref_audit_issues})" if ref_audit_issues else "")
+            )
+
+        # Build effect size + classification detail for the CSV and compact metric cards.
+        effect_size_val = r.get("effect_size", "")
+        classification_val = r.get("classification", "")
+        effect_size_detail = " | ".join(
+            p for p in [effect_size_val, classification_val] if p
+        ) or "N/A"
+
+        percentile_items: list[dict[str, Any]] = []
+        percentile_outliers: list[str] = []
+        primary_pop = str(r.get("selected_ancestry") or selected_ancestry)
+        displayed_populations = reference_population_codes(
+            primary_pop,
+            selected_reference_populations,
+        )
+        for sp in displayed_populations:
+            pct_for_pop = _parse_percent_text(r.get(f"pct_{sp}"))
+            if pct_for_pop is None and sp == primary_pop and isinstance(pct_num, float):
+                pct_for_pop = pct_num
+            if pct_for_pop is not None:
+                label = SUPERPOPULATION_LABELS.get(sp, sp)
+                if sp == primary_pop:
+                    label = f"{label} (native/default)"
+                percentile_items.append({
+                    "label": label,
+                    "value": pct_for_pop,
+                    "tone": direction_tone(pct_for_pop, r),
+                })
+                if pct_for_pop >= 90 or pct_for_pop < 10:
+                    percentile_outliers.append(SUPERPOPULATION_LABELS.get(sp, sp))
+        if not percentile_items and isinstance(pct_num, float):
+            selected_pop = str(r.get("selected_ancestry") or selected_ancestry)
+            percentile_items.append({
+                "label": SUPERPOPULATION_LABELS.get(selected_pop, selected_pop),
+                "value": pct_num,
+                "tone": direction_tone(pct_num, r),
+            })
+            if pct_num >= 90 or pct_num < 10:
+                percentile_outliers.append(SUPERPOPULATION_LABELS.get(selected_pop, selected_pop))
+        # Multi-sample: overlay every other sample's percentile for this
+        # PGS ID as a sample-colored diamond, mirroring the CLI comparison.
+        row_sample_label = _result_sample(r)
+        if is_multi:
+            for peer_label, peer_pct in sample_pcts_by_pgs.get(str(r.get("pgs_id") or ""), []):
+                if peer_label == row_sample_label:
+                    continue
+                percentile_items.append({
+                    "label": f"{peer_label} (sample)",
+                    "value": peer_pct,
+                    "symbol": "diamond",
+                    "markerSize": 12,
+                    "markerColor": sample_colors.get(peer_label, ""),
+                })
+        absolute_risk_percent = r.get("absolute_risk_percent")
+        absolute_risk_value = (
+            float(absolute_risk_percent)
+            if isinstance(absolute_risk_percent, int | float)
+            else None
+        )
+        population_average_percent = r.get("population_average_percent")
+        population_average_value = (
+            float(population_average_percent)
+            if isinstance(population_average_percent, int | float)
+            else None
+        )
+        risk_ratio_raw = r.get("risk_ratio_value")
+        risk_ratio = (
+            float(risk_ratio_raw)
+            if isinstance(risk_ratio_raw, int | float)
+            else None
+        )
+        match_rate = float(r.get("match_rate") or 0.0)
+        variants_matched = r.get("variants_matched", 0)
+        variants_total = r.get("variants_total", 0)
+        # Weight-mass coverage (C_wt): the reliability signal the percentile
+        # is actually judged on (F9/F20) — distinct from the count match_rate.
+        cwt_raw = r.get("weight_mass_coverage")
+        cwt_value = float(cwt_raw) if isinstance(cwt_raw, int | float) else None
+        cwt_pct = cwt_value * 100.0 if cwt_value is not None else None
+        percentile_reliable = bool(r.get("percentile_reliable", True))
+        percentile_caveat = str(r.get("percentile_caveat") or "")
+        # VCF-build vs scoring-build mismatch (non-blocking warning).
+        build_mismatch = bool(r.get("build_mismatch"))
+        detected_build = str(r.get("detected_genome_build") or "")
+        scored_build = str(genome_build or "")
+        z_raw = r.get("z_score")
+        z_value = float(z_raw) if isinstance(z_raw, int | float) else None
+        ref_mean_raw = r.get("reference_mean")
+        ref_mean_v = float(ref_mean_raw) if isinstance(ref_mean_raw, int | float) else None
+        ref_std_raw = r.get("reference_std")
+        ref_std_v = float(ref_std_raw) if isinstance(ref_std_raw, int | float) else None
+        population_values = [
+            float(item["value"])
+            for item in percentile_items
+            if isinstance(item.get("value"), int | float)
+        ]
+        percentile_value = pct_num if isinstance(pct_num, float) else None
+        chart_takeaway = _absolute_risk_takeaway(
+            trait=str(r.get("trait") or ""),
+            percentile=percentile_value,
+            user_pct=absolute_risk_value,
+            pop_pct=population_average_value,
+            risk_ratio=risk_ratio,
+        )
+        row_summary = str(r.get("summary") or "").strip()
+        if row_summary and row_summary not in chart_takeaway:
+            chart_takeaway = f"{chart_takeaway} {row_summary}"
+        means_text = higher_score_means(r)
+        badge_label, badge_tone = curation_badge(r)
+        if curation_status(r) is not None:
+            chart_takeaway = f"{means_text}. {chart_takeaway}"
+        h2_summary, _, h2_metrics = _trait_heritability_summary(
+            [r], selected_ancestry=_sample_ancestry_for_row(r, samples, selected_ancestry),
+        )
+        percentile_side_items: list[dict[str, Any]] = [
+            {
+                "label": "Higher score means",
+                "value": badge_label,
+                "tone": badge_tone,
+                "subtext": means_text,
+            },
+            {
+                "label": "Your percentile",
+                "value": (
+                    f"{percentile_value:.1f}th"
+                    if percentile_value is not None
+                    else "Not available"
+                ),
+                "tone": direction_tone(percentile_value, r),
+                "subtext": _percentile_badge_label(percentile_value),
+            },
+            {
+                "label": "Absolute risk",
+                "value": (
+                    f"{absolute_risk_value:.1f}%"
+                    if absolute_risk_value is not None
+                    else "N/A"
+                ),
+                "tone": _absolute_risk_tone(absolute_risk_value, risk_ratio),
+                "subtext": _absolute_risk_label(
+                    absolute_risk_value,
+                    percentile_value,
+                    risk_ratio,
+                ),
+            },
+            {
+                "label": "Heritability (h²)",
+                "value": h2_summary,
+                "tone": "neutral" if h2_summary != "No mapped h²" else "warning",
+                "subtext": (
+                    "Population-level heredity context"
+                    if h2_summary != "No mapped h²"
+                    else "No mapped population-level estimate"
+                ),
+            },
+            {
+                "label": "Scoring method",
+                "value": method_label,
+                "tone": _percentile_method_tone(method_label),
+                "subtext": f"Model coverage {match_rate:.1f}%",
+            },
+            {
+                "label": "Model quality",
+                "value": r.get("quality_label", "N/A") or "N/A",
+                "tone": _quality_tone(str(r.get("quality_label") or "")),
+                "subtext": (
+                    f"AUROC {auroc_num}"
+                    if auroc_num != "N/A"
+                    else "AUROC unavailable"
+                ),
+            },
+        ]
+        # Surface the C_wt reliability caveat prominently when the percentile
+        # is flagged unreliable — the value stays shown, never silently dropped.
+        if not percentile_reliable and percentile_caveat:
+            percentile_side_items.insert(0, {
+                "label": "⚠ Low-coverage percentile",
+                "value": f"C_wt {cwt_pct:.0f}%" if cwt_pct is not None else "Unreliable",
+                "tone": "warning",
+                "subtext": percentile_caveat,
+            })
+        # Non-blocking warning when the uploaded VCF's detected build differs
+        # from the build the score was computed on.
+        if build_mismatch:
+            percentile_side_items.insert(0, {
+                "label": "⚠ Genome build mismatch",
+                "value": f"VCF looks {detected_build}" if detected_build else "Build differs",
+                "tone": "warning",
+                "subtext": (
+                    f"This VCF was detected as {detected_build or 'a different build'} but was "
+                    f"scored on {scored_build or 'the selected build'}. Match rate and percentile "
+                    "may be unreliable — results are still shown, not blocked."
+                ),
+            })
+        if r.get("is_harmonized"):
+            orig_build = str(r.get("original_genome_build", "") or "")
+            percentile_side_items.append({
+                "label": "Build source",
+                "value": "Harmonized",
+                "tone": "warning",
+                "subtext": (
+                    f"Cross-build score lifted over from {orig_build} to {scored_build or 'GRCh38'}. "
+                    "Coordinate liftover is never a complete, 100%-reliable remap — some variants "
+                    "are dropped or mismapped, so coverage and percentile carry extra uncertainty."
+                    if orig_build
+                    else "Cross-build coordinate liftover applied; never a complete remap, so "
+                    "some variants are dropped or mismapped and carry extra uncertainty."
+                ),
+            })
+        if len(population_values) > 1:
+            percentile_side_items.append({
+                "label": "Population spread",
+                "value": _format_percentile_spread(population_values),
+                "tone": "info",
+                "subtext": "Across available 1000G populations",
+            })
+        percentile_chart = {
+            "score": percentile_value,
+            "scoreLabel": (
+                (
+                    f"{row_sample_label or 'You'}: {pct_num:.1f} of 100 ({primary_pop})"
+                    if is_multi
+                    else f"You: {pct_num:.1f} of 100 ({primary_pop})"
+                )
+                if percentile_value is not None
+                else "No percentile"
+            ),
+            "items": percentile_items,
+            "outliers": percentile_outliers,
+            "summary": "",
+            "interpretation": chart_takeaway,
+            "sideItems": percentile_side_items,
+        }
+        risk_context_items: list[dict[str, Any]] = [
+            {
+                "label": "Estimated absolute risk",
+                "value": (
+                    f"{absolute_risk_value:.1f}%"
+                    if absolute_risk_value is not None
+                    else "N/A"
+                ),
+                "tone": _absolute_risk_tone(absolute_risk_value, risk_ratio),
+                "subtext": _absolute_risk_label(
+                    absolute_risk_value,
+                    pct_num if isinstance(pct_num, float) else None,
+                    risk_ratio,
+                ),
+            },
+            {
+                "label": "Heritability (h²)",
+                "value": h2_summary,
+                "tone": "neutral" if h2_summary != "No mapped h²" else "warning",
+                "subtext": (
+                    "Population-level heredity: trait variation statistically associated with genetics, not a personal causal percentage."
+                ),
+            },
+            {
+                "label": "Population average",
+                "value": (
+                    f"{population_average_value:.1f}%"
+                    if population_average_value is not None
+                    else "N/A"
+                ),
+                "tone": "neutral",
+                "subtext": "Baseline risk",
+            },
+            {
+                "label": "Relative to average",
+                "value": f"{risk_ratio:.2f}x" if risk_ratio is not None else "N/A",
+                "tone": _absolute_risk_tone(absolute_risk_value, risk_ratio),
+                "subtext": "Ratio can be high even when absolute risk is low",
+            },
+            {
+                "label": "Population percentile spread",
+                "value": _format_percentile_spread(population_values),
+                "tone": "info" if len(population_values) > 1 else "neutral",
+                "subtext": (
+                    "Across available 1000G populations"
+                    if len(population_values) > 1
+                    else "Enable all populations to compare"
+                ),
+            },
+        ]
+        if h2_metrics:
+            risk_context_items.append({
+                "label": "What h² means",
+                "value": "Population-level",
+                "tone": "neutral",
+                "subtext": "Fraction of trait variation statistically associated with genetics, not an individual causal percentage.",
+            })
+            for metric in h2_metrics:
+                population = str(metric.get("population") or "Population")
+                source = str(metric.get("source") or "heritability table")
+                confidence = str(metric.get("confidence") or "unknown")
+                risk_context_items.append({
+                    "label": f"h² {population}",
+                    "value": f"{metric.get('h2', 'N/A')} ({source})",
+                    "tone": "neutral",
+                    "subtext": (
+                        f"Risk {metric.get('risk', 'N/A')}; "
+                        f"{metric.get('ratio', 'N/A')} vs population average; "
+                        f"{confidence} confidence."
+                    ),
+                })
+        else:
+            risk_context_items.append({
+                "label": "Heritability (h²)",
+                "value": str(r.get("heritability") or "N/A"),
+                "tone": "neutral",
+                "subtext": "No mapped population-level estimate.",
+            })
+        if match_rate < 10:
+            match_tone = "danger"
+        elif match_rate < 50:
+            match_tone = "warning"
+        else:
+            match_tone = "good"
+        model_context_items: list[dict[str, Any]] = [
+            {
+                "label": "Curated direction",
+                "value": badge_label,
+                "tone": badge_tone,
+                "subtext": f"{means_text}. {direction_detail(r)}",
+            },
+            {
+                "label": "Model quality",
+                "value": r.get("quality_label", "N/A") or "N/A",
+                "tone": _quality_tone(str(r.get("quality_label") or "")),
+                "subtext": (
+                    f"AUROC {auroc_num}: how well this PRS separated affected vs unaffected people in evaluation; "
+                    "below 0.60 is weak discrimination."
+                    if auroc_num != "N/A"
+                    else "AUROC unavailable; model discrimination was not reported."
+                ),
+            },
+            {
+                "label": "Model coverage",
+                "value": f"{match_rate:.1f}%",
+                "tone": match_tone,
+                "subtext": _match_rate_explanation(
+                    match_rate,
+                    variants_matched,
+                    variants_total,
+                    r.get("variants_observed", 0),
+                    r.get("variants_assumed_hom_ref", 0),
+                    r.get("variants_unscorable_absent", 0),
+                    r.get("variants_no_call", 0),
+                    str(r.get("genotype_input_mode") or ""),
+                ),
+            },
+            {
+                "label": "Weight-mass coverage (C_wt)",
+                "value": f"{cwt_pct:.0f}%" if cwt_pct is not None else "N/A",
+                "tone": (
+                    "neutral" if cwt_pct is None
+                    else "danger" if cwt_pct < 20 else "good"
+                ),
+                "subtext": (
+                    "Share of the score's total effect-weight (Σ|β|) matched in this genome — "
+                    "the reliability signal the percentile is judged on. Unlike model coverage "
+                    "(plain variant count), this weights each variant by its effect size; below "
+                    "20% the percentile is treated as a low-coverage artifact."
+                ),
+            },
+            {
+                "label": "Standardized score (z)",
+                "value": f"{z_value:.2f}" if z_value is not None else "N/A",
+                "tone": "neutral",
+                "subtext": (
+                    f"Your PRS is {z_value:+.2f} SD from the reference mean "
+                    f"(mean {ref_mean_v:.3g}, SD {ref_std_v:.3g}); the percentile is Φ(z)."
+                    if z_value is not None and ref_mean_v is not None and ref_std_v is not None
+                    else "How many standard deviations your score sits from the reference "
+                    "population mean; the percentile is derived from this."
+                ),
+            },
+            {
+                "label": "Source study",
+                "value": _publication_display_label(r),
+                "tone": "neutral",
+                "subtext": _publication_detail_text(r),
+            },
+            {
+                "label": "Evaluation population",
+                "value": r.get("ancestry", "N/A") or "N/A",
+                "tone": "neutral",
+                "subtext": "Population used in the PGS Catalog evaluation metadata.",
+            },
+            {
+                "label": "Risk-method agreement",
+                "value": r.get("risk_agreement", "N/A") or "N/A",
+                "tone": {
+                    "high": "good",
+                    "moderate": "warning",
+                    "low": "danger",
+                    "single": "neutral",
+                }.get(str(r.get("risk_agreement") or ""), "neutral"),
+                "subtext": (
+                    "Agreement between absolute-risk calculation methods, not model accuracy. "
+                    "It can be high even when AUROC is low."
+                ),
+            },
+            {
+                "label": "Effect size",
+                "value": effect_size_val or "N/A",
+                "tone": "neutral",
+                "subtext": (
+                    f"{classification_val}. Effect size estimates risk per PRS unit or SD in the evaluation study."
+                    if classification_val
+                    else "PGS Catalog effect size; separate from AUROC discrimination."
+                ),
+            },
+        ]
+        if ref_audit_status in {"warning", "error"}:
+            model_context_items.append({
+                "label": "Reference audit",
+                "value": "Warnings" if ref_audit_status == "warning" else "Errors",
+                "tone": "warning" if ref_audit_status == "warning" else "danger",
+                "subtext": (
+                    f"{ref_audit_error_count} error(s), {ref_audit_warning_count} warning(s). "
+                    f"{ref_audit_issues or 'See percentile audit sidecar.'}"
+                ),
+            })
+        reference_audit_label = {
+            "pass": "OK",
+            "warning": "Warnings",
+            "error": "Errors",
+            "not available": "No audit",
+            "": "No audit",
+        }.get(ref_audit_status, ref_audit_status)
+        if match_rate < 10:
+            match_reliability = "⚠ UNRELIABLE"
+        elif match_rate < 50:
+            match_reliability = "⚠ Low match"
+        else:
+            match_reliability = "Usable"
+
+        suggestion_badges = [{
+            "label": _percentile_badge_label(pct_num if isinstance(pct_num, float) else None),
+            "tone": direction_tone(pct_num if isinstance(pct_num, float) else None, r),
+        }]
+        if curation_status(r) in ("in_review", "no_direction"):
+            suggestion_badges.insert(0, {
+                "label": "Direction in curation review — not coloured or counted in trait summaries",
+                "tone": "warning",
+            })
+        if has_inverted_deposit(r):
+            suggestion_badges.insert(0, {
+                "label": "Inverted deposit: the direction describes the file you scored, not its paper",
+                "tone": "warning",
+            })
+        if match_rate < 10:
+            suggestion_badges.insert(0, {
+                "label": "⚠ UNRELIABLE — very low match, percentile is meaningless",
+                "tone": "danger",
+            })
+        elif match_rate < 50:
+            suggestion_badges.insert(0, {
+                "label": "⚠ Low match — percentile may be inaccurate",
+                "tone": "warning",
+            })
+        else:
+            suggestion_badges.append({
+                "label": "Match rate usable",
+                "tone": "good",
+            })
+        if not percentile_reliable:
+            suggestion_badges.insert(0, {
+                "label": "⚠ Low weight-mass coverage — percentile may be a coverage artifact",
+                "tone": "warning",
+            })
+        if build_mismatch:
+            suggestion_badges.insert(0, {
+                "label": (
+                    f"⚠ Build mismatch — VCF looks {detected_build or 'different'}, "
+                    f"scored on {scored_build or 'selected build'}"
+                ),
+                "tone": "warning",
+            })
+        if ref_audit_status in {"warning", "error"}:
+            suggestion_badges.append({
+                "label": (
+                    f"Reference audit: {ref_audit_error_count} error(s), "
+                    f"{ref_audit_warning_count} warning(s)"
+                ),
+                "tone": "warning" if ref_audit_status == "warning" else "danger",
+            })
+
+        build_source = "⚠ Harmonized" if r.get("is_harmonized") else "Native"
+
+        row: dict[str, Any] = {
+            "id": i,
+            "pgs_id": r.get("pgs_id", ""),
+            "sample": row_sample_label,
+            "build_source": build_source,
+            "match_reliability": match_reliability,
+            "trait": r.get("trait_reported") or r.get("trait", ""),
+            "trait_reported": r.get("trait_reported") or r.get("trait", ""),
+            "trait_efo": r.get("trait_efo", ""),
+            "higher_score_means": means_text,
+            "curation_badge": badge_label,
+            "score": r.get("score", 0),
+            "percentile_num": pct_num,
+            "percentile_method": method_label,
+            "reference_audit_label": reference_audit_label,
+            "auroc": auroc_num,
+            "quality_label": r.get("quality_label", ""),
+            "heritability": h2_summary,
+            "ancestry": r.get("ancestry", ""),
+            "reference_status": r.get("reference_status", ""),
+            "match_rate": r.get("match_rate", 0),
+            "variants_text": f"{r.get('variants_matched', 0)} / {r.get('variants_total', 0)}",
+            "effect_size": r.get("effect_size", ""),
+            "risk_level": r.get("risk_level", ""),
+            "risk_hint": r.get("risk_hint", ""),
+            "summary": r.get("summary", ""),
+            "all_population_percentiles": r.get("all_population_percentiles", ""),
+            "reference_source_detail": ref_source_detail,
+            "reference_audit_status": ref_audit_status,
+            "reference_audit_warning_count": ref_audit_warning_count,
+            "reference_audit_error_count": ref_audit_error_count,
+            "reference_audit_issues": ref_audit_issues,
+            "effect_size_detail": effect_size_detail,
+            "absolute_risk": r.get("absolute_risk", ""),
+            "absolute_risk_detail": r.get("absolute_risk_detail", ""),
+            "heritability": r.get("heritability", ""),
+            "heritability_detail": r.get("heritability_detail", ""),
+            "risk_agreement": r.get("risk_agreement", ""),
+            "risk_context": risk_context_items,
+            "model_context": model_context_items,
+            "publication_links": _publication_link_items([r]),
+            "population_percentiles_chart": percentile_chart,
+            "population_percentiles_summary": chart_takeaway,
+            "result_suggestions": suggestion_badges,
+            "ai_ask": json.dumps(_build_ai_links("score", r)),
+        }
+
+        if show_all_risk_estimates:
+            for method_label_key, risk_text in r.get("risk_estimates_by_method", {}).items():
+                field = f"risk_{method_label_key.replace(' ', '_').replace('²', '2').replace('(', '').replace(')', '')}"
+                row[field] = risk_text
+
+        if comparison_populations:
+            for sp in comparison_populations:
+                val_str = r.get(f"pct_{sp}", "")
+                val_num: float | str = "N/A"
+                if val_str:
+                    try:
+                        val_num = float(val_str)
+                    except (TypeError, ValueError):
+                        pass
+                row[f"pct_{sp}_num"] = val_num
+
+        output_rows.append(row)
+
+    return output_rows, [c.dict() for c in cols], column_groups
+
+
 class PRSComputeStateMixin(rx.State, mixin=True):
     """Reusable mixin for PRS score selection, computation, and result display.
 
@@ -2337,31 +4319,6 @@ class PRSComputeStateMixin(rx.State, mixin=True):
         if detected:
             self.selected_ancestry = detected
 
-    def _detected_sample_ancestries(self) -> list[str]:
-        """Distinct 1000G superpopulations inferred for loaded samples."""
-        codes: list[str] = []
-        seen: set[str] = set()
-        for sample in self.prs_samples:
-            code = str(sample.get("ancestry") or "").upper()
-            if code not in SUPERPOPULATIONS or code in seen:
-                continue
-            seen.add(code)
-            codes.append(code)
-        return codes
-
-    def _sample_ancestry_for_row(self, row: dict[str, Any]) -> str:
-        """Detected superpopulation for this result row's sample, else the majority."""
-        label = str(row.get("sample") or "")
-        if label:
-            for sample in self.prs_samples:
-                if str(sample.get("label") or "") != label:
-                    continue
-                code = str(sample.get("ancestry") or "").upper()
-                if code in SUPERPOPULATIONS:
-                    return code
-                break
-        return self.selected_ancestry
-
     @rx.var
     def is_multi_sample(self) -> bool:
         """True when more than one genotype sample is loaded."""
@@ -2381,10 +4338,7 @@ class PRSComputeStateMixin(rx.State, mixin=True):
 
     def _sample_color_map(self) -> dict[str, str]:
         """``{label: color}`` from the sample registry (CLI palette order)."""
-        return {
-            str(s.get("label") or ""): str(s.get("color") or sample_color(i))
-            for i, s in enumerate(self.prs_samples)
-        }
+        return _sample_color_map(self.prs_samples)
 
     def _iter_sample_genotypes(self) -> list[tuple[str, str, pl.LazyFrame]]:
         """Resolve every loaded sample to ``(label, path, genotypes_lf)``.
@@ -2462,191 +4416,6 @@ class PRSComputeStateMixin(rx.State, mixin=True):
             outlier_count=outlier_count,
             n_models=n_models,
         )
-
-    def _build_trait_summary_columns(self) -> list[dict]:
-        """Build column definitions for the trait-level summary grid."""
-        from reflex_mui_datagrid.models import ColumnDef
-
-        _SIGNAL_COLORS: dict[str, str] = {
-            "Consistently elevated": "#c62828",
-            "Elevated in some models": "#e65100",
-            "Mixed": "#f57f17",
-            "Possible outlier": "#6a1b9a",
-            "Only one model": "#757575",
-            "Mostly average": "#2e7d32",
-            "Consistently high (favourable)": "#2e7d32",
-            "High in some models (favourable)": "#2e7d32",
-            "Consistently high": "#1565c0",
-            "High in some models": "#1565c0",
-        }
-        _SIGNAL_BG: dict[str, str] = {
-            "Consistently elevated": "#ffebee",
-            "Elevated in some models": "#fff3e0",
-            "Mixed": "#fffde7",
-            "Possible outlier": "#f3e5f5",
-            "Only one model": "#f5f5f5",
-            "Mostly average": "#e8f5e9",
-            "Consistently high (favourable)": "#e8f5e9",
-            "High in some models (favourable)": "#e8f5e9",
-            "Consistently high": "#e3f2fd",
-            "High in some models": "#e3f2fd",
-        }
-        _CONSISTENCY_COLORS: dict[str, str] = {
-            "Consistent": "#2e7d32",
-            "Some variation": "#f57f17",
-            "Wide spread": "#c62828",
-            "Possible outlier": "#6a1b9a",
-            "Only one model": "#757575",
-        }
-        _CONSISTENCY_BG: dict[str, str] = {
-            "Consistent": "#e8f5e9",
-            "Some variation": "#fff3e0",
-            "Wide spread": "#ffebee",
-            "Possible outlier": "#f3e5f5",
-            "Only one model": "#f5f5f5",
-        }
-        _QUALITY_COLORS: dict[str, str] = {
-            "High": "#2e7d32",
-            "Normal": "#1565c0",
-            "Moderate": "#f57f17",
-            "Low": "#c62828",
-            "Very Low": "#c62828",
-            "N/A": "#757575",
-        }
-        _QUALITY_BG: dict[str, str] = {
-            "High": "#e8f5e9",
-            "Normal": "#e3f2fd",
-            "Moderate": "#fff3e0",
-            "Low": "#ffebee",
-            "Very Low": "#ffebee",
-            "N/A": "#f5f5f5",
-        }
-
-        _RELIABILITY_COLORS: dict[str, str] = {
-            "Reliable": "#2e7d32",
-            "Partial match": "#f57f17",
-            "⚠ UNRELIABLE": "#ffffff",
-            "No percentile": "#757575",
-        }
-        _RELIABILITY_BG: dict[str, str] = {
-            "Reliable": "#e8f5e9",
-            "Partial match": "#fff3e0",
-            "⚠ UNRELIABLE": "#c62828",
-            "No percentile": "#f5f5f5",
-        }
-
-        columns = [
-            ColumnDef(field="trait", header_name="Trait", min_width=180, flex=1),
-            ColumnDef(
-                field="higher_percentile_means",
-                header_name="Higher percentile means",
-                min_width=220,
-                flex=1,
-                description=(
-                    "The curated concept axis the percentiles are aligned to. Models that "
-                    "point the other way are flipped; models in curation review or without a "
-                    "curated direction are listed but not counted."
-                ),
-            ),
-            ColumnDef(
-                field="not_counted", header_name="Not counted", type="number", min_width=110,
-                description="Models listed in the group but left out of its numbers (in review, uncurated, or another concept).",
-            ),
-            ColumnDef(
-                field="reported_traits",
-                header_name="Reported Trait",
-                min_width=280,
-                flex=2,
-                description=(
-                    "PGS Catalog reported phenotype(s). Several reported outcomes "
-                    "can share one mapped ontology term."
-                ),
-            ),
-            ColumnDef(field="trait_efo_id", header_name="EFO ID", min_width=140),
-            ColumnDef(
-                field="heritability",
-                header_name="Heritability (h²)",
-                min_width=260,
-                description=(
-                    "Population-level heritability: the fraction of trait variation "
-                    "statistically associated with genetic differences in a studied population."
-                ),
-            ),
-            ColumnDef(
-                field="reliability", header_name="Data Reliability", min_width=160,
-                cell_renderer_type="badge",
-                cell_renderer_config={
-                    "colorMap": _RELIABILITY_COLORS,
-                    "bgColorMap": _RELIABILITY_BG,
-                },
-            ),
-            ColumnDef(
-                field="overall_signal", header_name="Signal", min_width=170,
-                cell_renderer_type="badge",
-                cell_renderer_config={
-                    "colorMap": _SIGNAL_COLORS,
-                    "bgColorMap": _SIGNAL_BG,
-                },
-            ),
-            ColumnDef(
-                field="best_model_pctl", header_name="Percentile (most reliable model)", type="number", min_width=200,
-                description="Percentile from the highest-quality model with usable model coverage (≥50%) — quality ranking, not best outcome",
-                cell_renderer_type="progress_bar",
-                cell_renderer_config={
-                    "color": "#5b5bd6", "trackColor": "#e0e0e0", "showValue": True,
-                },
-            ),
-            ColumnDef(
-                field="typical_percentile", header_name="Median Pctl (usable models)", type="number", min_width=200,
-                description="Median percentile across models with model coverage ≥50% only",
-                cell_renderer_type="progress_bar",
-                cell_renderer_config={
-                    "color": "#7c7cc9", "trackColor": "#e0e0e0", "showValue": True,
-                },
-            ),
-            ColumnDef(
-                field="highest_percentile", header_name="Highest Pctl.", type="number", min_width=140,
-                cell_renderer_type="progress_bar",
-                cell_renderer_config={
-                    "color": "#c62828", "trackColor": "#ffcdd2", "showValue": True,
-                },
-            ),
-            ColumnDef(field="best_absolute_risk", header_name="Abs. Risk (median)", min_width=170),
-            ColumnDef(field="risk_vs_average", header_name="vs Average", min_width=110),
-            ColumnDef(field="n_models", header_name="Models", type="number", min_width=90),
-            ColumnDef(field="usable_models", header_name="Usable Models", type="number", min_width=130,
-                      description="Models with model coverage ≥50%"),
-            ColumnDef(field="high_confidence_models", header_name="High Quality Models", type="number", min_width=150),
-            ColumnDef(field="high_confidence_median", header_name="High Quality Median", min_width=160),
-            ColumnDef(field="percentile_range", header_name="Pctl. Range", min_width=110),
-            ColumnDef(
-                field="consistency", header_name="Consistency", min_width=140,
-                cell_renderer_type="badge",
-                cell_renderer_config={
-                    "colorMap": _CONSISTENCY_COLORS,
-                    "bgColorMap": _CONSISTENCY_BG,
-                },
-            ),
-            ColumnDef(
-                field="best_quality", header_name="Best Quality", min_width=120,
-                cell_renderer_type="badge",
-                cell_renderer_config={
-                    "colorMap": _QUALITY_COLORS,
-                    "bgColorMap": _QUALITY_BG,
-                },
-            ),
-            ColumnDef(field="best_metric", header_name="Best Metric", min_width=150),
-            ColumnDef(
-                field="best_match_rate", header_name="Best Coverage", type="number", min_width=130,
-                cell_renderer_type="progress_bar",
-                cell_renderer_config={
-                    "color": "#43a047", "trackColor": "#e8e8e8", "showValue": True,
-                },
-            ),
-            ColumnDef(field="outlier_ids", header_name="Outlier IDs", min_width=140),
-            ColumnDef(field="pgs_ids", header_name="PGS IDs", min_width=220),
-        ]
-        return [column.dict() for column in columns]
 
     def _trait_interpretation(
         self,
@@ -2764,1494 +4533,55 @@ class PRSComputeStateMixin(rx.State, mixin=True):
         large_chart_height: int = 400,
         large_chart_max_width: int = 1800,
     ) -> None:
-        """Group computed PRS rows by EFO ID and build a citizen-facing summary.
+        """Build and publish the summary for the current dashboard settings."""
+        ancestry, source = self._trait_dashboard_axes()
+        self._apply_trait_summary(*build_trait_summary_rows(
+            [dict(row) for row in self.prs_results],
+            self.trait_group_by, self.trait_model_scope, ancestry, source,
+            samples=[dict(sample) for sample in self.prs_samples],
+            sample_colors=self._sample_color_map(),
+            genotypes_path=self.prs_genotypes_path,
+            view_mode=self.prs_view_mode,
+            selected_result_id=self.selected_result_id,
+            large_chart_threshold=large_chart_threshold,
+            large_chart_height=large_chart_height,
+            large_chart_max_width=large_chart_max_width,
+        ))
 
-        Models within each group are ranked by synthetic_quality_score.
-        """
-        if not self.prs_results:
-            self.trait_summary_rows = []
-            self.trait_summary_columns = self._build_trait_summary_columns()
-            self.trait_summary_visible = False
+    def _apply_trait_summary(
+        self, rows: list[dict], columns: list[dict], charts: dict[str, dict[str, Any]],
+    ) -> None:
+        """Publish a worker result while holding the state lock."""
+        self.trait_summary_rows = rows
+        self.trait_summary_columns = columns
+        self.trait_summary_visible = bool(rows)
+        if not rows:
             self.status_message = "Compute PRS results before building a trait summary."  # type: ignore[attr-defined]
             return
+        self.status_message = f"Built trait summary for {len(rows)} trait(s)."  # type: ignore[attr-defined]
+        # Reports contain visitor data. Only cache them under this summary's
+        # private scope after the caller accepts the worker result.
         clear_cached_trait_charts()
-        # Reports contain visitor data. A lazy chart lookup must never reuse
-        # another summary's report just because the trait and filters match.
         self._trait_chart_scope = uuid4().hex
-
-        # Snapshot Reflex proxies once instead of wrapping every field access
-        # again in grouping, ranking, chart markers and publication links.
-        results = [dict(row) for row in self.prs_results]
-        dashboard_ancestry, dashboard_source = self._trait_dashboard_axes()
-        sample_ancestries = self._detected_sample_ancestries()
-        sample_colors = self._sample_color_map()
-        multi = self.is_multi_sample
-        genome_file = (
-            ", ".join(str(s.get("label") or "") for s in self.prs_samples)
-            if multi else _genome_file_label(self.prs_genotypes_path)
-        )
-
-        def summarize(group: list[dict[str, Any]]) -> TraitSummaryStats:
-            return summarize_trait_rows(
-                group,
-                model_scope=self.trait_model_scope,
-                selected_ancestry=dashboard_ancestry,
-                percentile_source=dashboard_source,
-                sample_ancestries=sample_ancestries,
-            )
-
-        summary_rows: list[dict[str, Any]] = []
-        for index, rows in enumerate(_group_prs_rows_by_trait(results, self.trait_group_by)):
-            rows.sort(key=lambda r: float(r.get("synthetic_quality") or 0), reverse=True)
-
-            trait, reported_traits = _trait_group_display_label(
-                rows, self.trait_group_by
-            )
-            efo_id = str(rows[0].get("trait_efo_id") or "")
-            pgs_ids = list(dict.fromkeys(
-                str(row.get("pgs_id", "")) for row in rows if row.get("pgs_id")
-            ))
-            refreshed_rows = [
-                refresh_row_absolute_risk(
-                    row,
-                    _catalog,
-                    percentile_source=dashboard_source,
-                    selected_ancestry=dashboard_ancestry,
-                )
-                for row in rows
-            ]
-            # In a comparison, the first sample supplies the headline.
-            # A pooled summary would just be discarded.
-            sample_stats: dict[str, TraitSummaryStats] = {}
-            if multi:
-                by_sample = _group_rows_by_sample(refreshed_rows)
-                by_sample.pop("", None)
-                if len(by_sample) > 1:
-                    sample_stats = {label: summarize(group) for label, group in by_sample.items()}
-            stats = next(iter(sample_stats.values())) if sample_stats else summarize(refreshed_rows)
-            confidence_segments = [
-                _trait_segment_card(
-                    f"Median (selected) — {stats.scope_label}",
-                    stats.scoped_rows,
-                    stats.pct_by_id,
-                    "good" if stats.n_scoped > 0 else "danger",
-                ),
-            ]
-
-            scoped_rows = stats.scoped_rows
-            pct_by_id = stats.pct_by_id
-            median_pct = stats.median_pct
-            mean_pct = stats.mean_pct
-            std_pct = stats.std_pct
-            min_pct = stats.min_pct
-            max_pct = stats.max_pct
-            spread = stats.spread
-            outliers = stats.outliers
-            outlier_detail = stats.outlier_detail
-            overall_signal = curated_trait_signal(
-                stats.overall_signal, stats.axis_aligned, stats.curated_valence
-            )
-            n_usable = stats.n_usable
-            reliability = stats.reliability
-            high_confidence_rows = stats.high_quality_rows
-            high_confidence_median = stats.high_quality_median
-            best_usable_row = stats.best_row
-            best_model_pctl = stats.best_model_pctl
-            best_row = stats.best_row or {}
-            worst_row = stats.worst_row or best_row
-            best_risk = stats.absolute_risk
-            best_pgs_id = str(best_row.get("pgs_id", ""))
-            heritability = stats.heritability_text
-            heritability_detail = stats.heritability_detail
-            heritability_metrics = stats.heritability_metrics
-            best_quality = str(best_row.get("synthetic_quality_label", "")) or "N/A"
-            best_user_pct = stats.user_risk_pct
-            pop_avg_pct = stats.pop_avg_pct
-            risk_vs_average = stats.risk_vs_average
-            consistency = stats.consistency
-
-            # Percentile spread chart: each PRS model as a data point
-            # Shape = quality tier (star/pentagon/square/triangle-down)
-            # Fill = range status: filled+green = in range with good match,
-            # dot+grey = extreme or low match, open+red = outlier.
-            sq_label_by_id: dict[str, str] = {
-                str(row.get("pgs_id", "")): str(row.get("synthetic_quality_label") or "")
-                for row in rows
-            }
-            row_by_id: dict[str, dict[str, Any]] = {
-                str(row.get("pgs_id", "")): row
-                for row in rows
-                if row.get("pgs_id")
-            }
-            model_items: list[dict[str, Any]] = []
-            model_outlier_labels: list[str] = []
-            if sample_stats:
-                # Comparison mode: per-sample median diamonds + per-model dots,
-                # all colored by sample (CLI look).  Quality still drives the
-                # marker shape.
-                for s_index, (s_label, s_stats) in enumerate(sample_stats.items()):
-                    s_color = sample_colors.get(s_label, sample_color(s_index))
-                    sample_outliers = set(s_stats.outliers)
-                    if s_stats.median_pct is not None:
-                        model_items.append({
-                            "label": f"{s_label} median",
-                            "value": round(s_stats.median_pct, 1),
-                            "symbol": "diamond",
-                            "markerSize": 13,
-                            "markerColor": s_color,
-                        })
-                    for s_pgs_id, s_pct in sorted(
-                        s_stats.pct_by_id.items(), key=lambda item: item[1], reverse=True
-                    ):
-                        base_shape = _quality_marker_shape(sq_label_by_id.get(s_pgs_id, ""))
-                        item_label = f"{s_pgs_id} · {s_label}"
-                        model_items.append({
-                            "label": item_label,
-                            "value": s_pct,
-                            "symbol": (
-                                f"{base_shape}-open"
-                                if s_pgs_id in sample_outliers
-                                else base_shape
-                            ),
-                            "markerColor": s_color,
-                        })
-                        if s_pgs_id in sample_outliers:
-                            model_outlier_labels.append(item_label)
-            else:
-                outlier_ids = set(outliers)
-                for pgs_id, pct in sorted(pct_by_id.items(), key=lambda item: item[1], reverse=True):
-                    is_outlier = pgs_id in outlier_ids
-                    quality_label = sq_label_by_id.get(pgs_id, "")
-                    base_shape = _quality_marker_shape(quality_label)
-                    match_rate_val = float(row_by_id.get(pgs_id, {}).get("match_rate") or 100.0)
-                    symbol, marker_color = _bell_curve_marker(base_shape, pct, is_outlier, match_rate_val)
-                    panel = stats.panel_by_id.get(pgs_id, "")
-                    model_items.append({
-                        "label": f"{pgs_id} ({panel})" if panel else pgs_id,
-                        "value": pct,
-                        "symbol": symbol,
-                        "markerColor": marker_color,
-                    })
-                    if is_outlier:
-                        model_outlier_labels.append(pgs_id)
-
-            match_rate_items: list[dict[str, Any]] = []
-            for row in sorted(scoped_rows or rows, key=lambda item: float(item.get("match_rate") or 0.0), reverse=True):
-                pgs_id = str(row.get("pgs_id", ""))
-                if not pgs_id:
-                    continue
-                match_rate_pct = float(row.get("match_rate") or 0.0)  # already 0-100 scale
-                sq_label = str(row.get("synthetic_quality_label") or "N/A")
-                tier_metric = str(row.get("quality_tier_metric") or "No metric")
-                row_sample = _result_sample(row)
-                item_label = (
-                    f"{pgs_id} · {row_sample} ({sq_label})"
-                    if sample_stats and row_sample
-                    else f"{pgs_id} ({sq_label})"
-                )
-                match_rate_items.append({
-                    "label": item_label,
-                    "value": f"{match_rate_pct:.1f}%",
-                    "tone": _match_rate_tone(match_rate_pct),
-                    "subtext": tier_metric,
-                })
-
-            sample_median_texts = [
-                f"{s_label} {s_stats.median_pct:.0f}"
-                for s_label, s_stats in sample_stats.items()
-                if s_stats.median_pct is not None
-            ]
-            percentile_chart: dict[str, Any] = {
-                "score": None if sample_stats else median_pct,
-                "scoreLabel": (
-                    f"Medians — {' · '.join(sample_median_texts)}"
-                    if sample_stats and sample_median_texts
-                    else f"Median: {format_percentile_with_panel(median_pct, stats.typical_panel)}"
-                    if median_pct is not None else "No data"
-                ),
-                "items": model_items,
-                "outliers": model_outlier_labels,
-                "match_rate_items": match_rate_items,
-                "summary": (
-                    (
-                        f"Comparing {len(sample_stats)} samples × {len(pgs_ids)} models. "
-                        + "Color = sample (diamond = sample median). "
-                        + "Shape = model quality (\u2605 High, \u2B1F Normal, \u25A0 Moderate, \u25BC Low); "
-                        + "open shape = outlier within that sample."
-                    )
-                    if sample_stats
-                    else (
-                        f"{stats.direction_note} "
-                        + f"{len(pct_by_id)} models plotted. "
-                        + (f"Range: {min_pct:.1f}–{max_pct:.1f}. " if min_pct is not None and max_pct is not None else "")
-                        + (f"Outliers marked: {', '.join(model_outlier_labels)}. " if model_outlier_labels else "No outliers detected. ")
-                        + "Shape = model quality (\u2605 High, \u2B1F Normal, \u25A0 Moderate, \u25BC Low). "
-                        + "Filled green = in typical range (25\u201375th pctl) with good match, "
-                        + "dot grey = extreme or low match, open red = outlier."
-                    )
-                ),
-            }
-            if len(rows) > large_chart_threshold:
-                percentile_chart["rendererConfig"] = {
-                    "height": large_chart_height,
-                    "maxWidth": large_chart_max_width,
-                    "showSidePanel": False,
-                    "summaryPlacement": "none",
-                    "labelTiers": 12,
-                    "labelMaxVisible": 24,
-                    "labelMinGapZ": 0.18,
-                }
-
-            trait_header: list[dict[str, Any]] = [{
-                "label": "Trait",
-                "value": trait,
-                "tone": "info",
-                "subtext": (
-                    f"{efo_id} · {stats.scope_label} ({len(rows)} total)"
-                    if efo_id
-                    else f"{stats.scope_label} ({len(rows)} total)"
-                ),
-            }]
-            if stats.axis_aligned:
-                trait_header.append({
-                    "label": "Curated concept",
-                    "value": stats.curated_concept,
-                    "tone": "info",
-                    "subtext": f"Axis: {stats.curated_axis}" if stats.curated_axis else stats.curated_cluster,
-                })
-
-            # Key metrics as structured data for metric_list renderer.  Keep
-            # four headline cards first so the expanded trait panel scans well.
-            reliability_metrics: list[dict[str, Any]] = []
-            headline_metrics: list[dict[str, Any]] = []
-            secondary_metrics: list[dict[str, Any]] = []
-            if reliability == "⚠ UNRELIABLE":
-                reliability_metrics.append({
-                    "label": "⚠ DATA UNRELIABLE",
-                    "value": f"0 of {len(rows)} models usable",
-                    "tone": "danger",
-                    "subtext": "Low model coverage; interpret cautiously.",
-                })
-            elif reliability == "Partial match":
-                reliability_metrics.append({
-                    "label": "⚠ Partial data",
-                    "value": f"{n_usable} of {len(rows)} models usable",
-                    "tone": "warning",
-                    "subtext": "Percentiles use usable models only.",
-                })
-            # Median leads: it is the robust headline number.  The quality-best
-            # model's percentile is context — labeled "most reliable", never
-            # "best", because for direction-dependent traits (intelligence,
-            # longevity) "best" reads as "best outcome".
-            if sample_stats:
-                for s_label, s_stats in sample_stats.items():
-                    headline_metrics.append({
-                        "label": f"Median — {s_label}",
-                        "value": (
-                            format_percentile_with_panel(s_stats.median_pct, s_stats.typical_panel)
-                            if s_stats.median_pct is not None
-                            else "N/A"
-                        ),
-                        "tone": s_stats.median_tone if s_stats.median_pct is not None else "neutral",
-                        "subtext": f"{s_stats.scope_label} · {s_label}",
-                    })
-            else:
-                headline_metrics.append({
-                    "label": "Typical / Median (selected)",
-                    "value": (
-                        format_percentile_with_panel(median_pct, stats.typical_panel)
-                        if median_pct is not None
-                        else "N/A"
-                    ),
-                    "tone": stats.median_tone if median_pct is not None else "neutral",
-                    "subtext": stats.scope_label,
-                })
-            if best_model_pctl is not None:
-                best_usable_id = str(best_usable_row.get("pgs_id", "")) if best_usable_row else ""
-                headline_metrics.append({
-                    "label": f"Most Reliable Model ({best_usable_id})",
-                    "value": format_percentile_with_panel(best_model_pctl, stats.best_model_panel),
-                    "tone": _stats_percentile_tone(stats, best_model_pctl),
-                    "subtext": f"Most reliable of {stats.n_scoped} {stats.model_scope.replace('_', '-')} model(s)",
-                })
-            else:
-                headline_metrics.append({
-                    "label": "Most Reliable Model",
-                    "value": "N/A",
-                    "tone": "neutral",
-                    "subtext": (
-                        stats.scope_label
-                        if stats.n_scoped == 0
-                        else f"No {stats.model_scope.replace('_', '-')} model with reference data"
-                    ),
-                })
-            headline_metrics.append({
-                "label": "Heritability (h²)",
-                "value": heritability,
-                "tone": "neutral" if heritability != NO_MAPPED_H2 else "warning",
-                "subtext": (
-                    "Population-level heredity context, not an individual causal percentage"
-                    if heritability != NO_MAPPED_H2
-                    else "No mapped population-level estimate for this trait"
-                ),
-            })
-            headline_metrics.append({
-                "label": "Models",
-                "value": f"{stats.n_scoped} in scope / {len(rows)} total",
-                "tone": "danger" if stats.n_scoped == 0 else "warning" if stats.n_scoped < len(rows) else "neutral",
-                "subtext": stats.scope_label,
-            })
-            if stats.best_row is None:
-                headline_metrics.append({
-                    "label": "Most Reliable Model",
-                    "value": "N/A",
-                    "tone": "neutral",
-                    "subtext": stats.scope_label,
-                })
-            else:
-                best_sq = float(best_row.get("synthetic_quality") or 0)
-                best_sq_label = str(best_row.get("synthetic_quality_label") or "")
-                best_tier_metric = str(best_row.get("quality_tier_metric") or "No metric")
-                headline_metrics.append({
-                    "label": f"Most Reliable Model ({best_pgs_id})",
-                    "value": f"{best_tier_metric} — score {best_sq:.0f}",
-                    "tone": _synthetic_quality_tone(best_sq_label),
-                    "subtext": (
-                        f"Most reliable of {stats.n_scoped} {stats.model_scope.replace('_', '-')} "
-                        f"model(s); match {float(best_row.get('match_rate') or 0):.1f}%"
-                    ),
-                })
-            if mean_pct is not None:
-                secondary_metrics.append({
-                    "label": "Mean Percentile",
-                    "value": f"{mean_pct:.1f}",
-                    "tone": _stats_percentile_tone(stats, mean_pct),
-                    "subtext": stats.scope_label,
-                })
-            if std_pct is not None:
-                secondary_metrics.append({
-                    "label": "Model Spread (SD)",
-                    "value": f"{std_pct:.1f} pts",
-                    "tone": "warning" if std_pct > 15 else "neutral",
-                    "subtext": "SD of model percentiles",
-                })
-            risk_ratio_val = _parse_risk_ratio(risk_vs_average)
-            risk_tone = "warning" if risk_ratio_val is not None and risk_ratio_val >= 1.05 else "neutral"
-            risk_basis = risk_basis_label(stats.n_risk_models)
-            if best_risk and not best_risk.startswith("N/A"):
-                secondary_metrics.append({
-                    "label": "Absolute Risk",
-                    "value": best_risk.split("(")[0].strip(),
-                    "tone": risk_tone,
-                    "subtext": (
-                        f"pop. avg: {pop_avg_pct:.1f}% · {risk_basis}"
-                        if pop_avg_pct is not None else risk_basis
-                    ),
-                })
-            else:
-                secondary_metrics.append({
-                    "label": "Absolute Risk",
-                    "value": best_risk,
-                    "tone": "neutral",
-                    "subtext": stats.scope_label,
-                })
-            if len(scoped_rows) > 1:
-                worst_pgs_id = str(worst_row.get("pgs_id", ""))
-                worst_sq = float(worst_row.get("synthetic_quality") or 0)
-                worst_sq_label = str(worst_row.get("synthetic_quality_label") or "")
-                worst_tier_metric = str(worst_row.get("quality_tier_metric") or "No metric")
-                secondary_metrics.append({
-                    "label": f"Worst Model ({worst_pgs_id})",
-                    "value": f"{worst_tier_metric} — score {worst_sq:.0f}",
-                    "tone": _synthetic_quality_tone(worst_sq_label),
-                    "subtext": f"Rank: {worst_sq_label}; match {float(worst_row.get('match_rate') or 0):.1f}%",
-                })
-
-            if risk_vs_average != "N/A":
-                if risk_ratio_val is not None and risk_ratio_val >= 1.05:
-                    risk_direction = "higher than population"
-                elif risk_ratio_val is not None and risk_ratio_val <= 0.95:
-                    risk_direction = "lower than population"
-                else:
-                    risk_direction = "similar to population"
-                secondary_metrics.append({
-                    "label": "Risk vs Average",
-                    "value": risk_vs_average,
-                    "tone": risk_tone,
-                    "subtext": f"{risk_direction} · {risk_basis}",
-                })
-            quality_dist = _quality_distribution(scoped_rows or rows)
-            quality_text = _format_quality_distribution(quality_dist)
-            if sum(quality_dist.values()) > 0:
-                secondary_metrics.append({
-                    "label": "Quality Breakdown",
-                    "value": quality_text,
-                    "tone": _quality_distribution_tone(quality_dist),
-                    "subtext": "Counts by PRS model quality label",
-                })
-            direction_metrics: list[dict[str, Any]] = [{
-                "label": "What the percentiles mean",
-                "value": (
-                    f"Higher = {stats.curated_axis or stats.curated_concept}"
-                    if stats.axis_aligned
-                    else "Direction not curated"
-                ),
-                "tone": "info" if stats.axis_aligned else "neutral",
-                "subtext": stats.direction_note,
-            }]
-            if stats.not_counted:
-                direction_metrics.append({
-                    "label": "Listed, not counted",
-                    "value": f"{len(stats.not_counted)} of {stats.n_total} models",
-                    "tone": "warning",
-                    "subtext": "; ".join(
-                        f"{item['pgs_id']}{' · ' + item['sample'] if item['sample'] else ''}: {item['reason']}"
-                        for item in stats.not_counted
-                    ),
-                })
-            if stats.risk_phenotype and stats.n_risk_models:
-                direction_metrics.append({
-                    "label": "Absolute risk basis",
-                    "value": stats.risk_phenotype.replace("_", " "),
-                    "tone": "neutral",
-                    "subtext": "Risk cards use this phenotype's models only; opposite phenotypes' risks do not compare.",
-                })
-            key_metrics = reliability_metrics + direction_metrics + headline_metrics + secondary_metrics
-
-            quick_flags: list[dict[str, Any]] = [
-                {"label": overall_signal, "tone": _trait_signal_tone(overall_signal)},
-                {
-                    "label": f"Consistency: {consistency}",
-                    "tone": _trait_consistency_tone(consistency),
-                },
-                {
-                    "label": _percentile_badge_label(median_pct),
-                    "tone": stats.median_tone,
-                },
-                {
-                    "label": (
-                        f"{len(outliers)} outlier model(s)"
-                        if outliers
-                        else "No outliers detected"
-                    ),
-                    "tone": "warning" if outliers else "good",
-                },
-                {
-                    "label": (
-                        f"{len(high_confidence_rows)} of {len(rows)} high quality"
-                        if len(high_confidence_rows) > 0
-                        else f"No high-quality models in {len(rows)}"
-                    ),
-                    "tone": "good" if len(high_confidence_rows) >= 1 else "warning",
-                },
-                {
-                    "label": (
-                        f"Spread {spread:.0f} pctl pts" if spread is not None else "Spread N/A"
-                    ),
-                    "tone": (
-                        "danger"
-                        if spread is not None and spread >= 35
-                        else "warning"
-                        if spread is not None and spread >= 15
-                        else "good"
-                        if spread is not None
-                        else "neutral"
-                    ),
-                },
-            ]
-            if reliability == "⚠ UNRELIABLE":
-                quick_flags.insert(0, {
-                    "label": f"⚠ UNRELIABLE: 0 of {len(rows)} models have ≥50% model coverage",
-                    "tone": "danger",
-                })
-            elif reliability == "Partial match":
-                quick_flags.insert(0, {
-                    "label": f"⚠ Only {n_usable} of {len(rows)} models have ≥50% match — percentiles may be inaccurate",
-                    "tone": "warning",
-                })
-
-            if best_risk and not best_risk.startswith("N/A"):
-                quick_flags.append({
-                    "label": f"Best-model risk {best_risk.split('(')[0].strip()}",
-                    "tone": (
-                        "warning"
-                        if best_user_pct is not None
-                        and pop_avg_pct is not None
-                        and best_user_pct > pop_avg_pct
-                        else "neutral"
-                    ),
-                })
-            if len(reported_traits) > 1:
-                quick_flags.insert(0, {
-                    "label": f"Ontology group includes: {'; '.join(reported_traits)}",
-                    "tone": "info",
-                })
-            if stats.axis_aligned:
-                quick_flags.insert(0, {
-                    "label": f"Curated axis: higher = {stats.curated_axis or stats.curated_concept}",
-                    "tone": "info",
-                })
-                if stats.flipped_ids:
-                    quick_flags.append({
-                        "label": f"{len(stats.flipped_ids)} model(s) point the other way, flipped onto the axis",
-                        "tone": "info",
-                    })
-                in_review = [item for item in stats.not_counted if "review" in item["reason"]]
-                if in_review:
-                    quick_flags.append({
-                        "label": f"{len(in_review)} model(s) in curation review, not counted",
-                        "tone": "warning",
-                    })
-            else:
-                quick_flags.append({
-                    "label": "Direction not curated: percentiles at face value",
-                    "tone": "neutral",
-                })
-            if stats.inverted_deposit_ids:
-                quick_flags.append({
-                    "label": f"Inverted deposit: {', '.join(stats.inverted_deposit_ids)}",
-                    "tone": "warning",
-                })
-
-            summary_rows.append({
-                "id": index,
-                "trait": trait,
-                "higher_percentile_means": (
-                    f"Higher = {stats.curated_axis or stats.curated_concept}"
-                    if stats.axis_aligned
-                    else "Not curated (face value)"
-                ),
-                "not_counted": len(stats.not_counted),
-                "reported_traits": "; ".join(reported_traits),
-                "trait_efo_id": efo_id,
-                "reliability": reliability,
-                "model_scope": stats.model_scope,
-                "n_scoped": stats.n_scoped,
-                "scope_label": stats.scope_label,
-                "selected_ancestry": stats.selected_ancestry,
-                "percentile_source": stats.percentile_source,
-                "n_models": len(rows),
-                "usable_models": n_usable,
-                "overall_signal": overall_signal,
-                "best_absolute_risk": best_risk,
-                "population_average": f"{pop_avg_pct:.1f}%" if pop_avg_pct is not None else "N/A",
-                "risk_vs_average": risk_vs_average,
-                "risk_agreement": stats.risk_agreement,
-                "heritability": heritability,
-                "heritability_detail": heritability_detail,
-                "heritability_metrics": heritability_metrics,
-                "genome_file": genome_file,
-                "best_model_pctl": (
-                    format_percentile_with_panel(best_model_pctl, stats.best_model_panel)
-                    if best_model_pctl is not None else "N/A"
-                ),
-                "highest_percentile": round(max_pct, 1) if max_pct is not None else "N/A",
-                "typical_percentile": (
-                    " · ".join(sample_median_texts)
-                    if sample_stats and sample_median_texts
-                    else format_percentile_with_panel(median_pct, stats.typical_panel)
-                    if median_pct is not None else "N/A"
-                ),
-                "high_confidence_models": len(high_confidence_rows),
-                "high_confidence_median": (
-                    round(high_confidence_median, 1)
-                    if high_confidence_median is not None
-                    else "N/A"
-                ),
-                "percentile_range": (
-                    f"{min_pct:.1f}–{max_pct:.1f}" if min_pct is not None and max_pct is not None else "N/A"
-                ),
-                "percentile_std": round(std_pct, 1) if std_pct is not None else "N/A",
-                "outlier_count": len(outliers),
-                "outlier_ids": ", ".join(outliers) if outliers else "",
-                "consistency": consistency,
-                "best_quality": best_quality,
-                "best_metric": str(best_row.get("quality_tier_metric") or "N/A"),
-                "best_pgs_id": best_pgs_id,
-                "best_match_rate": (
-                    max(float(row.get("match_rate") or 0.0) for row in scoped_rows)
-                    if scoped_rows else 0.0
-                ),
-                "pgs_ids": ", ".join(pgs_ids),
-                "pgs_links": _pgs_link_items(pgs_ids, quality_labels={
-                    str(row.get("pgs_id", "")): str(row.get("synthetic_quality_label") or "")
-                    for row in rows
-                }),
-                "publication_links": _publication_link_items(rows),
-                "trait_header": trait_header,
-                "key_metrics": key_metrics,
-                "confidence_segments": confidence_segments,
-                "percentile_chart": percentile_chart,
-                "trait_quick_flags": quick_flags,
-                "outlier_summary": outlier_detail,
-            })
-            summary_rows[-1]["ai_ask"] = json.dumps(
-                _build_ai_links("trait_summary", summary_rows[-1])
-            )
-
-        self.trait_summary_rows = summary_rows
-        self.trait_summary_columns = self._build_trait_summary_columns()
-        self.trait_summary_visible = True
-        self.status_message = f"Built trait summary for {len(summary_rows)} trait(s)."  # type: ignore[attr-defined]
-        self._auto_select_trait_chart()
+        if charts:
+            selected_id, payload = next(iter(charts.items()))
+            self.selected_result_id = selected_id
+            self.selected_result_info = payload["info"]
+            chart = {key: payload[key] for key in ("spec", "html", "height")}
+            store_cached_trait_chart(self._trait_chart_cache_key(_concise_trait_label(selected_id)), chart)
+            self._apply_trait_chart_payload(chart)
 
     def _build_prs_results_grid(self) -> None:
-        """Convert prs_results into DataGrid rows + column defs."""
-        from reflex_mui_datagrid.models import ColumnDef
-
-        _POP_COLORS: dict[str, tuple[str, str]] = {
-            "AFR": ("#f57f17", "#fff9c4"),
-            "AMR": ("#d81b60", "#f8bbd0"),
-            "EAS": ("#388e3c", "#c8e6c9"),
-            "EUR": ("#1976d2", "#bbdefb"),
-            "SAS": ("#8e24aa", "#e1bee7"),
-        }
-        _MATCH_RELIABILITY_COLORS: dict[str, str] = {
-            "Usable": "#2e7d32",
-            "⚠ Low match": "#f57f17",
-            "⚠ UNRELIABLE": "#ffffff",
-        }
-        _MATCH_RELIABILITY_BG: dict[str, str] = {
-            "Usable": "#e8f5e9",
-            "⚠ Low match": "#fff3e0",
-            "⚠ UNRELIABLE": "#c62828",
-        }
-        is_multi = self.is_multi_sample
-        sample_colors = self._sample_color_map()
-
-        cols: list[ColumnDef] = [
-            ColumnDef(
-                field="pgs_id", header_name="PGS ID", min_width=120,
-                cell_renderer_type="url",
-                cell_renderer_config={
-                    "baseUrl": "https://www.pgscatalog.org/score/",
-                    "suffixUrl": "/",
-                    "color": "#1565c0",
-                },
-            ),
-        ]
-        if is_multi:
-            cols.append(ColumnDef(
-                field="sample", header_name="Sample", min_width=110,
-                cell_renderer_type="badge",
-                cell_renderer_config={
-                    "colorMap": {label: "#ffffff" for label in sample_colors},
-                    "bgColorMap": dict(sample_colors),
-                },
-            ))
-        cols.extend([
-            ColumnDef(
-                field="trait_reported",
-                header_name="Reported Trait",
-                min_width=220,
-                flex=1,
-                description=(
-                    "PGS Catalog reported phenotype — the actual study outcome, "
-                    "not the mapped ontology term."
-                ),
-            ),
-            ColumnDef(
-                field="trait_efo",
-                header_name="Mapped Trait",
-                min_width=140,
-                description=(
-                    "Ontology term curators mapped this score to. Several reported "
-                    "phenotypes can share one mapped trait."
-                ),
-            ),
-            ColumnDef(
-                field="higher_score_means",
-                header_name="Higher score means",
-                min_width=240,
-                flex=1,
-                description=(
-                    "What a higher percentile means for this score, curated from its paper "
-                    "with a verbatim quote. Colours follow the concept's valence: green is the "
-                    "favourable end, red only the alarming one."
-                ),
-            ),
-            ColumnDef(
-                field="curation_badge", header_name="Direction", min_width=150,
-                description="Curation state of the score's direction (in review = shown, never coloured or counted).",
-                cell_renderer_type="badge",
-                cell_renderer_config=_CURATION_BADGE_STYLE,
-            ),
-            ColumnDef(
-                field="heritability",
-                header_name="Heritability (h²)",
-                min_width=260,
-                description=(
-                    "Population-level heritability for the trait, not an individual causal percentage."
-                ),
-            ),
-            ColumnDef(
-                field="match_reliability", header_name="Reliability", min_width=150,
-                cell_renderer_type="badge",
-                cell_renderer_config={
-                    "colorMap": _MATCH_RELIABILITY_COLORS,
-                    "bgColorMap": _MATCH_RELIABILITY_BG,
-                },
-            ),
-            ColumnDef(
-                field="build_source", header_name="Build",
-                min_width=110,
-                cell_renderer_type="badge",
-                cell_renderer_config={
-                    "colorMap": {
-                        "Native": "#2e7d32",
-                        "⚠ Harmonized": "#e65100",
-                    },
-                    "bgColorMap": {
-                        "Native": "#e8f5e9",
-                        "⚠ Harmonized": "#fff3e0",
-                    },
-                },
-            ),
-            ColumnDef(field="score", header_name="PRS Score", type="number", min_width=110),
-            ColumnDef(
-                field="percentile_num", header_name="Percentile", type="number",
-                min_width=140,
-                cell_renderer_type="progress_bar",
-                cell_renderer_config={
-                    "color": "#5b5bd6", "trackColor": "#e0e0e0", "showValue": True,
-                },
-            ),
-        ])
-
-        comparison_populations = [
-            sp
-            for sp in self.selected_reference_populations
-            if sp in SUPERPOPULATIONS
-        ]
-        if comparison_populations:
-            for sp in comparison_populations:
-                fg, bg = _POP_COLORS[sp]
-                cols.append(ColumnDef(
-                    field=f"pct_{sp}_num",
-                    header_name=SUPERPOPULATION_LABELS[sp],
-                    description=f"{sp} — 1000 Genomes superpopulation",
-                    type="number",
-                    min_width=130,
-                    cell_renderer_type="progress_bar",
-                    cell_renderer_config={
-                        "color": fg, "trackColor": bg, "showValue": True,
-                    },
-                ))
-            self.prs_results_column_groups = [{
-                "groupId": "pop_percentiles",
-                "headerName": "Comparison Percentiles (1000G)",
-                "children": [{"field": f"pct_{sp}_num"} for sp in comparison_populations],
-            }]
-        else:
-            self.prs_results_column_groups = []
-
-        cols.extend([
-            ColumnDef(
-                field="percentile_method", header_name="Pct. Method",
-                min_width=110,
-                cell_renderer_type="badge",
-                cell_renderer_config={
-                    "colorMap": {
-                        "1000G ref": "#2e7d32",
-                        "theoretical": "#1565c0",
-                        "AUROC est.": "#e65100",
-                        "Insufficient coverage": "#c62828",
-                        "unavailable": "#757575",
-                    },
-                    "bgColorMap": {
-                        "1000G ref": "#e8f5e9",
-                        "theoretical": "#e3f2fd",
-                        "AUROC est.": "#fff3e0",
-                        "Insufficient coverage": "#ffebee",
-                        "unavailable": "#f5f5f5",
-                    },
-                },
-            ),
-            ColumnDef(
-                field="reference_audit_label", header_name="Ref. Audit",
-                min_width=130,
-                cell_renderer_type="badge",
-                cell_renderer_config={
-                    "colorMap": {
-                        "OK": "#2e7d32",
-                        "Warnings": "#e65100",
-                        "Errors": "#c62828",
-                        "No audit": "#757575",
-                    },
-                    "bgColorMap": {
-                        "OK": "#e8f5e9",
-                        "Warnings": "#fff3e0",
-                        "Errors": "#ffebee",
-                        "No audit": "#f5f5f5",
-                    },
-                },
-            ),
-            ColumnDef(field="auroc", header_name="AUROC", type="number", min_width=80),
-            ColumnDef(
-                field="quality_label", header_name="Quality",
-                min_width=100,
-                cell_renderer_type="badge",
-                cell_renderer_config={
-                    "colorMap": {
-                        "High": "#2e7d32", "Moderate": "#f57f17",
-                        "Low": "#c62828", "Very Low": "#c62828",
-                    },
-                    "bgColorMap": {
-                        "High": "#e8f5e9", "Moderate": "#fff3e0",
-                        "Low": "#ffebee", "Very Low": "#ffebee",
-                    },
-                },
-            ),
-            ColumnDef(field="absolute_risk", header_name="Absolute Risk", min_width=180),
-            ColumnDef(
-                field="match_rate", header_name="Model Coverage", type="number",
-                min_width=130,
-                description=(
-                    "How much of the PRS model was found in this genome file. "
-                    "Low coverage means the result is less reliable."
-                ),
-                cell_renderer_type="progress_bar",
-                cell_renderer_config={
-                    "color": "#43a047", "trackColor": "#e8e8e8", "showValue": True,
-                },
-            ),
-        ])
-
-        if self.show_all_risk_estimates:
-            risk_method_fields: list[str] = []
-            all_methods: list[str] = []
-            for r in self.prs_results:
-                for m in r.get("risk_estimate_methods", []):
-                    if m not in all_methods:
-                        all_methods.append(m)
-
-            for method_label in all_methods:
-                field = f"risk_{method_label.replace(' ', '_').replace('²', '2').replace('(', '').replace(')', '')}"
-                risk_method_fields.append(field)
-                cols.append(ColumnDef(
-                    field=field,
-                    header_name=method_label,
-                    min_width=130,
-                    type="string",
-                ))
-
-            if risk_method_fields:
-                existing_groups = list(self.prs_results_column_groups)
-                existing_groups.append({
-                    "groupId": "risk_estimates",
-                    "headerName": "Absolute Risk by Method",
-                    "children": [{"field": f} for f in risk_method_fields],
-                })
-                self.prs_results_column_groups = existing_groups
-
-        # Multi-sample: cross-sample percentile lookup so each row's bell curve
-        # can overlay every sample's marker for the same PGS ID (CLI-style).
-        sample_pcts_by_pgs: dict[str, list[tuple[str, float]]] = {}
-        if is_multi:
-            for rr in self.prs_results:
-                rr_pgs = str(rr.get("pgs_id") or "")
-                rr_label = _result_sample(rr)
-                rr_pct = _parse_percent_text(rr.get("percentile"))
-                if rr_pgs and rr_label and rr_pct is not None:
-                    sample_pcts_by_pgs.setdefault(rr_pgs, []).append((rr_label, rr_pct))
-
-        rows: list[dict[str, Any]] = []
-        for i, r in enumerate(self.prs_results):
-            pct_str = r.get("percentile", "")
-            pct_num: float | str = "N/A"
-            if pct_str:
-                try:
-                    pct_num = float(pct_str)
-                except (TypeError, ValueError):
-                    pass
-
-            method_raw = r.get("percentile_method", "")
-            method_label = {
-                "reference_panel": "1000G ref",
-                "theoretical": "theoretical",
-                "auroc_approx": "AUROC est.",
-                "insufficient_coverage": "Insufficient coverage",
-                "": "unavailable",
-            }.get(method_raw, method_raw)
-
-            auroc_raw = r.get("auroc", "")
-            auroc_num: float | str = "N/A"
-            if auroc_raw:
-                try:
-                    auroc_num = float(auroc_raw)
-                except (TypeError, ValueError):
-                    pass
-
-            # Keep source labels compact; detailed methodology lives in the collapsible guide.
-            ref_source = r.get("reference_source", "")
-            ref_source_detail = ref_source
-            ref_audit_status = str(r.get("reference_audit_status") or "")
-            ref_audit_issues = _reference_audit_issue_text(str(r.get("reference_audit_issues") or ""))
-            ref_audit_warning_count = int(r.get("reference_audit_warning_count") or 0)
-            ref_audit_error_count = int(r.get("reference_audit_error_count") or 0)
-            if ref_audit_status in {"warning", "error"}:
-                ref_source_detail = (
-                    f"{ref_source}; audit {ref_audit_status}: "
-                    f"{ref_audit_error_count} error(s), {ref_audit_warning_count} warning(s)"
-                    + (f" ({ref_audit_issues})" if ref_audit_issues else "")
-                )
-
-            # Build effect size + classification detail for the CSV and compact metric cards.
-            effect_size_val = r.get("effect_size", "")
-            classification_val = r.get("classification", "")
-            effect_size_detail = " | ".join(
-                p for p in [effect_size_val, classification_val] if p
-            ) or "N/A"
-
-            percentile_items: list[dict[str, Any]] = []
-            percentile_outliers: list[str] = []
-            primary_pop = str(r.get("selected_ancestry") or self.selected_ancestry)
-            displayed_populations = reference_population_codes(
-                primary_pop,
-                self.selected_reference_populations,
-            )
-            for sp in displayed_populations:
-                pct_for_pop = _parse_percent_text(r.get(f"pct_{sp}"))
-                if pct_for_pop is None and sp == primary_pop and isinstance(pct_num, float):
-                    pct_for_pop = pct_num
-                if pct_for_pop is not None:
-                    label = SUPERPOPULATION_LABELS.get(sp, sp)
-                    if sp == primary_pop:
-                        label = f"{label} (native/default)"
-                    percentile_items.append({
-                        "label": label,
-                        "value": pct_for_pop,
-                        "tone": direction_tone(pct_for_pop, r),
-                    })
-                    if pct_for_pop >= 90 or pct_for_pop < 10:
-                        percentile_outliers.append(SUPERPOPULATION_LABELS.get(sp, sp))
-            if not percentile_items and isinstance(pct_num, float):
-                selected_pop = str(r.get("selected_ancestry") or self.selected_ancestry)
-                percentile_items.append({
-                    "label": SUPERPOPULATION_LABELS.get(selected_pop, selected_pop),
-                    "value": pct_num,
-                    "tone": direction_tone(pct_num, r),
-                })
-                if pct_num >= 90 or pct_num < 10:
-                    percentile_outliers.append(SUPERPOPULATION_LABELS.get(selected_pop, selected_pop))
-            # Multi-sample: overlay every other sample's percentile for this
-            # PGS ID as a sample-colored diamond, mirroring the CLI comparison.
-            row_sample_label = _result_sample(r)
-            if is_multi:
-                for peer_label, peer_pct in sample_pcts_by_pgs.get(str(r.get("pgs_id") or ""), []):
-                    if peer_label == row_sample_label:
-                        continue
-                    percentile_items.append({
-                        "label": f"{peer_label} (sample)",
-                        "value": peer_pct,
-                        "symbol": "diamond",
-                        "markerSize": 12,
-                        "markerColor": sample_colors.get(peer_label, ""),
-                    })
-            absolute_risk_percent = r.get("absolute_risk_percent")
-            absolute_risk_value = (
-                float(absolute_risk_percent)
-                if isinstance(absolute_risk_percent, int | float)
-                else None
-            )
-            population_average_percent = r.get("population_average_percent")
-            population_average_value = (
-                float(population_average_percent)
-                if isinstance(population_average_percent, int | float)
-                else None
-            )
-            risk_ratio_raw = r.get("risk_ratio_value")
-            risk_ratio = (
-                float(risk_ratio_raw)
-                if isinstance(risk_ratio_raw, int | float)
-                else None
-            )
-            match_rate = float(r.get("match_rate") or 0.0)
-            variants_matched = r.get("variants_matched", 0)
-            variants_total = r.get("variants_total", 0)
-            # Weight-mass coverage (C_wt): the reliability signal the percentile
-            # is actually judged on (F9/F20) — distinct from the count match_rate.
-            cwt_raw = r.get("weight_mass_coverage")
-            cwt_value = float(cwt_raw) if isinstance(cwt_raw, int | float) else None
-            cwt_pct = cwt_value * 100.0 if cwt_value is not None else None
-            percentile_reliable = bool(r.get("percentile_reliable", True))
-            percentile_caveat = str(r.get("percentile_caveat") or "")
-            # VCF-build vs scoring-build mismatch (non-blocking warning).
-            build_mismatch = bool(r.get("build_mismatch"))
-            detected_build = str(r.get("detected_genome_build") or "")
-            scored_build = str(self.genome_build or "")  # type: ignore[attr-defined]
-            z_raw = r.get("z_score")
-            z_value = float(z_raw) if isinstance(z_raw, int | float) else None
-            ref_mean_raw = r.get("reference_mean")
-            ref_mean_v = float(ref_mean_raw) if isinstance(ref_mean_raw, int | float) else None
-            ref_std_raw = r.get("reference_std")
-            ref_std_v = float(ref_std_raw) if isinstance(ref_std_raw, int | float) else None
-            population_values = [
-                float(item["value"])
-                for item in percentile_items
-                if isinstance(item.get("value"), int | float)
-            ]
-            percentile_value = pct_num if isinstance(pct_num, float) else None
-            chart_takeaway = _absolute_risk_takeaway(
-                trait=str(r.get("trait") or ""),
-                percentile=percentile_value,
-                user_pct=absolute_risk_value,
-                pop_pct=population_average_value,
-                risk_ratio=risk_ratio,
-            )
-            row_summary = str(r.get("summary") or "").strip()
-            if row_summary and row_summary not in chart_takeaway:
-                chart_takeaway = f"{chart_takeaway} {row_summary}"
-            means_text = higher_score_means(r)
-            badge_label, badge_tone = curation_badge(r)
-            if curation_status(r) is not None:
-                chart_takeaway = f"{means_text}. {chart_takeaway}"
-            h2_summary, _, h2_metrics = _trait_heritability_summary(
-                [r], selected_ancestry=self._sample_ancestry_for_row(r),
-            )
-            percentile_side_items: list[dict[str, Any]] = [
-                {
-                    "label": "Higher score means",
-                    "value": badge_label,
-                    "tone": badge_tone,
-                    "subtext": means_text,
-                },
-                {
-                    "label": "Your percentile",
-                    "value": (
-                        f"{percentile_value:.1f}th"
-                        if percentile_value is not None
-                        else "Not available"
-                    ),
-                    "tone": direction_tone(percentile_value, r),
-                    "subtext": _percentile_badge_label(percentile_value),
-                },
-                {
-                    "label": "Absolute risk",
-                    "value": (
-                        f"{absolute_risk_value:.1f}%"
-                        if absolute_risk_value is not None
-                        else "N/A"
-                    ),
-                    "tone": _absolute_risk_tone(absolute_risk_value, risk_ratio),
-                    "subtext": _absolute_risk_label(
-                        absolute_risk_value,
-                        percentile_value,
-                        risk_ratio,
-                    ),
-                },
-                {
-                    "label": "Heritability (h²)",
-                    "value": h2_summary,
-                    "tone": "neutral" if h2_summary != "No mapped h²" else "warning",
-                    "subtext": (
-                        "Population-level heredity context"
-                        if h2_summary != "No mapped h²"
-                        else "No mapped population-level estimate"
-                    ),
-                },
-                {
-                    "label": "Scoring method",
-                    "value": method_label,
-                    "tone": _percentile_method_tone(method_label),
-                    "subtext": f"Model coverage {match_rate:.1f}%",
-                },
-                {
-                    "label": "Model quality",
-                    "value": r.get("quality_label", "N/A") or "N/A",
-                    "tone": _quality_tone(str(r.get("quality_label") or "")),
-                    "subtext": (
-                        f"AUROC {auroc_num}"
-                        if auroc_num != "N/A"
-                        else "AUROC unavailable"
-                    ),
-                },
-            ]
-            # Surface the C_wt reliability caveat prominently when the percentile
-            # is flagged unreliable — the value stays shown, never silently dropped.
-            if not percentile_reliable and percentile_caveat:
-                percentile_side_items.insert(0, {
-                    "label": "⚠ Low-coverage percentile",
-                    "value": f"C_wt {cwt_pct:.0f}%" if cwt_pct is not None else "Unreliable",
-                    "tone": "warning",
-                    "subtext": percentile_caveat,
-                })
-            # Non-blocking warning when the uploaded VCF's detected build differs
-            # from the build the score was computed on.
-            if build_mismatch:
-                percentile_side_items.insert(0, {
-                    "label": "⚠ Genome build mismatch",
-                    "value": f"VCF looks {detected_build}" if detected_build else "Build differs",
-                    "tone": "warning",
-                    "subtext": (
-                        f"This VCF was detected as {detected_build or 'a different build'} but was "
-                        f"scored on {scored_build or 'the selected build'}. Match rate and percentile "
-                        "may be unreliable — results are still shown, not blocked."
-                    ),
-                })
-            if r.get("is_harmonized"):
-                orig_build = str(r.get("original_genome_build", "") or "")
-                percentile_side_items.append({
-                    "label": "Build source",
-                    "value": "Harmonized",
-                    "tone": "warning",
-                    "subtext": (
-                        f"Cross-build score lifted over from {orig_build} to {scored_build or 'GRCh38'}. "
-                        "Coordinate liftover is never a complete, 100%-reliable remap — some variants "
-                        "are dropped or mismapped, so coverage and percentile carry extra uncertainty."
-                        if orig_build
-                        else "Cross-build coordinate liftover applied; never a complete remap, so "
-                        "some variants are dropped or mismapped and carry extra uncertainty."
-                    ),
-                })
-            if len(population_values) > 1:
-                percentile_side_items.append({
-                    "label": "Population spread",
-                    "value": _format_percentile_spread(population_values),
-                    "tone": "info",
-                    "subtext": "Across available 1000G populations",
-                })
-            percentile_chart = {
-                "score": percentile_value,
-                "scoreLabel": (
-                    (
-                        f"{row_sample_label or 'You'}: {pct_num:.1f} of 100 ({primary_pop})"
-                        if is_multi
-                        else f"You: {pct_num:.1f} of 100 ({primary_pop})"
-                    )
-                    if percentile_value is not None
-                    else "No percentile"
-                ),
-                "items": percentile_items,
-                "outliers": percentile_outliers,
-                "summary": "",
-                "interpretation": chart_takeaway,
-                "sideItems": percentile_side_items,
-            }
-            risk_context_items: list[dict[str, Any]] = [
-                {
-                    "label": "Estimated absolute risk",
-                    "value": (
-                        f"{absolute_risk_value:.1f}%"
-                        if absolute_risk_value is not None
-                        else "N/A"
-                    ),
-                    "tone": _absolute_risk_tone(absolute_risk_value, risk_ratio),
-                    "subtext": _absolute_risk_label(
-                        absolute_risk_value,
-                        pct_num if isinstance(pct_num, float) else None,
-                        risk_ratio,
-                    ),
-                },
-                {
-                    "label": "Heritability (h²)",
-                    "value": h2_summary,
-                    "tone": "neutral" if h2_summary != "No mapped h²" else "warning",
-                    "subtext": (
-                        "Population-level heredity: trait variation statistically associated with genetics, not a personal causal percentage."
-                    ),
-                },
-                {
-                    "label": "Population average",
-                    "value": (
-                        f"{population_average_value:.1f}%"
-                        if population_average_value is not None
-                        else "N/A"
-                    ),
-                    "tone": "neutral",
-                    "subtext": "Baseline risk",
-                },
-                {
-                    "label": "Relative to average",
-                    "value": f"{risk_ratio:.2f}x" if risk_ratio is not None else "N/A",
-                    "tone": _absolute_risk_tone(absolute_risk_value, risk_ratio),
-                    "subtext": "Ratio can be high even when absolute risk is low",
-                },
-                {
-                    "label": "Population percentile spread",
-                    "value": _format_percentile_spread(population_values),
-                    "tone": "info" if len(population_values) > 1 else "neutral",
-                    "subtext": (
-                        "Across available 1000G populations"
-                        if len(population_values) > 1
-                        else "Enable all populations to compare"
-                    ),
-                },
-            ]
-            if h2_metrics:
-                risk_context_items.append({
-                    "label": "What h² means",
-                    "value": "Population-level",
-                    "tone": "neutral",
-                    "subtext": "Fraction of trait variation statistically associated with genetics, not an individual causal percentage.",
-                })
-                for metric in h2_metrics:
-                    population = str(metric.get("population") or "Population")
-                    source = str(metric.get("source") or "heritability table")
-                    confidence = str(metric.get("confidence") or "unknown")
-                    risk_context_items.append({
-                        "label": f"h² {population}",
-                        "value": f"{metric.get('h2', 'N/A')} ({source})",
-                        "tone": "neutral",
-                        "subtext": (
-                            f"Risk {metric.get('risk', 'N/A')}; "
-                            f"{metric.get('ratio', 'N/A')} vs population average; "
-                            f"{confidence} confidence."
-                        ),
-                    })
-            else:
-                risk_context_items.append({
-                    "label": "Heritability (h²)",
-                    "value": str(r.get("heritability") or "N/A"),
-                    "tone": "neutral",
-                    "subtext": "No mapped population-level estimate.",
-                })
-            if match_rate < 10:
-                match_tone = "danger"
-            elif match_rate < 50:
-                match_tone = "warning"
-            else:
-                match_tone = "good"
-            model_context_items: list[dict[str, Any]] = [
-                {
-                    "label": "Curated direction",
-                    "value": badge_label,
-                    "tone": badge_tone,
-                    "subtext": f"{means_text}. {direction_detail(r)}",
-                },
-                {
-                    "label": "Model quality",
-                    "value": r.get("quality_label", "N/A") or "N/A",
-                    "tone": _quality_tone(str(r.get("quality_label") or "")),
-                    "subtext": (
-                        f"AUROC {auroc_num}: how well this PRS separated affected vs unaffected people in evaluation; "
-                        "below 0.60 is weak discrimination."
-                        if auroc_num != "N/A"
-                        else "AUROC unavailable; model discrimination was not reported."
-                    ),
-                },
-                {
-                    "label": "Model coverage",
-                    "value": f"{match_rate:.1f}%",
-                    "tone": match_tone,
-                    "subtext": _match_rate_explanation(
-                        match_rate,
-                        variants_matched,
-                        variants_total,
-                        r.get("variants_observed", 0),
-                        r.get("variants_assumed_hom_ref", 0),
-                        r.get("variants_unscorable_absent", 0),
-                        r.get("variants_no_call", 0),
-                        str(r.get("genotype_input_mode") or ""),
-                    ),
-                },
-                {
-                    "label": "Weight-mass coverage (C_wt)",
-                    "value": f"{cwt_pct:.0f}%" if cwt_pct is not None else "N/A",
-                    "tone": (
-                        "neutral" if cwt_pct is None
-                        else "danger" if cwt_pct < 20 else "good"
-                    ),
-                    "subtext": (
-                        "Share of the score's total effect-weight (Σ|β|) matched in this genome — "
-                        "the reliability signal the percentile is judged on. Unlike model coverage "
-                        "(plain variant count), this weights each variant by its effect size; below "
-                        "20% the percentile is treated as a low-coverage artifact."
-                    ),
-                },
-                {
-                    "label": "Standardized score (z)",
-                    "value": f"{z_value:.2f}" if z_value is not None else "N/A",
-                    "tone": "neutral",
-                    "subtext": (
-                        f"Your PRS is {z_value:+.2f} SD from the reference mean "
-                        f"(mean {ref_mean_v:.3g}, SD {ref_std_v:.3g}); the percentile is Φ(z)."
-                        if z_value is not None and ref_mean_v is not None and ref_std_v is not None
-                        else "How many standard deviations your score sits from the reference "
-                        "population mean; the percentile is derived from this."
-                    ),
-                },
-                {
-                    "label": "Source study",
-                    "value": _publication_display_label(r),
-                    "tone": "neutral",
-                    "subtext": _publication_detail_text(r),
-                },
-                {
-                    "label": "Evaluation population",
-                    "value": r.get("ancestry", "N/A") or "N/A",
-                    "tone": "neutral",
-                    "subtext": "Population used in the PGS Catalog evaluation metadata.",
-                },
-                {
-                    "label": "Risk-method agreement",
-                    "value": r.get("risk_agreement", "N/A") or "N/A",
-                    "tone": {
-                        "high": "good",
-                        "moderate": "warning",
-                        "low": "danger",
-                        "single": "neutral",
-                    }.get(str(r.get("risk_agreement") or ""), "neutral"),
-                    "subtext": (
-                        "Agreement between absolute-risk calculation methods, not model accuracy. "
-                        "It can be high even when AUROC is low."
-                    ),
-                },
-                {
-                    "label": "Effect size",
-                    "value": effect_size_val or "N/A",
-                    "tone": "neutral",
-                    "subtext": (
-                        f"{classification_val}. Effect size estimates risk per PRS unit or SD in the evaluation study."
-                        if classification_val
-                        else "PGS Catalog effect size; separate from AUROC discrimination."
-                    ),
-                },
-            ]
-            if ref_audit_status in {"warning", "error"}:
-                model_context_items.append({
-                    "label": "Reference audit",
-                    "value": "Warnings" if ref_audit_status == "warning" else "Errors",
-                    "tone": "warning" if ref_audit_status == "warning" else "danger",
-                    "subtext": (
-                        f"{ref_audit_error_count} error(s), {ref_audit_warning_count} warning(s). "
-                        f"{ref_audit_issues or 'See percentile audit sidecar.'}"
-                    ),
-                })
-            reference_audit_label = {
-                "pass": "OK",
-                "warning": "Warnings",
-                "error": "Errors",
-                "not available": "No audit",
-                "": "No audit",
-            }.get(ref_audit_status, ref_audit_status)
-            if match_rate < 10:
-                match_reliability = "⚠ UNRELIABLE"
-            elif match_rate < 50:
-                match_reliability = "⚠ Low match"
-            else:
-                match_reliability = "Usable"
-
-            suggestion_badges = [{
-                "label": _percentile_badge_label(pct_num if isinstance(pct_num, float) else None),
-                "tone": direction_tone(pct_num if isinstance(pct_num, float) else None, r),
-            }]
-            if curation_status(r) in ("in_review", "no_direction"):
-                suggestion_badges.insert(0, {
-                    "label": "Direction in curation review — not coloured or counted in trait summaries",
-                    "tone": "warning",
-                })
-            if has_inverted_deposit(r):
-                suggestion_badges.insert(0, {
-                    "label": "Inverted deposit: the direction describes the file you scored, not its paper",
-                    "tone": "warning",
-                })
-            if match_rate < 10:
-                suggestion_badges.insert(0, {
-                    "label": "⚠ UNRELIABLE — very low match, percentile is meaningless",
-                    "tone": "danger",
-                })
-            elif match_rate < 50:
-                suggestion_badges.insert(0, {
-                    "label": "⚠ Low match — percentile may be inaccurate",
-                    "tone": "warning",
-                })
-            else:
-                suggestion_badges.append({
-                    "label": "Match rate usable",
-                    "tone": "good",
-                })
-            if not percentile_reliable:
-                suggestion_badges.insert(0, {
-                    "label": "⚠ Low weight-mass coverage — percentile may be a coverage artifact",
-                    "tone": "warning",
-                })
-            if build_mismatch:
-                suggestion_badges.insert(0, {
-                    "label": (
-                        f"⚠ Build mismatch — VCF looks {detected_build or 'different'}, "
-                        f"scored on {scored_build or 'selected build'}"
-                    ),
-                    "tone": "warning",
-                })
-            if ref_audit_status in {"warning", "error"}:
-                suggestion_badges.append({
-                    "label": (
-                        f"Reference audit: {ref_audit_error_count} error(s), "
-                        f"{ref_audit_warning_count} warning(s)"
-                    ),
-                    "tone": "warning" if ref_audit_status == "warning" else "danger",
-                })
-
-            build_source = "⚠ Harmonized" if r.get("is_harmonized") else "Native"
-
-            row: dict[str, Any] = {
-                "id": i,
-                "pgs_id": r.get("pgs_id", ""),
-                "sample": row_sample_label,
-                "build_source": build_source,
-                "match_reliability": match_reliability,
-                "trait": r.get("trait_reported") or r.get("trait", ""),
-                "trait_reported": r.get("trait_reported") or r.get("trait", ""),
-                "trait_efo": r.get("trait_efo", ""),
-                "higher_score_means": means_text,
-                "curation_badge": badge_label,
-                "score": r.get("score", 0),
-                "percentile_num": pct_num,
-                "percentile_method": method_label,
-                "reference_audit_label": reference_audit_label,
-                "auroc": auroc_num,
-                "quality_label": r.get("quality_label", ""),
-                "heritability": h2_summary,
-                "ancestry": r.get("ancestry", ""),
-                "reference_status": r.get("reference_status", ""),
-                "match_rate": r.get("match_rate", 0),
-                "variants_text": f"{r.get('variants_matched', 0)} / {r.get('variants_total', 0)}",
-                "effect_size": r.get("effect_size", ""),
-                "risk_level": r.get("risk_level", ""),
-                "risk_hint": r.get("risk_hint", ""),
-                "summary": r.get("summary", ""),
-                "all_population_percentiles": r.get("all_population_percentiles", ""),
-                "reference_source_detail": ref_source_detail,
-                "reference_audit_status": ref_audit_status,
-                "reference_audit_warning_count": ref_audit_warning_count,
-                "reference_audit_error_count": ref_audit_error_count,
-                "reference_audit_issues": ref_audit_issues,
-                "effect_size_detail": effect_size_detail,
-                "absolute_risk": r.get("absolute_risk", ""),
-                "absolute_risk_detail": r.get("absolute_risk_detail", ""),
-                "heritability": r.get("heritability", ""),
-                "heritability_detail": r.get("heritability_detail", ""),
-                "risk_agreement": r.get("risk_agreement", ""),
-                "risk_context": risk_context_items,
-                "model_context": model_context_items,
-                "publication_links": _publication_link_items([r]),
-                "population_percentiles_chart": percentile_chart,
-                "population_percentiles_summary": chart_takeaway,
-                "result_suggestions": suggestion_badges,
-                "ai_ask": json.dumps(_build_ai_links("score", r)),
-            }
-
-            if self.show_all_risk_estimates:
-                for method_label_key, risk_text in r.get("risk_estimates_by_method", {}).items():
-                    field = f"risk_{method_label_key.replace(' ', '_').replace('²', '2').replace('(', '').replace(')', '')}"
-                    row[field] = risk_text
-
-            if comparison_populations:
-                for sp in comparison_populations:
-                    val_str = r.get(f"pct_{sp}", "")
-                    val_num: float | str = "N/A"
-                    if val_str:
-                        try:
-                            val_num = float(val_str)
-                        except (TypeError, ValueError):
-                            pass
-                    row[f"pct_{sp}_num"] = val_num
-
-            rows.append(row)
-
-        self.prs_results_rows = rows
-        self.prs_results_columns = [c.dict() for c in cols]
+        """Publish grid rows, columns and groups together."""
+        self.prs_results_rows, self.prs_results_columns, self.prs_results_column_groups = build_results_grid(
+            [dict(row) for row in self.prs_results],
+            samples=[dict(sample) for sample in self.prs_samples],
+            sample_colors=self._sample_color_map(),
+            selected_ancestry=self.selected_ancestry,
+            selected_reference_populations=list(self.selected_reference_populations),
+            genome_build=self.genome_build,  # type: ignore[attr-defined]
+            show_all_risk_estimates=self.show_all_risk_estimates,
+        )
 
     def initialize_prs(self) -> Any:
         """Auto-load cleaned scores on first access."""
@@ -4861,18 +5191,6 @@ class PRSComputeStateMixin(rx.State, mixin=True):
             self.trait_group_by,
         )
 
-    def _get_distributions_df(self) -> pl.DataFrame | None:
-        """Load reference distributions for chart rendering (process-cached)."""
-        global _DISTRIBUTIONS_DF
-        if _DISTRIBUTIONS_DF is not None:
-            return _DISTRIBUTIONS_DF
-        try:
-            lf = _catalog.reference_distributions(panel="1000g")
-            _DISTRIBUTIONS_DF = lf.collect()
-        except Exception:
-            return None
-        return _DISTRIBUTIONS_DF
-
     def _result_by_pgs_id(self, pgs_id: str) -> dict | None:
         for r in self.prs_results:
             if r.get("pgs_id") == pgs_id:
@@ -4912,25 +5230,13 @@ class PRSComputeStateMixin(rx.State, mixin=True):
         }
         return info
 
-    @staticmethod
-    def _set_container_width(spec: dict) -> dict:
-        """Patch a Vega-Lite spec to use responsive container width."""
-        spec["width"] = "container"
-        if "vconcat" in spec:
-            for sub in spec["vconcat"]:
-                sub["width"] = "container"
-        if "hconcat" in spec:
-            for sub in spec["hconcat"]:
-                sub["width"] = "container"
-        return spec
-
     def _generate_chart_spec(
         self, pgs_id: str, result: dict, mode: str = "single"
     ) -> dict:
         """Generate a Vega-Lite spec dict for a single PRS result."""
-        dist_df = self._get_distributions_df()
+        dist_df = _chart_distributions(_catalog)
         if dist_df is None or dist_df.height == 0:
-            return self._generate_default_spec()
+            return _generate_default_spec()
 
         user_score: float | None = None
         raw_score = result.get("score")
@@ -4978,152 +5284,21 @@ class PRSComputeStateMixin(rx.State, mixin=True):
                     height=300,
                     multi_user_scores=multi_user_scores,
                 )
-            return self._set_container_width(chart.to_dict())
+            return _set_container_width(chart.to_dict())
         except Exception:
             import traceback
             traceback.print_exc()
-            return self._generate_default_spec()
-
-    def _empty_trait_chart_payload(self) -> dict[str, Any]:
-        return {
-            "spec": self._generate_default_spec(),
-            "html": "",
-            "height": "900px",
-        }
+            return _generate_default_spec()
 
     def _build_trait_chart_payload(self, trait_display: str) -> dict[str, Any]:
         """Build a trait Vega spec + HTML report without touching the open chart."""
-        dist_df = self._get_distributions_df()
-        if dist_df is None or dist_df.height == 0:
-            return self._empty_trait_chart_payload()
-
-        dashboard_ancestry, dashboard_source = self._trait_dashboard_axes()
-        ancestry = dashboard_ancestry
-
-        trait_row = self._trait_row_for_display(trait_display)
-
-        pgs_ids: set[str] = set()
-        if trait_row and trait_row.get("pgs_ids"):
-            pgs_ids = {pid.strip() for pid in str(trait_row["pgs_ids"]).split(",") if pid.strip()}
-
-        user_results = [
-            r for r in self.prs_results
-            if r.get("pgs_id") in pgs_ids and r.get("score") is not None
-        ] if pgs_ids else [
-            r for r in self.prs_results
-            if r.get("score") is not None
-        ]
-        chart_user_results = []
-        for row in user_results:
-            chart_row = dict(row)
-            absolute_risk_percent = row.get("absolute_risk_percent")
-            population_average_percent = row.get("population_average_percent")
-            chart_row["absolute_risk"] = (
-                float(absolute_risk_percent) / 100.0
-                if isinstance(absolute_risk_percent, int | float)
-                else row.get("absolute_risk")
-            )
-            chart_row["population_prevalence"] = (
-                float(population_average_percent) / 100.0
-                if isinstance(population_average_percent, int | float)
-                else None
-            )
-            chart_row["risk_ratio"] = (
-                float(row["risk_ratio_value"])
-                if isinstance(row.get("risk_ratio_value"), int | float)
-                else None
-            )
-            pct, _panel = resolve_row_percentile(
-                chart_row,
-                percentile_source=dashboard_source,
-                selected_ancestry=dashboard_ancestry,
-            )
-            if pct is not None:
-                chart_row["percentile"] = pct
-            if dashboard_source == "selected":
-                chart_row.pop("z_score", None)
-            chart_row = refresh_row_absolute_risk(
-                chart_row,
-                _catalog,
-                percentile_source=dashboard_source,
-                selected_ancestry=dashboard_ancestry,
-            )
-            chart_user_results.append(chart_row)
-
-        # Multi-sample: group per-sample rows CLI-style ({label: rows}), keep
-        # the first sample's rows as the primary ``user_results`` list.  The
-        # report deliberately gets no ``sample_files`` legend table — the UI
-        # already shows every sample (with build + ancestry) in the source
-        # rows above, so the embedded report would only duplicate them.
-        multi_results: dict[str, list[dict]] | None = None
-        report_sample_name = _genome_file_label(self.prs_genotypes_path)
-        if self.is_multi_sample:
-            grouped = {
-                label: rows
-                for label, rows in _group_rows_by_sample(chart_user_results).items()
-                if label
-            }
-            if len(grouped) > 1:
-                multi_results = grouped
-                chart_user_results = grouped[next(iter(grouped))]
-                report_sample_name = ", ".join(grouped)
-
-        display_trait = _concise_trait_label(str(trait_row.get("trait") or trait_display)) if trait_row else _concise_trait_label(trait_display)
-        search_trait = user_results[0].get("trait", "") if user_results else display_trait
-        n_chart_models = len(
-            {str(r.get("pgs_id") or "") for r in chart_user_results}
+        ancestry, source = self._trait_dashboard_axes()
+        return _render_trait_chart(
+            trait_display, self._trait_row_for_display(trait_display), self.prs_results,
+            catalog=_catalog, ancestry=ancestry, percentile_source=source,
+            model_scope=self.trait_model_scope, multi=self.is_multi_sample,
+            genotypes_path=self.prs_genotypes_path,
         )
-        chart_title = (
-            f"{display_trait} — {n_chart_models} models"
-            if chart_user_results else display_trait
-        )
-        if pgs_ids:
-            dist_df = dist_df.filter(pl.col("pgs_id").is_in(list(pgs_ids)))
-
-        try:
-            chart = plot_trait_scores(
-                search_trait,
-                dist_df,
-                user_results=chart_user_results,
-                ancestry=ancestry,
-                ancestries=["AFR", "AMR", "EAS", "EUR", "SAS"],
-                default_visible_ancestries=[ancestry],
-                title=chart_title,
-                width=560,
-                height=300,
-                show_table=False,
-                max_scores=max(25, n_chart_models),
-                model_scope=self.trait_model_scope,
-                percentile_source=dashboard_source,
-                multi_user_results=multi_results,
-                pgs_ids=sorted(pgs_ids) if pgs_ids else None,
-            )
-            html = trait_report_html(
-                chart,
-                display_trait,
-                chart_user_results,
-                ancestry,
-                sample_name=report_sample_name,
-                model_scope=self.trait_model_scope,
-                percentile_source=dashboard_source,
-                multi_user_results=multi_results,
-            )
-            # Bandaid for the residual "jumping height": estimate the report
-            # height from the model count (stat cards + chart + AI buttons ≈
-            # 900px base, then ~3 median rows + one row per model at ~40px) so
-            # the iframe mounts near its final size.  Capped so a huge trait
-            # group doesn't produce an absurd frame; postMessage trims the rest.
-            n_samples = len(multi_results) if multi_results else 1
-            height = f"{min(900 + (n_chart_models + 3 + n_samples * 2) * 40, 4200)}px"
-            return {
-                "spec": self._set_container_width(chart.to_dict()),
-                "html": html,
-                "height": height,
-            }
-        except Exception:
-            import traceback
-            traceback.print_exc()
-            return self._empty_trait_chart_payload()
 
     def _cached_trait_chart_payload(self, trait_display: str) -> dict[str, Any]:
         """Return a rendered trait report, building it only on the first view."""
@@ -5143,39 +5318,6 @@ class PRSComputeStateMixin(rx.State, mixin=True):
         payload = self._cached_trait_chart_payload(trait_display)
         self._apply_trait_chart_payload(payload)
         return payload["spec"]
-
-    @staticmethod
-    def _generate_default_spec() -> dict:
-        """Placeholder bell curve spec shown when no result is selected."""
-        import altair as alt
-
-        curve = _std_bell_curve_data(n_points=150)
-        source = alt.Data(values=curve)
-        area = (
-            alt.Chart(source)
-            .mark_area(opacity=0.15, color="#455A64")
-            .encode(
-                x=alt.X("z_score:Q", title="Z-Score"),
-                y=alt.Y("density:Q", title="Density"),
-            )
-        )
-        line = (
-            alt.Chart(source)
-            .mark_line(color="#455A64", strokeWidth=1.5, opacity=0.5)
-            .encode(x="z_score:Q", y="density:Q")
-        )
-        label = (
-            alt.Chart(alt.Data(values=[{"z_score": 0, "density": 0.42, "text": "Select a result to view its distribution"}]))
-            .mark_text(fontSize=14, color="#999")
-            .encode(x="z_score:Q", y="density:Q", text="text:N")
-        )
-        chart = (
-            alt.layer(area, line, label)
-            .properties(width="container", height=300, title="PRS Distribution")
-            .configure_axis(grid=False)
-            .configure_view(strokeWidth=0)
-        )
-        return chart.to_dict()
 
     @staticmethod
     def _extract_row_field(event: dict, field: str) -> str:
@@ -5207,41 +5349,11 @@ class PRSComputeStateMixin(rx.State, mixin=True):
         )
 
     def _trait_row_for_display(self, trait_display: str) -> dict[str, Any] | None:
-        """Find the current trait-summary row for a concise or raw trait label."""
-        wanted = _concise_trait_label(trait_display)
-        for tr in self.trait_summary_rows:
-            row_trait = str(tr.get("trait") or "")
-            if row_trait == trait_display or _concise_trait_label(row_trait) == wanted:
-                return tr
-        return None
+        return _trait_row_for_display(self.trait_summary_rows, trait_display)
 
     def _apply_trait_result_info(self, trait: str, trait_row: dict[str, Any] | None) -> None:
         """Keep selected-trait metadata in state for chart rebuilds."""
-        self.selected_result_info = {"trait": trait}
-        if not trait_row:
-            return
-        self.selected_result_info.update({
-            "n_models": trait_row.get("n_scoped", trait_row.get("n_models")),
-            "typical_percentile": trait_row.get("typical_percentile"),
-            "best_model_pctl": trait_row.get("best_model_pctl"),
-            "best_pgs_id": trait_row.get("best_pgs_id"),
-            "reliability": trait_row.get("reliability"),
-            "overall_signal": trait_row.get("overall_signal"),
-            "best_absolute_risk": trait_row.get("best_absolute_risk"),
-            "population_average": trait_row.get("population_average"),
-            "scope_label": trait_row.get("scope_label"),
-        })
-
-    def _refresh_selected_trait_chart(self) -> None:
-        """Rebuild the open trait chart after scope / ancestry / percentile changes."""
-        if self.prs_view_mode != "grouped" or not self.selected_result_id:
-            return
-        if self._result_by_pgs_id(self.selected_result_id) is not None:
-            return
-        trait = _concise_trait_label(self.selected_result_id)
-        trait_row = self._trait_row_for_display(trait)
-        self._apply_trait_result_info(trait, trait_row)
-        self._generate_trait_chart_spec(trait)
+        self.selected_result_info = _trait_result_info(trait, trait_row)
 
     def select_trait_result(self, event: dict) -> None:
         """Handle row click on the trait summary table — show the cached trait chart."""
@@ -5253,26 +5365,6 @@ class PRSComputeStateMixin(rx.State, mixin=True):
         self.selected_result_id = trait
         self._apply_trait_result_info(trait, self._trait_row_for_display(raw_trait))
         self._generate_trait_chart_spec(trait)
-
-    def _auto_select_trait_chart(self) -> None:
-        """Render a trait chart right after compute, without waiting for a click.
-
-        Keeps (and refreshes) the currently open trait when it still exists in
-        the rebuilt summary; otherwise opens the first trait group.
-        """
-        if self.prs_view_mode != "grouped" or not self.trait_summary_rows:
-            return
-        current = self.selected_result_id
-        if (
-            current
-            and self._result_by_pgs_id(current) is None
-            and self._trait_row_for_display(current) is not None
-        ):
-            self._refresh_selected_trait_chart()
-            return
-        first_trait = str(self.trait_summary_rows[0].get("trait") or "")
-        if first_trait:
-            self.select_trait_result({"row": {"trait": first_trait}})
 
     def _auto_select_prs_chart(self) -> None:
         """Render a result chart right after compute (individual mode).

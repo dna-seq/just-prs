@@ -579,6 +579,57 @@ Key integration points:
 - **Trait summary** is available via `trait_summary_table(state)` — groups PRS results by EFO trait and shows consensus bell curves, outlier detection, quality breakdown, and per-trait aggregated statistics. Call `state.build_trait_summary()` after `compute_selected_prs()` completes to populate it, or override `compute_selected_prs()` in a concrete state to auto-build (as `ByTraitState`/`TraitBrowserState` does).
 - **Bell curve dimensions are first-class config**: `prs_workbench` and `prs_section` forward `results_table_kwargs` and `trait_summary_kwargs` to the underlying tables. Use `bell_curve_height` / `bell_curve_max_width` / `detail_height` for size, and `bell_curve_config={"labelTiers": 12, "bands": [...], ...}` to layer on any `bell_curve` renderer key. Defaults preserve the standard layout.
 
+#### Rendering checkpoint and batch results in a worker
+
+Import `build_results_grid` and `build_trait_summary_rows` from `prs_ui` or
+`prs_ui.mixin`. Both take plain snapshots and can run on a worker thread.
+The synchronous mixin methods call the same builders inline. For large batches,
+release the Reflex state lock during rendering and publish both results in one
+`async with self` block. A background event can use this pattern with the host's
+configured `catalog` and a revision that changes when the input or view changes.
+
+```python
+import asyncio
+from copy import deepcopy
+from functools import partial
+
+from prs_ui import build_results_grid, build_trait_summary_rows
+
+# Inside a background event, snapshot the rows for the active restoration mode.
+async with self:
+    revision = self.results_revision  # host-owned
+    rows, samples = deepcopy((self.prs_results, self.prs_samples))
+    colors = self._sample_color_map()
+    ancestry, source = self._trait_dashboard_axes()
+    make_grid = partial(
+        build_results_grid, rows, samples=samples, sample_colors=colors,
+        selected_ancestry=self.selected_ancestry,
+        selected_reference_populations=list(self.selected_reference_populations),
+        genome_build=self.genome_build,
+        show_all_risk_estimates=self.show_all_risk_estimates,
+    )
+    make_summary = partial(
+        build_trait_summary_rows, rows, self.trait_group_by, self.trait_model_scope,
+        ancestry, source, samples=samples, sample_colors=colors, catalog=catalog,
+        genotypes_path=self.prs_genotypes_path, view_mode=self.prs_view_mode,
+        selected_result_id=self.selected_result_id,
+    )
+
+loop = asyncio.get_running_loop()
+grid = await loop.run_in_executor(None, make_grid)
+summary = await loop.run_in_executor(None, make_summary)
+async with self:
+    if revision == self.results_revision:
+        self.prs_results_rows, self.prs_results_columns, self.prs_results_column_groups = grid
+        self._apply_trait_summary(*summary)
+```
+
+The summary tuple contains rows, columns and a mapping from the selected trait
+ID to its chart spec, HTML, height and selection info. Individual mode and empty
+summaries return an empty mapping. `_apply_trait_summary` updates visibility,
+status and the open chart and caches that report for this summary. Other trait
+reports render on demand. Workers never access Reflex state or publish reports.
+
 ### Reflex-specific patterns (CRITICAL)
 
 - **State var mixin classes MUST use `rx.State` with `mixin=True`**: Declare mixins as `class MyMixin(rx.State, mixin=True)` so vars are injected independently into each concrete subclass. Each subclass must also inherit from `rx.State` (or another non-mixin state class). `LazyFrameGridMixin` already uses `mixin=True`, so `AppState` and `ComputeGridState` each get their own `lf_grid_rows`, `lf_grid_loaded`, etc.

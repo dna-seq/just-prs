@@ -5,7 +5,6 @@ from just_prs.scoring import resolve_cache_dir
 
 os.environ.setdefault("JUST_VCF_CACHE_DIR", str(resolve_cache_dir() / "just-vcf"))
 
-from just_prs.ancestry_adapter import infer_ancestry
 from just_prs.array_scoring import compute_array_prs
 from just_prs.arrays import detect_array_format, detect_chip_generation, normalize_array
 from just_prs.chip_coverage import (
@@ -137,3 +136,12 @@ from just_prs.trait_summary import (
 _meta = metadata("just-prs")
 __version__: str = _meta["Version"]
 __package_name__: str = _meta["Name"]
+
+
+def __getattr__(name: str) -> object:
+    """``infer_ancestry`` on first use: its module imports just-vcf, which must not run at import (``just_prs.vcf``)."""
+    if name == "infer_ancestry":
+        from just_prs.ancestry_adapter import infer_ancestry
+
+        return infer_ancestry
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")

@@ -20,7 +20,6 @@ from typing import Any, Concatenate, cast
 import polars as pl
 from eliot import log_message, start_action
 
-from just_prs import ancestry_adapter
 from just_prs.cleanup import (
     best_performance_per_score,
     clean_performance_metrics,
@@ -1161,6 +1160,8 @@ class PRSCatalog:
         model is unavailable (e.g. offline first run with nothing cached).
         """
         model_dir = self.ancestry_dir
+        from just_prs import ancestry_adapter  # loads just-vcf: see just_prs.vcf
+
         paths = ancestry_adapter.panel_paths(model_dir, panel, build)
         if not any(needs_pull(path) for path in paths.values()):
             return model_dir
@@ -1192,6 +1193,8 @@ class PRSCatalog:
 
         Provide either ``genotypes_path`` (VCF/array/normalized parquet) or ``genotypes_lf``.
         """
+        from just_prs import ancestry_adapter  # loads just-vcf: see just_prs.vcf
+
         frame, build = ancestry_adapter.ancestry_input(genotypes_path, genotypes_lf, sample_build)
         model_build = _ANCESTRY_PANEL_BUILD.get(panel, "GRCh38")
         model_dir = self._ensure_ancestry_model(panel, model_build)
@@ -1214,6 +1217,8 @@ class PRSCatalog:
         resolution: str = "superpop",
     ) -> AncestryConsensus:
         """Pool panel readings with just-vcf, sharing one prepared facet per assembly."""
+        from just_prs import ancestry_adapter  # loads just-vcf: see just_prs.vcf
+
         frame, build = ancestry_adapter.ancestry_input(genotypes_path, genotypes_lf, sample_build)
         requested = (*panels, "aadr_ho") if include_aadr else panels
         models = {}
@@ -1234,6 +1239,8 @@ class PRSCatalog:
     ) -> dict[str, object] | None:
         """Return Privé group proportions and their continental rollup if installed."""
         directory = self.ancestry_dir / "prive"
+        from just_prs import ancestry_adapter  # loads just-vcf: see just_prs.vcf
+
         if not ancestry_adapter.prive_available(directory):
             return None
         frame, build = ancestry_adapter.ancestry_input(genotypes_path, genotypes_lf, sample_build)
@@ -1476,6 +1483,8 @@ class PRSCatalog:
         canonicalize to super-pops and would flatten the consensus. Returns ``None`` when
         the super-pop is UNKNOWN (no model available or coverage below the floor).
         """
+        from just_prs import ancestry_adapter  # loads just-vcf: see just_prs.vcf
+
         genotypes_lf, sample_build = ancestry_adapter.ancestry_input(genotypes_path, genotypes_lf, sample_build)
 
         con = self.infer_ancestry_consensus(

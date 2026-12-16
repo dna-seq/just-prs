@@ -26,7 +26,6 @@ import polars as pl
 from dagster import AssetDep, AssetExecutionContext, Output, SourceAsset, asset
 from eliot import start_action
 
-from just_prs.ancestry_adapter import build_pca_panel, panel_paths
 from just_prs.hf import push_ancestry_model
 from just_prs.reference import (
     REFERENCE_PANELS,
@@ -185,6 +184,8 @@ def _build_one(panel: str, build: str, cache_dir: Path, plink2: str, model_dir: 
             "population": [lab.get(i, ("NR", "NR"))[1] for i in iids],
         })
 
+        from just_prs.ancestry_adapter import build_pca_panel  # loads just-vcf: see just_prs.vcf
+
         result = build_pca_panel(
             genos, sites, labels, panel=panel, assembly=build, panel_dir=model_dir
         )
@@ -266,6 +267,8 @@ def hf_ancestry_model(
     cache_dir_resource: CacheDirResource,
     hf_resource: HuggingFaceResource,
 ) -> Output[str]:
+    from just_prs.ancestry_adapter import panel_paths  # loads just-vcf: see just_prs.vcf
+
     model_dir = cache_dir_resource.get_path() / "ancestry"
     repo_id = hf_resource.catalog_repo  # alongside the reference-allele universes
     token = hf_resource.get_token()

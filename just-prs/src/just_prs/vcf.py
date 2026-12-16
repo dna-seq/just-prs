@@ -1,16 +1,25 @@
-"""VCF input through just-vcf and scoring expressions."""
+"""VCF input through just-vcf and scoring expressions.
+
+just-vcf is imported inside the functions that read a file, never at module level:
+its 0.1.0 runs a Polars operation at import, which starts Polars' thread pool. Reflex
+forks its server from the process that imported the app, and a fork keeps none of the
+pool's threads, so every later Polars call in the server would wait forever.
+"""
+
+from __future__ import annotations
 
 import os
 from functools import lru_cache
 from pathlib import Path
+from typing import TYPE_CHECKING
 
-import just_vcf
 import polars as pl
 from eliot import start_action
-from just_vcf.assembly import infer_assembly
-from just_vcf.loaders.vcf import read_header
 
 from just_prs.io_utils import open_maybe_compressed
+
+if TYPE_CHECKING:
+    import just_vcf
 
 # A scan-only marker works even for a gVCF with zero calls after filtering.
 BLOCKS_MARKER = "_just_prs_blocks"
@@ -25,6 +34,8 @@ def _load_version(
     A just-vcf load writes the whole genome even on a stats-cache hit. Key
     by source version and spill root so replacements and test caches isolate.
     """
+    import just_vcf
+
     return just_vcf.load(path, keep_fields=extra)
 
 
@@ -41,6 +52,10 @@ def detect_genome_build(vcf_path: Path | str) -> str | None:
         from just_prs.normalize import read_genotype_provenance
 
         return read_genotype_provenance(path).get("genome_build")
+    import just_vcf
+    from just_vcf.assembly import infer_assembly
+    from just_vcf.loaders.vcf import read_header
+
     try:
         loaded = _load(path)
     except just_vcf.NoSampleError:
@@ -78,6 +93,8 @@ def load_vcf_frame(path: Path, format_fields: list[str]) -> tuple[pl.LazyFrame, 
     extra = [f"format.{field}" for field in format_fields if field not in _FORMAT]
     loaded = _load(path, tuple(extra))
     if loaded.calls.select(pl.col("split_signal").is_not_null().any()).collect().item():
+        import just_vcf
+
         loaded = just_vcf.rejoin_split(loaded)
     facet = loaded.facets.select(
         "assembly_label", "absence_means", "caller", "caller_version", "vcf_version"

@@ -634,6 +634,7 @@ reports render on demand. Workers never access Reflex state or publish reports.
 
 ### Reflex-specific patterns (CRITICAL)
 
+- **Nothing imported by the app may run a Polars operation at import (CRITICAL).** Reflex forks its server from the process that imported the app, and a fork keeps none of the threads of Polars' pool, which starts with the first Polars operation. A pool started at import therefore leaves every Polars call in the server waiting forever, while the server still answers pings: the page stays at "Loading traits...". `import just_vcf` 0.1.0 does this, so `just_vcf` and `just_prs.ancestry_adapter` are imported inside the functions that use them, never at module level (`just_prs.vcf`). Test: `prs-ui/tests/test_import_fork_safety.py`. Unit tests cannot see it: before a release that touches the UI, open the page in a browser and wait for the grid.
 - **State var mixin classes MUST use `rx.State` with `mixin=True`**: Declare mixins as `class MyMixin(rx.State, mixin=True)` so vars are injected independently into each concrete subclass. Each subclass must also inherit from `rx.State` (or another non-mixin state class). `LazyFrameGridMixin` already uses `mixin=True`, so `AppState` and `ComputeGridState` each get their own `lf_grid_rows`, `lf_grid_loaded`, etc.
 
   ```python

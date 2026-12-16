@@ -1059,6 +1059,61 @@ def parse_pvar(pvar_zst_path: Path) -> pl.DataFrame:
     return result
 
 
+def _count_rows_once(matched: pl.DataFrame, scoring: pl.DataFrame) -> pl.DataFrame:
+    """Make each scoring row (``_srow``) count its effect allele once over all the records it matched.
+
+    The panel holds one record per ALT, so a row whose effect allele is the REF of a
+    split site matches every record there, and at an indel site both T>TAA and TAA>T
+    can hold the row's pair. Summing them added the row's weight once per record.
+
+    One record is taken as the row's own (``counts_row``): an SNV record for a base, then
+    one whose other allele is among the row's ``other_candidates``, then the lowest
+    (REF, ALT), as the sample engines order a person's records (``prs._duckdb_matched_sql``).
+    When that record's REF is the effect allele, the site's other ALTs are subtracted, since
+    a person has ``2 - (copies of every ALT)`` REF alleles and not ``2 - (copies of one)``:
+    each such record stays with ``effect_is_alt`` True and the weight negated. Every other
+    record is dropped. A per-dosage weight does not add over records, so there the row's
+    own record answers alone.
+    """
+    repeated = matched["_srow"].is_duplicated()
+    matched = matched.with_columns(pl.lit(True).alias("counts_row"))
+    if not repeated.any():
+        return matched
+
+    if "other_candidates" in scoring.columns:
+        candidates = scoring.select("_srow", pl.col("other_candidates").str.split("/").alias("_others"))
+    else:
+        candidates = scoring.select("_srow", pl.lit(None, dtype=pl.List(pl.Utf8)).alias("_others"))
+    record_other = pl.when("effect_is_alt").then("REF").otherwise("ALT")
+    order = ["_srow", "_not_snv", "_not_candidate", "REF", "ALT", "variant_idx"]
+    rows = (
+        matched.filter(repeated)
+        .join(candidates, on="_srow", how="left")
+        .with_columns(
+            ((pl.col("REF").str.len_bytes() > 1) | (pl.col("ALT").str.len_bytes() > 1)).alias("_not_snv"),
+            (~pl.col("_others").list.contains(record_other)).fill_null(True).alias("_not_candidate"),
+        )
+        .sort(order)
+        .with_columns((pl.int_range(pl.len()).over("_srow") == 0).alias("counts_row"))
+    )
+    own = pl.col("counts_row")
+    if "effect_weight" in rows.columns:
+        another_alt = (
+            ~pl.col("effect_is_alt")
+            & ~pl.col("effect_is_alt").first().over("_srow")
+            & (pl.col("REF") == pl.col("REF").first().over("_srow"))
+            & (pl.col("_not_snv") == pl.col("_not_snv").first().over("_srow"))
+            & pl.struct("_srow", "ALT").is_first_distinct()
+        )
+        rows = rows.filter(own | another_alt).with_columns(
+            pl.when(own).then("effect_weight").otherwise(-pl.col("effect_weight")).alias("effect_weight"),
+            (pl.col("effect_is_alt") | ~own).alias("effect_is_alt"),
+        )
+    else:
+        rows = rows.filter(own)
+    return pl.concat([matched.filter(~repeated), rows.select(matched.columns)])
+
+
 def match_scoring_to_pvar(
     pvar_df: pl.DataFrame,
     scoring_df: pl.DataFrame,
@@ -1080,7 +1135,9 @@ def match_scoring_to_pvar(
             effect_allele, effect_weight, and optionally other_allele.
 
     Returns:
-        DataFrame with columns from both inputs plus ``effect_is_alt``.
+        DataFrame with columns from both inputs plus ``effect_is_alt`` and ``counts_row``
+        (True on one record per scoring row, see ``_count_rows_once``). ``"id"`` mode
+        scores every matching ID, as PLINK2 does, and has no ``counts_row``.
     """
     if match_mode == "id":
         if "ID" not in pvar_df.columns:
@@ -1093,6 +1150,8 @@ def match_scoring_to_pvar(
             how="inner",
         )
 
+    if "_srow" not in scoring_df.columns:
+        scoring_df = scoring_df.with_row_index("_srow")
     joined = pvar_df.join(
         scoring_df,
         left_on=["chrom", "POS"],
@@ -1117,9 +1176,8 @@ def match_scoring_to_pvar(
             | (pl.col("effect_allele") == pl.col("REF"))
         )
 
-    return matched.with_columns(
-        (pl.col("effect_allele") == pl.col("ALT")).alias("effect_is_alt")
-    )
+    matched = matched.with_columns((pl.col("effect_allele") == pl.col("ALT")).alias("effect_is_alt"))
+    return _count_rows_once(matched, scoring_df)
 
 
 def _prepare_id_match_scoring_df(scoring_df: pl.DataFrame) -> pl.DataFrame:
@@ -1378,6 +1436,8 @@ class _ResolvedRefPanel:
 
         scoring_lf = scoring.lazy()
         columns = scoring_lf.collect_schema().names()
+        if "_srow" not in columns:
+            scoring_lf = scoring_lf.with_row_index("_srow")
 
         allele_filter = pl.col("effect_allele").str.len_bytes() <= _MAX_ALLELE_LEN
         if "other_allele" in columns:
@@ -1429,6 +1489,7 @@ class _ResolvedRefPanel:
                         p."POS",
                         p."REF",
                         p."ALT",
+                        s._srow,
                         s.effect_allele,
                         {weight_cols_sql},
                         s.other_allele,
@@ -1452,6 +1513,7 @@ class _ResolvedRefPanel:
                         p."POS",
                         p."REF",
                         p."ALT",
+                        s._srow,
                         s.effect_allele,
                         {weight_cols_sql},
                         CASE
@@ -1512,9 +1574,11 @@ class _ResolvedRefPanel:
         payload = _prepare_id_match_scoring_df(chunk) if match_mode == "id" else chunk
         con.register(relation, payload.to_arrow())
         try:
-            return con.sql(query).pl()
+            matched = con.sql(query).pl()
         finally:
             con.unregister(relation)
+        # PLINK2 parity mode scores every matching ID, as PLINK2 does.
+        return matched.with_columns(pl.lit(True).alias("counts_row")) if match_mode == "id" else _count_rows_once(matched, chunk)
 
 
 _DEFAULT_MEMORY_SAFETY_PERCENT = 10
@@ -1701,7 +1765,8 @@ def compute_reference_prs_polars(
 
         t0 = time.monotonic()
         matched = panel.match_scoring(scoring_norm, match_mode=match_mode, pgs_id=pgs_id)
-        variants_matched = matched.height
+        n_records = matched.height
+        variants_matched = int(matched["counts_row"].sum())
         t_pvar = time.monotonic() - t0
         log_message(
             message_type="reference:phase_duckdb_match",
@@ -1730,10 +1795,11 @@ def compute_reference_prs_polars(
             weights = matched["effect_weight"].to_numpy().astype(np.float32)
         is_alt = matched["effect_is_alt"].to_numpy()
         region = _panel_region_codes(matched["chrom"])
-        variants_matched_par = int(matched["chrom"].is_in(["PAR1", "PAR2"]).sum())
+        counts_row = matched["counts_row"].to_numpy()
+        variants_matched_par = int(matched.filter("counts_row")["chrom"].is_in(["PAR1", "PAR2"]).sum())
         del matched
-        variants_matched_one_copy = int((region != _REGION_DIPLOID).sum())
-        variants_matched_sex_linked = int(((region == _REGION_X) | (region == _REGION_Y)).sum())
+        variants_matched_one_copy = int((region[counts_row] != _REGION_DIPLOID).sum())
+        variants_matched_sex_linked = int(np.isin(region[counts_row], (_REGION_X, _REGION_Y)).sum())
         sex = panel.psam_df["sex"].to_numpy()
         male = sex == "male"
         female = sex == "female"
@@ -1771,10 +1837,10 @@ def compute_reference_prs_polars(
         ) as greader:
             actual_samples = greader.get_raw_sample_ct()
             start = 0
-            while start < variants_matched:
+            while start < n_records:
                 _check_memory_pressure(pgs_id)
-                chunk_size = _resolve_geno_chunk_size(n_samples, variants_matched - start)
-                end = min(start + chunk_size, variants_matched)
+                chunk_size = _resolve_geno_chunk_size(n_samples, n_records - start)
+                end = min(start + chunk_size, n_records)
                 batch_indices = sorted_all[start:end]
                 batch_is_alt = is_alt_sorted[start:end]
 
@@ -1864,7 +1930,7 @@ def compute_reference_prs_polars(
             pgs_id=pgs_id,
             elapsed_sec=round(t_geno, 3),
             n_samples=n_samples,
-            n_variants_read=variants_matched,
+            n_variants_read=n_records,
             genotype_batch_size=chunk_size,
         )
         log_message(
@@ -1980,8 +2046,9 @@ def aggregate_sex_aware_distributions(scores: pl.DataFrame | pl.LazyFrame) -> pl
 
 # Version of a per-PGS ``scores.parquet``. A cached file with an older version is
 # stale, not corrupt. 1: sex-aware columns and PAR matching (0.10.4). 2: genotype
-# chunks summed in float64, so a score no longer depends on where the chunks end.
-REFERENCE_SCORES_VERSION = 2
+# chunks summed in float64, so a score no longer depends on where the chunks end. 3: a
+# scoring row counts once over the records of a split or two-way indel site (issue #13).
+REFERENCE_SCORES_VERSION = 3
 
 
 def _cached_scores_current(parquet_path: Path) -> bool:
@@ -2144,7 +2211,7 @@ def _compute_reference_match_metadata(
     scoring_file = ensure_scoring_file(pgs_id, scores_cache, genome_build)
     scoring_norm = _normalize_scoring_columns(parse_scoring_file(scoring_file))
     variants_total = int(scoring_norm.select(pl.len()).collect().item())
-    variants_matched = resolved.match_scoring(scoring_norm, pgs_id=pgs_id).height
+    variants_matched = int(resolved.match_scoring(scoring_norm, pgs_id=pgs_id)["counts_row"].sum())
     match_rate = variants_matched / variants_total if variants_total > 0 else 0.0
     return variants_total, variants_matched, match_rate
 

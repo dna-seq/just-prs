@@ -1222,7 +1222,8 @@ def compute_prs(
         match_rate = variants_matched / variants_total if variants_total > 0 else 0.0
         weight_mass_matched = float(agg["weight_mass_matched"][0] or 0.0)
         weight_mass_coverage = (
-            weight_mass_matched / weight_mass_total if weight_mass_total > 0 else None
+            # Two float sums over the same rows can differ in the last digit.
+            min(weight_mass_matched / weight_mass_total, 1.0) if weight_mass_total > 0 else None
         )
 
         has_freqs = False
@@ -1967,7 +1968,8 @@ def compute_prs_duckdb(
 
         match_rate = variants_matched / variants_total if variants_total > 0 else 0.0
         weight_mass_coverage = (
-            weight_mass_matched / weight_mass_total if weight_mass_total > 0 else None
+            # Two float sums over the same rows can differ in the last digit.
+            min(weight_mass_matched / weight_mass_total, 1.0) if weight_mass_total > 0 else None
         )
 
         detected_build, build_mismatch = _detect_build_mismatch(vcf_path, genome_build)

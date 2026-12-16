@@ -134,12 +134,19 @@ _MIN_RELIABLE_COVERAGE = 0.20
 _WELL_COVERED_COVERAGE = 0.50
 
 
+_COVERAGE_ROUNDING = 1e-6
+
+
 def _normalize_coverage(coverage: float) -> float:
-    """Accept a fraction (``0.43``) or a percent (``42.8``) and return 0–1."""
+    """Accept a fraction (``0.43``) or a percent (``42.8``) and return 0–1.
+
+    A hair above 1 is full coverage, not 1 percent: rows saved by 0.12.1 or older carry
+    a float sum such as ``1.0000000000000002``, which used to read as "Very Low".
+    """
     value = float(coverage)
-    if value > 1.0:
-        return value / 100.0
-    return value
+    if value > 1.0 + _COVERAGE_ROUNDING:
+        value /= 100.0
+    return 1.0 if 1.0 < value <= 1.0 + _COVERAGE_ROUNDING else value
 
 
 def classify_model_quality(

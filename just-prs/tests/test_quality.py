@@ -313,3 +313,21 @@ def test_catalog_include_harmonized_has_is_harmonized_column() -> None:
     assert "is_harmonized" in lf_with.collect_schema().names()
     assert "is_harmonized" in lf_without.collect_schema().names()
     assert "is_harmonized" in lf_no_build.collect_schema().names()
+
+
+@pytest.mark.parametrize("coverage", [1.0, 1.0000000000000002, 1 + 1e-9, 100.0, 100.00000000000001])
+def test_full_coverage_is_full_whatever_the_rounding(coverage: float) -> None:
+    """A float sum over every row can end a hair above 1. It used to be read as 1 percent: "Very Low"."""
+    from just_prs.quality import classify_model_quality, synthetic_quality_score
+
+    assert synthetic_quality_score(auroc=0.75, n_individuals=100_000, match_rate=coverage) == \
+        synthetic_quality_score(auroc=0.75, n_individuals=100_000, match_rate=1.0)
+    assert classify_model_quality(coverage, 0.75) == classify_model_quality(1.0, 0.75)
+
+
+def test_percent_and_fraction_still_mean_the_same() -> None:
+    from just_prs.quality import synthetic_quality_score
+
+    kw = {"auroc": 0.75, "n_individuals": 100_000}
+    assert synthetic_quality_score(match_rate=42.8, **kw) == synthetic_quality_score(match_rate=0.428, **kw)
+    assert synthetic_quality_score(match_rate=1.5, **kw) == synthetic_quality_score(match_rate=0.015, **kw)

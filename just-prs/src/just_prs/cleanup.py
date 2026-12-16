@@ -254,7 +254,9 @@ def best_performance_per_score(perf_lf: pl.LazyFrame) -> pl.LazyFrame:
     """Select the single best performance row per PGS ID.
 
     Prefers rows with the largest evaluation sample size, with a bonus for
-    European-ancestry cohorts (matching PGS Catalog convention).
+    European-ancestry cohorts (matching PGS Catalog convention). Equal rows are
+    settled by the lowest ``ppm_id`` (the earliest evaluation registered), so the pick
+    does not depend on the order of the file.
     """
     df = perf_lf.collect()
 
@@ -266,7 +268,11 @@ def best_performance_per_score(perf_lf: pl.LazyFrame) -> pl.LazyFrame:
     ]
     df = df.with_columns(pl.Series("_rank_score", scores, dtype=pl.Int64))
 
-    best = df.sort("_rank_score", descending=True).group_by("pgs_id").first()
+    best = (
+        df.sort("pgs_id", "_rank_score", "ppm_id", descending=[False, True, False])
+        .group_by("pgs_id", maintain_order=True)
+        .first()
+    )
     return best.drop("_rank_score").lazy()
 
 

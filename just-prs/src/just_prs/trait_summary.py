@@ -85,8 +85,8 @@ def normalize_match_rate(value: Any) -> float | None:
         number = _finite_number(value.strip().rstrip("%"))
     if number is None:
         return None
-    if 0.0 <= number <= 1.0:
-        return number * 100.0
+    if 0.0 <= number <= 1.0 + 1e-6:  # a float ratio can end a hair above 1
+        return min(number, 1.0) * 100.0
     return number
 
 

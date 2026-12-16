@@ -2,18 +2,24 @@
 
 import asyncio
 import json
+import multiprocessing
+import os
+import pickle
 import sys
 from collections.abc import Callable
-from concurrent.futures import Future, ThreadPoolExecutor
+from concurrent.futures import Future, ProcessPoolExecutor, ThreadPoolExecutor
 from copy import deepcopy
 from cProfile import Profile
+from functools import partial
 from pathlib import Path
-from threading import Barrier, Thread
+from threading import Barrier, Event, Thread, current_thread
 from types import FrameType
 
+import httpx
 import polars as pl
 import pytest
 
+import just_prs.prs_catalog as pc
 from just_prs.prs_catalog import PRSCatalog
 from prs_ui import mixin, state
 
@@ -396,3 +402,311 @@ def test_summary_in_worker_without_open_chart(catalog: CountingCatalog, empty: b
     assert columns == visitor.trait_summary_columns
     assert visitor.trait_summary_visible == (not empty)
     assert visitor.selected_result_id == "PGS000000"
+
+
+def _seed_icd(catalog: PRSCatalog) -> None:
+    pl.DataFrame({"ukb_code": ["I10"], "efo_id": ["EFO_000001"]}).write_parquet(
+        catalog.raw_metadata_dir / "heritability" / "efo_ukb_mappings.parquet"
+    )
+
+
+def _summary(catalog: PRSCatalog) -> list[dict]:
+    results, _ = _render_inputs()
+    return mixin.build_trait_summary_rows(results[:1], catalog=catalog, view_mode="individual")[0]
+
+
+def test_offline_summary_preserves_live_library_lookup(catalog: CountingCatalog, monkeypatch: pytest.MonkeyPatch) -> None:
+    _seed_icd(catalog)
+    calls = []
+
+    def send(client: httpx.Client, request: httpx.Request, **kwargs: object) -> httpx.Response:
+        calls.append(request.url)
+        return httpx.Response(200, json={"_embedded": {"terms": [{"obo_xref": ["ICD10:I10"]}]}}, request=request)
+
+    monkeypatch.setattr(httpx.Client, "send", send)
+    assert _summary(catalog)
+    assert calls == []
+    assert catalog.absolute_risk_bundle("PGS000000", 1.0).estimates
+    assert len(calls) == 1
+    assert _summary(catalog)
+    assert len(calls) == 1
+
+
+@pytest.mark.parametrize("found", [True, False])
+def test_background_alias_warmup(catalog: CountingCatalog, monkeypatch: pytest.MonkeyPatch, found: bool) -> None:
+    _seed_icd(catalog)
+    entered, release = Event(), Event()
+    calls = []
+
+    def send(client: httpx.Client, request: httpx.Request, **kwargs: object) -> httpx.Response:
+        calls.append(current_thread())
+        entered.set()
+        release.wait(5)
+        if not found:
+            raise httpx.ConnectError("offline", request=request)
+        return httpx.Response(200, json={"_embedded": {"terms": [{"obo_xref": ["ICD10:I10"]}]}}, request=request)
+
+    monkeypatch.setattr(httpx.Client, "send", send)
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        try:
+            pool.submit(mixin.warm_prs_ui_caches, catalog).result(timeout=2)
+            assert entered.wait(2)
+            assert ("ui_ready", "GRCh38", True) in catalog._derived
+            pool.submit(mixin.warm_prs_ui_caches, catalog).result(timeout=2)
+            assert pool.submit(_summary, catalog).result(timeout=2)
+            assert len(calls) == 1
+        finally:
+            release.set()
+    calls[0].join(timeout=5)
+    assert not calls[0].is_alive()
+    path = catalog.raw_metadata_dir / "ontology_xrefs" / "OBA_000001.json"
+    assert bool(json.loads(path.read_text())["icd10_codes"]) == found
+    assert bool(catalog.absolute_risk_bundle("PGS000000", 1.0, allow_network=False).estimates) == found
+    assert len(calls) == 1
+
+
+def _annotations(directory: Path, label: str) -> Path:
+    directory.mkdir(parents=True, exist_ok=True)
+    path = directory / "score_annotations.parquet"
+    pl.DataFrame({"pgs_id": ["PGS000000"], "concept_label": [label]}).write_parquet(path)
+    return path
+
+
+@pytest.mark.parametrize("source", ["reference", "by_sex", "curation"])
+def test_summary_during_download(catalog: CountingCatalog, monkeypatch: pytest.MonkeyPatch, source: str) -> None:
+    monkeypatch.delenv(pc.CURATION_DIR_ENV)
+    _annotations(catalog.curation_dir, "Before")
+    (catalog.curation_dir / ".pulled_at").touch()
+    mixin.warm_prs_ui_caches(catalog)
+    entered, release = Event(), Event()
+    calls = []
+
+    def download(directory: Path, **kwargs: object) -> Path | dict[str, Path]:
+        calls.append(directory)
+        entered.set()
+        release.wait(5)
+        if source == "curation":
+            return {"score_annotations.parquet": _annotations(directory, "After")}
+        if source == "by_sex":
+            path = directory / pc.distributions_by_sex_filename("1000g")
+            pl.DataFrame({"pgs_id": ["PGS000000"], "sex": ["female"]}).write_parquet(path)
+            return path
+        path = directory / "1000g_distributions.parquet"
+        pl.DataFrame({"pgs_id": ["PGS000000"]}).write_parquet(path)
+        return path
+
+    if source == "curation":
+        monkeypatch.setattr(pc, "pull_curation_tables", download)
+        refresh = partial(catalog.refresh_curation, force=True)
+    elif source == "by_sex":
+        pl.DataFrame({"pgs_id": ["PGS000000"]}).write_parquet(catalog.percentiles_dir / "1000g_distributions.parquet")
+        pl.DataFrame(schema={"pgs_id": pl.String, "severity": pl.String}).write_parquet(
+            catalog.percentiles_dir / "1000g_distribution_quality_issues.parquet"
+        )
+        monkeypatch.setattr(pc, "pull_reference_distributions_by_sex", download)
+        refresh = catalog.reference_distributions_by_sex
+    else:
+        monkeypatch.setattr(pc, "pull_reference_distributions", download)
+        refresh = catalog._refresh_reference_distributions
+    with ThreadPoolExecutor(max_workers=3) as pool:
+        first = pool.submit(refresh)
+        try:
+            assert entered.wait(2)
+            second = pool.submit(refresh)
+            assert pool.submit(_summary, catalog).result(timeout=2)
+            assert catalog.score_directions()["concept_label"].item() == "Before"
+        finally:
+            release.set()
+        first.result()
+        second.result()
+    assert len(calls) == 1
+
+
+def test_percentile_miss_keeps_selectors_and_risk(catalog: CountingCatalog, monkeypatch: pytest.MonkeyPatch) -> None:
+    mixin.warm_prs_ui_caches(catalog)
+    _summary(catalog)
+    before = dict(catalog._derived)
+
+    def download(directory: Path, panel: str) -> Path:
+        path = directory / f"{panel}_distributions.parquet"
+        pl.DataFrame({"pgs_id": ["PGS000000"]}).write_parquet(path)
+        return path
+
+    monkeypatch.setattr(pc, "pull_reference_distributions", download)
+    catalog._refresh_reference_distributions()
+    for key, value in before.items():
+        assert catalog._derived[key] is value, key
+    assert catalog.builds == 2
+
+
+@pytest.mark.parametrize("reader", ["scores", "search", "directions", "ui"])
+def test_stale_curation_read_refreshes_once(
+    catalog: CountingCatalog, monkeypatch: pytest.MonkeyPatch, reader: str,
+) -> None:
+    monkeypatch.delenv(pc.CURATION_DIR_ENV)
+    monkeypatch.setenv(pc.CURATION_MAX_AGE_ENV, "24")
+    _annotations(catalog.curation_dir, "Before")
+    stamp = catalog.curation_dir / ".pulled_at"
+    stamp.touch()
+    mixin.warm_prs_ui_caches(catalog)
+    risk = catalog._derived[("risk", "prevalence")]
+    workers = []
+    entered, release = Event(), Event()
+
+    def pull(directory: Path) -> dict[str, Path]:
+        workers.append(current_thread())
+        entered.set()
+        release.wait(5)
+        return {"score_annotations.parquet": _annotations(directory, "After")}
+
+    monkeypatch.setattr(pc, "pull_curation_tables", pull)
+    catalog._curation_checked_at = 0
+    os.utime(stamp, (0, 0))
+
+    def read() -> str:
+        if reader == "directions":
+            frame = catalog.score_directions()
+        elif reader == "ui":
+            frame = mixin.compute_scores_grid_frame(catalog, "GRCh38", True)
+        elif reader == "search":
+            frame = catalog.search("height", "GRCh38").collect()
+        else:
+            frame = catalog.scores("GRCh38").collect()
+        return frame.filter(pl.col("pgs_id") == "PGS000000")["concept_label"].item()
+
+    try:
+        assert read() == "Before"
+        assert entered.wait(1)
+        assert read() == "Before"
+        assert workers != [current_thread()]
+    finally:
+        release.set()
+    workers[0].join(5)
+    assert read() == "After"
+    assert len(workers) == 1
+    assert catalog._derived[("risk", "prevalence")] is risk
+
+
+def _init_worker(catalog: PRSCatalog) -> None:
+    mixin._catalog = catalog
+    mixin.warm_prs_ui_caches()
+
+
+def _worker_ready() -> bool:
+    return ("ui_ready", "GRCh38", True) in mixin._catalog._derived
+
+
+def test_catalog_spawn_and_deepcopy(catalog: CountingCatalog) -> None:
+    mixin.warm_prs_ui_caches(catalog)
+    results, samples = _render_inputs()
+    grid = mixin.build_results_grid(results, samples=samples)
+    summary = mixin.build_trait_summary_rows(results, samples=samples, view_mode="individual")
+    for other in (deepcopy(catalog), pickle.loads(pickle.dumps(catalog))):
+        assert other.cache_dir == catalog.cache_dir
+        assert other._cache_lock is not catalog._cache_lock
+        assert not other._derived
+    with ProcessPoolExecutor(
+        max_workers=1, mp_context=multiprocessing.get_context("spawn"),
+        initializer=_init_worker, initargs=(catalog,),
+    ) as pool:
+        assert pool.submit(_worker_ready).result(timeout=60)
+        assert pool.submit(mixin.build_results_grid, results, samples=samples).result() == grid
+        for kwargs in ({}, {"catalog": catalog}):
+            assert pool.submit(
+                mixin.build_trait_summary_rows, results, samples=samples, view_mode="individual", **kwargs,
+            ).result() == summary
+
+
+def test_curation_zero_age_and_failed_refresh(catalog: CountingCatalog, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delenv(pc.CURATION_DIR_ENV)
+    monkeypatch.setenv(pc.CURATION_MAX_AGE_ENV, "0")
+    _annotations(catalog.curation_dir, "Published")
+    (catalog.curation_dir / ".pulled_at").touch()
+    attempts = []
+
+    def interrupted(directory: Path) -> None:
+        attempts.append(directory)
+        _annotations(directory, "Incomplete")
+        raise OSError("connection lost")
+
+    monkeypatch.setattr(pc, "pull_curation_tables", interrupted)
+    catalog.refresh_curation()
+    catalog._curation_checked_at = 0
+    for _ in range(2):
+        assert catalog.score_directions()["concept_label"].item() == "Published"
+    assert len(attempts) == 1
+
+
+def test_changed_audit_only_rebuilds_ui(catalog: CountingCatalog, monkeypatch: pytest.MonkeyPatch) -> None:
+    mixin.warm_prs_ui_caches(catalog)
+    previous = catalog._derived[("scores", "GRCh38", True, False)]
+
+    def pull(directory: Path, panel: str) -> Path:
+        path = directory / f"{panel}_distributions.parquet"
+        pl.DataFrame({"pgs_id": ["PGS000000"]}).write_parquet(path)
+        pl.DataFrame({"pgs_id": ["PGS000000"], "severity": ["WARN"], "issue": ["warning"]}).write_parquet(
+            directory / f"{panel}_distribution_quality_issues.parquet"
+        )
+        return path
+
+    monkeypatch.setattr(pc, "pull_reference_distributions", pull)
+    catalog.refresh_reference_cache()
+    assert ("ui_ready", "GRCh38", True) not in catalog._derived
+    frame = mixin.compute_scores_grid_frame(catalog, "GRCh38", True, "PGS000000")
+    assert frame["reference_audit_label"].item() == "Warnings"
+    assert catalog._derived[("scores", "GRCh38", True, False)] is previous
+
+
+def test_cold_dashboard_skips_missing_downloads(catalog: CountingCatalog, monkeypatch: pytest.MonkeyPatch) -> None:
+    """No score bootstrap, mapping, risk or chart request on a partially staged host."""
+    for path in (
+        catalog.raw_metadata_dir / "heritability/efo_ukb_mappings.parquet",
+        catalog.metadata_dir / "publications.parquet",
+        catalog.metadata_dir / "trait_heritability.parquet",
+        catalog.metadata_dir / "catalog_scoring_flags.parquet",
+    ):
+        path.unlink()
+    calls = []
+
+    def refused(client: httpx.Client, request: httpx.Request, **kwargs: object) -> httpx.Response:
+        calls.append(request.url)
+        raise httpx.ConnectError("offline", request=request)
+
+    monkeypatch.setattr(httpx.Client, "send", refused)
+    results, _ = _render_inputs()
+    rows, _, charts = mixin.build_trait_summary_rows(results[:1], catalog=catalog)
+    assert rows and charts and not calls
+    assert ("metadata",) not in catalog._derived
+    assert "1000g" not in catalog._ref_dist_cache
+
+
+def test_single_risk_local_only(catalog: CountingCatalog) -> None:
+    path = catalog.metadata_dir / "scores.parquet"
+    pl.read_parquet(path).with_columns(trait_efo_id=pl.lit("EFO_000001")).write_parquet(path)
+    local = catalog.absolute_risk("PGS000000", 1.0, allow_network=False)
+    assert ("metadata",) not in catalog._derived
+    assert local is not None and local == catalog.absolute_risk("PGS000000", 1.0)
+
+
+def test_dashboard_does_not_join_library_ols(catalog: CountingCatalog, monkeypatch: pytest.MonkeyPatch) -> None:
+    _seed_icd(catalog)
+    entered, release = Event(), Event()
+    calls = []
+
+    def delayed(client: httpx.Client, request: httpx.Request, **kwargs: object) -> httpx.Response:
+        calls.append(request.url)
+        entered.set()
+        release.wait(5)
+        return httpx.Response(200, request=request, json={"_embedded": {"terms": []}})
+
+    monkeypatch.setattr(httpx.Client, "send", delayed)
+    with ThreadPoolExecutor(max_workers=3) as pool:
+        live = [pool.submit(catalog.absolute_risk_bundle, f"PGS{i:06}", 1.0) for i in range(2)]
+        try:
+            assert entered.wait(2)
+            assert pool.submit(_summary, catalog).result(timeout=2)
+        finally:
+            release.set()
+        for result in live:
+            assert not result.result().estimates
+    assert len(calls) == 1

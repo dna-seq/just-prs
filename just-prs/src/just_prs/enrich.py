@@ -499,6 +499,7 @@ def _enrich_absolute_risk(
     pgs_id: str,
     z_score: float | None,
     selected_ancestry: str = "EUR",
+    *, allow_network: bool = True,
 ) -> dict[str, Any]:
     out: dict[str, Any] = {
         "absolute_risk_text": "",
@@ -518,7 +519,7 @@ def _enrich_absolute_risk(
         return out
 
     bundle = catalog.absolute_risk_bundle(
-        pgs_id, z_score, selected_ancestry=selected_ancestry,
+        pgs_id, z_score, selected_ancestry=selected_ancestry, allow_network=allow_network,
     )
 
     # --- Heritability ---
@@ -687,6 +688,7 @@ def refresh_absolute_risk_for_percentile(
     pgs_id: str,
     percentile: float | None,
     selected_ancestry: str = "EUR",
+    *, allow_network: bool = True,
 ) -> dict[str, Any]:
     """Recompute absolute-risk fields for a dashboard percentile and ancestry."""
     if not pgs_id:
@@ -695,7 +697,7 @@ def refresh_absolute_risk_for_percentile(
         catalog,
         pgs_id,
         _compute_z_score(percentile),
-        selected_ancestry=selected_ancestry,
+        selected_ancestry=selected_ancestry, allow_network=allow_network,
     )
 
 
@@ -704,6 +706,7 @@ def refresh_row_absolute_risk(
     catalog: "PRSCatalog",
     percentile_source: str = "native",
     selected_ancestry: str = "EUR",
+    *, allow_network: bool = True,
 ) -> dict[str, Any]:
     """Recompute one result row's risk from its dashboard percentile / population.
 
@@ -719,6 +722,6 @@ def refresh_row_absolute_risk(
         selected_ancestry=selected_ancestry,
     )
     risk = refresh_absolute_risk_for_percentile(
-        catalog, pgs_id, percentile, selected_ancestry=selected_ancestry,
+        catalog, pgs_id, percentile, selected_ancestry=selected_ancestry, allow_network=allow_network,
     )
     return apply_absolute_risk_to_row(row, risk)

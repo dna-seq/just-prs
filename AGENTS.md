@@ -198,7 +198,7 @@ Published individual PRS for registered public genomes live in `just-dna-seq/prs
 
 ### UI architecture notes
 
-- **One catalog per backend process.** Each `PRSCatalog` shares materialized scores by build, harmonization and exclusion settings, plus curated directions, search terms and searchable text. The same instance owns the enriched score grid, audit columns and trait groups. An RLock serializes cold builds and refreshes. Cache hits read the snapshot without waiting for the lock. Curation and reference refreshes, metadata rebuilds and `reload()` invalidate derived frames together.
+- **One catalog per backend process.** Each `PRSCatalog` shares materialized scores by build, harmonization and exclusion settings, plus curated directions, search terms and searchable text. The same instance owns the enriched score grid, audit columns and trait groups. One producer builds each missing key. Downloads run outside the catalog lock and readers keep the current snapshot. Curation changes invalidate directions, search and selectors. A percentile refresh replaces panel curves and leaves selectors ready unless the audit sidecar changed. Cleaned metadata rebuilds replace score, publication and performance projections. Only `reload()` resets everything.
 - **Keep catalog work off the event loop.** The standalone Reflex lifespan task calls `warm_prs_ui_caches` in an executor for both builds. Event handlers read cached frames, filter in memory and count via `height`. A cold grid load defers to a worker and resumes after warm-up. Never cache visitor queries, genotypes, selections or result rows in the catalog.
 
 - **Dashboard risk lookup.** One catalog indexes score traits, prevalence, heritability, best performance and publications. It remembers local alias enrichment even if zero rows were added and checks the ICD fallback once per missing ID and table. Summary cards and charts still recompute risk for each visitor’s percentile and ancestry. Only the open trait report renders immediately. Other reports render on first selection and are keyed to that summary.
@@ -374,7 +374,7 @@ Rules: never guess a direction (no verbatim quote → `score_effect: null` + `un
 
 The curation is consumed, not only published. `just_prs.score_direction` is the single home of these rules; `PRSCatalog`, `enrich`, `trait_summary`, `viz`, prs-ui and just-dna-lite read them from there and never re-derive a direction.
 
-1. **Source.** `PRSCatalog` lazily pulls `hf.CURATION_FILES` from `just-dna-seq/pgs-catalog` `data/metadata/` into `<cache>/metadata/curation/`, gated like chip coverage (`hf.needs_pull()`: readable, not merely existing), and re-pulls a copy older than `PRS_CURATION_MAX_AGE_HOURS` (default `24`; `0` re-pulls once per catalog instance). A failed refresh keeps the last good copy; no copy at all means every score is uncurated, never an error. `PRS_CURATION_DIR` points the catalog at a local build directory instead (e.g. `data/output/curation` after `prs curation build`) to preview curation before a push; `prs curation pull` forces a refresh. The catalog never compiles `curation/` YAML.
+1. **Source.** `PRSCatalog` lazily pulls `hf.CURATION_FILES` from `just-dna-seq/pgs-catalog` `data/metadata/` into `<cache>/metadata/curation/`, gated like chip coverage (`hf.needs_pull()`: readable, not merely existing), and re-pulls a copy older than `PRS_CURATION_MAX_AGE_HOURS` (default `24`; `0` re-pulls once per catalog instance). A warmed score, search, direction or grid read that notices expired curation starts one background refresh and continues with the current tables. A failed refresh keeps the last good copy; no copy at all means every score is uncurated, never an error. `PRS_CURATION_DIR` points the catalog at a local build directory instead (e.g. `data/output/curation` after `prs curation build`) to preview curation before a push; `prs curation pull` forces a refresh. The catalog never compiles `curation/` YAML.
 2. **Per-score columns.** `scores()`, `score_info_row()`, `EnrichedPRSResult` and UI result rows carry `curation_status` (`resolved` = a published row; `in_review` = review queue with a proposed direction; `no_direction` = review queue without one; null = not curated), `higher_percentile_means`, `direction`, `target`, `cluster`, `concept_label`, `axis`, `valence`, `phenotype`, `phenotype_label`, `phenotype_sign`, `polarity`, `annotation_status`, `curation_review_reason` and `correction_kinds`. If a cache ever holds the same ID in both tables, the resolved row wins.
 3. **Axis.** `polarity` = `phenotype_sign` × (+1 increases, −1 decreases): +1 means a higher score moves up the concept axis. The axis percentile is `p` for polarity +1 and `100 − p` for −1. A `deposit_inverted` file records direction and polarity *as distributed*, so the same multiply is right for the file the user actually scored.
 4. **Colour on rows.** Only `resolved` rows get valence colour. The unfavourable percentile is the axis percentile for an `undesirable` concept and `100 −` it for a `desirable` one; ≥ 90 is red, ≥ 75 orange, < 25 green, otherwise neutral (the thresholds the legacy percentile tone used, now pointing the right way). `neutral` and `context_dependent` concepts are never green or red. `in_review` rows show the proposed direction with an "in review" badge and no valence colour. Uncurated rows keep the legacy tone (high percentile = more of the reported trait) and say that the direction is not curated. Every row with a curated direction shows "higher score means …".
@@ -571,7 +571,8 @@ def prs_page() -> rx.Component:
 
 Key integration points:
 
-- **Warm the same instance the handlers use.** After configuring `prs_ui.mixin._catalog`, run `await asyncio.get_running_loop().run_in_executor(None, warm_prs_ui_caches)` in a backend lifespan task. Import `warm_prs_ui_caches` from `prs_ui.mixin`. It reads the current module catalog at call time or accepts an explicit catalog. Defaults cover GRCh38 with and without harmonized scores. Pass `genome_builds=("GRCh38", "GRCh37")` to cover both builds. Repeat after a refresh. `catalog.warm_ui_caches()` prepares the core frames alone. Local risk tables are indexed during warm-up. Missing risk data and previously unresolved ontology IDs can still require a first lookup when activating a dashboard.
+- **Warm the same instance the handlers use.** After configuring `prs_ui.mixin._catalog`, run `await asyncio.get_running_loop().run_in_executor(None, warm_prs_ui_caches)` in a backend lifespan task. Import `warm_prs_ui_caches` from `prs_ui.mixin`. It reads the current module catalog at call time or accepts an explicit catalog. Defaults cover GRCh38 with and without harmonized scores. Pass `genome_builds=("GRCh38", "GRCh37")` to cover both builds. Repeat after a refresh. `catalog.warm_ui_caches()` prepares the core frames alone. Dashboard summaries and charts use local data only, including on cold starts. The UI passes `allow_network=False` through the risk refresh helpers to `absolute_risk_bundle`. Both `absolute_risk_bundle` and `absolute_risk` default to `allow_network=True` for library and CLI calls. The single-estimate API retains its exact-ID lookup.
+- **Resolve missing aliases after the page is ready.** Once local indexes and selectors are ready, `warm_prs_ui_caches` starts one daemon thread per catalog for unresolved ICD aliases. It schedules requests for up to 15 seconds with an HTTP timeout of at most two seconds per request. It saves both hits and misses in `metadata/raw/ontology_xrefs` and clears the corresponding local ICD lookup results at the end. The next page read can use the new answers. Missing data stays unavailable while offline. Pass `resolve_aliases=False` to skip this background pass. Never join it from a page handler.
 - **Reuse the selector logic in a worker.** `prs_ui.mixin.compute_scores_grid_frame(catalog, genome_build, include_harmonized, query="")` and `trait_group_frame(catalog, genome_build, include_harmonized, group_by, query="")` return Polars DataFrames without touching Reflex state. A trait match includes every model in the group. Warm before invoking synchronous event-loop handlers so they only read caches.
 - **`load_genotypes(path)` is the loose-coupling contract.** Any source pushes a normalized genotypes parquet into a consumer with `consumer.load_genotypes(path)` (it sets `prs_genotypes_path`, rescans the LazyFrame, and resets stale results). Mutate consumers directly via `await self.get_state(...)` from the source handler — do NOT yield cross-state `EventSpec`s after a long blocking normalize (causes the "EventFuture already done" error and stalls the event queue).
 - **LazyFrame is still the in-state input** -- `load_genotypes` resolves the path to a `pl.scan_parquet()` LazyFrame internally; you can also call `set_prs_genotypes_lf(lf)` directly. Memory-efficient and avoids re-reading on each computation.
@@ -631,6 +632,37 @@ ID to its chart spec, HTML, height and selection info. Individual mode and empty
 summaries return an empty mapping. `_apply_trait_summary` updates visibility,
 status and the open chart and caches that report for this summary. Other trait
 reports render on demand. Workers never access Reflex state or publish reports.
+
+#### Rendering in a spawn process pool
+
+Pickle and deepcopy carry the catalog's cache directory. Each copy starts with
+fresh locks and empty in-memory caches. Put the initializer in an importable
+module and create the pool once in the backend lifespan, after Reflex forks.
+
+```python
+from concurrent.futures import ProcessPoolExecutor
+from multiprocessing import get_context
+
+from just_prs.prs_catalog import PRSCatalog
+from prs_ui import mixin
+
+
+def init_prs_worker(catalog: PRSCatalog) -> None:
+    mixin._catalog = catalog
+    mixin.warm_prs_ui_caches()
+
+
+def create_prs_pool(catalog: PRSCatalog) -> ProcessPoolExecutor:
+    return ProcessPoolExecutor(
+        max_workers=1, mp_context=get_context("spawn"),
+        initializer=init_prs_worker, initargs=(catalog,),
+    )
+```
+
+Use `pool` in place of `None` in both executor calls above. Omit `catalog=catalog`
+from `make_summary` so tasks reuse the initialized worker catalog. Passing a
+catalog with each task creates a fresh copy each time. Keep the snapshot and
+publication steps in the parent. Shut down the pool at backend shutdown.
 
 ### Reflex-specific patterns (CRITICAL)
 

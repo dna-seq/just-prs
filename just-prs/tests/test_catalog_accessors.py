@@ -27,6 +27,15 @@ def _write_cleaned_scores(cache_dir: Path) -> None:
     ).write_parquet(meta / "scores.parquet")
     for f in ("performance.parquet", "best_performance.parquet"):
         pl.DataFrame({"pgs_id": ["PGS000001"]}).write_parquet(meta / f)
+    # Prevent the optional publication fallback from contacting FTP in this offline fixture.
+    pl.DataFrame(schema={"pgp_id": pl.String}).write_parquet(meta / "publications.parquet")
+    pl.DataFrame(schema={"pgs_id": pl.String}).write_parquet(meta / "catalog_scoring_flags.parquet")
+    (cache_dir / "percentiles").mkdir(exist_ok=True)
+    pl.DataFrame(schema={"pgs_id": pl.String}).write_parquet(cache_dir / "percentiles/chip_coverage.parquet")
+    curation = meta / "curation"
+    curation.mkdir()
+    pl.DataFrame(schema={"pgs_id": pl.String}).write_parquet(curation / "score_annotations.parquet")
+    (curation / ".pulled_at").touch()
     # Development-ancestry parquet so the F19/F21 surface loads offline (no FTP rebuild).
     pl.DataFrame(
         {

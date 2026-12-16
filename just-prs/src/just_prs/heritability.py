@@ -81,6 +81,7 @@ _ANCESTRY_MAP_PAN_UKBB = {
 def download_efo_ukb_mappings(
     output_path: Path,
     overwrite: bool = False,
+    *, timeout: float = 60.0,
 ) -> pl.DataFrame:
     """Download the EBISPOT EFO-UKB master mapping file.
 
@@ -99,7 +100,7 @@ def download_efo_ukb_mappings(
         if output_path.exists() and not overwrite:
             return pl.read_parquet(output_path)
 
-        resp = httpx.get(EBISPOT_EFO_UKB_MASTER_URL, follow_redirects=True, timeout=60.0)
+        resp = httpx.get(EBISPOT_EFO_UKB_MASTER_URL, follow_redirects=True, timeout=timeout)
         resp.raise_for_status()
 
         df = pl.read_csv(
@@ -132,8 +133,9 @@ def download_efo_ukb_mappings(
                 .alias("efo_id")
             )
 
-        output_path.parent.mkdir(parents=True, exist_ok=True)
-        df.write_parquet(output_path)
+        from just_prs.ftp import _atomic_write_parquet
+
+        _atomic_write_parquet(df, output_path)
         return df
 
 

@@ -418,6 +418,7 @@ def _reference_audit_issue_text(issue_codes: str | list[str]) -> str:
 def _reference_audit_grid_frame(catalog: PRSCatalog) -> pl.LazyFrame:
     """Aggregate reference audit sidecar rows to one display row per PGS ID."""
     issue_path = catalog.percentiles_dir / "1000g_distribution_quality_issues.parquet"
+    catalog._track_local_file(issue_path)
     schema = {
         "pgs_id": pl.Utf8,
         "reference_audit_label": pl.Utf8,
@@ -512,6 +513,7 @@ def compute_scores_grid_frame(
     catalog: PRSCatalog, genome_build: str, include_harmonized: bool, query: str = "",
 ) -> pl.DataFrame:
     """Filter a shared materialized grid without caching arbitrary visitor queries."""
+    catalog._check_curation_age()
     frame = catalog._cached(
         ("ui_scores", genome_build, include_harmonized),
         lambda: _enrich_scores_for_grid(catalog.scores(genome_build, include_harmonized), catalog).collect(),
@@ -571,6 +573,7 @@ def trait_group_frame(
 ) -> pl.DataFrame:
     """Keep the whole group when its label or any member score matches."""
     mode = normalize_trait_group_by(group_by)
+    catalog._check_curation_age()
     groups = catalog._cached(
         ("ui_traits", genome_build, include_harmonized, mode),
         lambda: _build_trait_groups(catalog, genome_build, include_harmonized, mode),
@@ -600,6 +603,8 @@ def warm_prs_ui_caches(
     catalog: PRSCatalog | None = None,
     genome_builds: tuple[str, ...] = ("GRCh38",),
     include_harmonized: tuple[bool, ...] = (True, False),
+    *,
+    resolve_aliases: bool = True,
 ) -> None:
     """Prepare both selector grids in a worker, independent of Reflex state."""
     if catalog is None:
@@ -611,6 +616,8 @@ def warm_prs_ui_caches(
                 ("ui_ready", build, harmonized),
                 lambda: _warm_selector_pair(catalog, build, harmonized),
             )
+    if resolve_aliases:
+        catalog.start_alias_warmup()
 
 
 def _warm_selector_pair(catalog: PRSCatalog, build: str, harmonized: bool) -> None:
@@ -2145,7 +2152,7 @@ def _chart_distributions(catalog: PRSCatalog) -> pl.DataFrame | None:
     """Share only public reference data across renders of the same catalog."""
     try:
         return catalog._cached(
-            ("ui_distributions",), lambda: catalog.reference_distributions(panel="1000g").collect()
+            ("ui_distributions",), lambda: catalog.reference_distributions(panel="1000g", allow_network=False).collect()
         )
     except Exception:
         return None
@@ -2211,6 +2218,7 @@ def _render_trait_chart(
         chart_row = refresh_row_absolute_risk(
             chart_row,
             catalog,
+            allow_network=False,
             percentile_source=percentile_source,
             selected_ancestry=ancestry,
         )
@@ -2353,6 +2361,7 @@ def build_trait_summary_rows(
             refresh_row_absolute_risk(
                 row,
                 catalog,
+                allow_network=False,
                 percentile_source=percentile_source,
                 selected_ancestry=ancestry,
             )

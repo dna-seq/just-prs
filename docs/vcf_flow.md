@@ -52,6 +52,9 @@ Coordinates are 1-based. `chrM` becomes `MT` and non-primary contigs retain the 
 prefix stripping. REF comes from `source_ref`. GT preserves phase and copy count,
 including haploid X and diploid-written X. Rejoined and VCF 4.4+ calls reconstruct
 GT from indices and phase. A partial no-call has an empty genotype. DP comes from FORMAT.
+When asked for PL, the reader converts just-vcf's log likelihoods back to phred units.
+If both GL and PL are declared, just-vcf combines them without retaining the source per
+row, so request GL. Requesting PL for that ambiguous case raises a clear error.
 The facet decides the build. A DRAGEN command line on its own can now give an unknown
 build. Sites-only files have no facet, so build detection uses just-vcf header evidence.
 

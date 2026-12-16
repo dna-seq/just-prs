@@ -48,8 +48,8 @@ def _find_column_ci(schema_names: list[str], target: str) -> str | None:
 def _expand_pass_filters(pass_filters: list[str]) -> list[str]:
     """Expand the FILTER allow-list to cover the VCF "missing" sentinel.
 
-    The VCF spec uses ``.`` for an unfiltered/missing FILTER, but ``polars-bio``
-    decodes ``.`` as an empty string ``""``. So a config of ``["PASS", "."]``
+    The VCF spec uses ``.`` for an unfiltered/missing FILTER. Our normalized
+    frame stores that value as an empty string ``""``. So a config of ``["PASS", "."]``
     would never match GATK HaplotypeCaller-style records (FILTER=".") and would
     drop every row. Treat ``.`` and ``""`` as the same "no filter applied" value.
     """
@@ -211,7 +211,8 @@ def read_genotype_provenance(parquet_path: Path | str) -> dict[str, str]:
 
     Keys (when known): ``caller``, ``caller_version``, ``vcf_format``,
     ``declared_karyotype``, ``genome_build``, ``ploidy_model``, ``karyotype``,
-    ``karyotype_evidence`` (JSON), ``normalized_by``. Empty for a parquet
+    ``karyotype_evidence`` (JSON), ``normalized_by``, ``absence_means`` and
+    ``normalization_version``. Empty for a parquet
     written by something else.
     """
     metadata = pl.read_parquet_metadata(parquet_path)

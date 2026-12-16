@@ -10,7 +10,13 @@ import pytest
 from just_prs.cache_audit import CACHE_MANIFEST, ArtifactClass
 from just_prs.canary_audit import CanarySample, _normalized_canary_parquet
 from just_prs.normalize import normalize_vcf, read_genotype_provenance
-from just_prs.prs import GenotypeInputMode, _infer_genotype_input_mode, prepare_genotype_tables
+from just_prs.prs import (
+    GenotypeInputMode,
+    _infer_genotype_input_mode,
+    compute_prs,
+    compute_prs_duckdb,
+    prepare_genotype_tables,
+)
 from just_prs.sample_scores.identity import genotype_sha256_v1
 from just_prs.sample_scores.publish import normalized_public_parquet
 from just_prs.vcf import detect_genome_build, read_genotypes
@@ -59,6 +65,24 @@ def test_block_only_evidence_survives_normalization(tmp_path: Path) -> None:
         assert _infer_genotype_input_mode(read_genotypes(path)) == GenotypeInputMode.ALL_SITES
     with prepare_genotype_tables({"s": out}) as tables:
         assert tables.mode_for("s") == GenotypeInputMode.ALL_SITES
+
+
+@pytest.mark.parametrize("duckdb", [False, True])
+def test_blocks_prevent_absent_reference_scoring(tmp_path: Path, duckdb: bool) -> None:
+    src = _write(tmp_path, "chr1 1 . C <NON_REF> . PASS END=99 GT:DP 0/0:30\n" + _CALL)
+    out = normalize_vcf(src, tmp_path / "gvcf.parquet")
+    scores = pl.LazyFrame({
+        "hm_chr": ["1", "1"], "hm_pos": [101, 201],
+        "effect_allele": ["A", "C"], "other_allele": ["C", "A"],
+        "reference_allele": ["C", "C"], "effect_weight": [1.0, 10.0],
+    })
+    if duckdb:
+        result = compute_prs_duckdb(vcf_path=out, genotypes_parquet=out, scoring_file=scores, cache_dir=tmp_path)
+    else:
+        result = compute_prs(vcf_path=out, scoring_file=scores, cache_dir=tmp_path)
+    assert result.genotype_input_mode == "all_sites"
+    assert result.variants_assumed_hom_ref == 0
+    assert result.score == pytest.approx(1.0)
 
 
 def test_symbolic_alt_fallback() -> None:
@@ -145,3 +169,15 @@ def test_replacing_input_invalidates_scan(tmp_path: Path) -> None:
     assert read_genotypes(src).select("pos").collect().item() == 101
     _write(tmp_path, _CALL.replace("101", "1000"))
     assert read_genotypes(src).select("pos").collect().item() == 1000
+
+
+def test_optional_format_fields(tmp_path: Path) -> None:
+    src = _write(tmp_path, "1 101 . C A 40 PASS . GT:AD:PL:XX 0/1:10,7:21,0,88:12\n")
+    declarations = (
+        '##FORMAT=<ID=AD,Number=R,Type=Integer,Description="Allelic depths">\n'
+        '##FORMAT=<ID=PL,Number=G,Type=Integer,Description="Phred likelihoods">\n'
+        '##FORMAT=<ID=XX,Number=1,Type=Integer,Description="Custom field">\n'
+    )
+    src.write_text(src.read_text().replace("#CHROM", declarations + "#CHROM"))
+    out = normalize_vcf(src, tmp_path / "n.parquet", format_fields=["AD", "PL", "XX"])
+    assert pl.read_parquet(out).select("GT", "AD", "PL", "XX").rows() == [("0/1", [10, 7], [21, 0, 88], 12)]

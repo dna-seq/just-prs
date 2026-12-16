@@ -112,7 +112,8 @@ Filed in its `docs/FEEDBACK.md` once each is checked against 0.1.0:
 `scripts/vcf_reader_parity.py ours` and `compare` against the existing old parquets found
 4,661,444 shared rows for Anton and 5,043,861 for Livia. Both had zero differing keys,
 zero unmatched sites and no differences in GT, DP, quality, identifiers, filters, end or
-genotype tokens. Stripping the remaining `chr` prefix on non-primary contigs accounted for
+genotype tokens. Direct `genotype_sha256_v1` checks on each old and new parquet also matched.
+Stripping the remaining `chr` prefix on non-primary contigs accounted for
 17,039 rows in Livia's direct loader comparison. PGS001108 matched 18,383 sites for Anton
 and 18,631 for Livia on both readers. DuckDB scores differed by less than 1e-12.
 See [ancestry results](sample-ancestry-methodology.md) for the panel comparison.

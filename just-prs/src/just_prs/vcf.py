@@ -66,6 +66,8 @@ _FORMAT = {
     "AD": pl.col("ad").cast(pl.List(pl.Int32)),
     "PS": pl.col("phase_sets").list.drop_nulls().list.first().cast(pl.Int32, strict=False),
     "HQ": pl.col("hq"), "DS": pl.col("dosage"), "GP": pl.col("gp"),
+    # The loader represents PL as log10 likelihoods (-PL / 10).
+    "PL": pl.col("gl").list.eval((pl.element() * -10).round().cast(pl.Int32)),
     "GL": pl.col("gl"), "FT": pl.col("sample_filters").list.join(";"),
     "CN": pl.col("copy_number"),
 }
@@ -83,6 +85,12 @@ def load_vcf_frame(path: Path, format_fields: list[str]) -> tuple[pl.LazyFrame, 
     if facet.height != 1:
         raise ValueError("Expected a single VCF caller facet for PRS scoring")
     provenance = _provenance(path, facet.row(0, named=True))
+    if "PL" in format_fields:
+        source = loaded.facets.select("gl_source").collect().item()
+        if source == "gl_over_pl":
+            raise ValueError("Cannot recover FORMAT/PL when both GL and PL are declared. Request GL instead.")
+        if source != "pl":
+            format_fields = [field for field in format_fields if field != "PL"]
     alleles = pl.col("gt_alleles")
     # A partial call is missing, never a haploid observation.
     genotype = pl.when(alleles.list.eval(pl.element().is_null()).list.any().fill_null(True)).then(

@@ -44,12 +44,22 @@ Behaviour to pin, each with a test that fails on a plain swap:
 5. **Split multi-allelic files** (`bcftools norm -m-`) are rejoined (`just_vcf.rejoin_split`). Today their `0` reads as
    REF where it is the other ALT: a fix, stated in the changelog.
 6. **`chrom`**: the mitochondrion becomes `MT` (today `chrM` becomes `M`). Every reader of `chrom` is checked.
-7. **`DP`** is FORMAT/DP only, as today.
+7. **`DP`** is FORMAT/DP only. Skip the depth threshold when the header omits FORMAT/DP.
+   Fixed QUAL and FILTER columns retain their thresholds.
 8. **A parquet written by the old reader is not reused silently**: the caches compare file times only. A normalization
    version goes into the provenance and is compared.
 9. **just-vcf's spill directory** is `<cache>/just-vcf` (`JUST_VCF_CACHE_DIR` when set), listed in
    `cache_audit.CACHE_MANIFEST`; tests point it at pytest's temp directory.
 
+Raw VCFs use the facet alone to decide absence semantics. `RefCall` in a
+DeepVariant file is compatible with variant-only WGS. Only inputs lacking
+facet evidence use the old column heuristics. Both engines retain the old
+gVCF behavior for normalized and raw inputs. They score called block starts
+and leave interiors and no-calls unknown. Normalization version 3 invalidates
+older parquets and CLI plot results.
+
+Only VCF-family inputs enter the raw reader. Build detection reads the header
+without loading samples, including `##source` and `##DRAGENCommandLine` hints.
 The old multi-sample scan failed looking for a top-level GT. just-vcf now gives an explicit `sample=` selection error.
 
 ## Phase 2: ancestry (done)

@@ -17,7 +17,7 @@ from just_prs.contributions import extract_prs_contributions
 from just_prs.ftp import METADATA_FILES, bulk_download_scoring_parquets, download_all_metadata, download_metadata_sheet, list_all_pgs_ids
 from just_prs.hf import pull_cleaned_parquets
 from just_prs.models import PRSResult
-from just_prs.normalize import VcfFilterConfig, normalize_vcf
+from just_prs.normalize import NORMALIZATION_VERSION, VcfFilterConfig, normalize_vcf
 from just_prs.prs import RestorationScope, compute_prs, compute_prs_batch
 from just_prs.prs_catalog import PRSCatalog
 from just_prs.score_direction import SCORE_DIRECTION_COLUMNS
@@ -1343,7 +1343,7 @@ def ancestry_infer(
     - label:     single-panel KNN (fraposa) hard super-population call + posterior.
     - mixture:   single-panel PCA-NNLS ancestry proportions.
     - prive:     Privé/bigsnpr 21-group proportions (finer within-continent; GRCh37 ref, lifted).
-    - consensus: Bayesian product-of-experts fusing every panel's KNN + mixture (+ Privé with --prive).
+    - consensus: Pool KNN and mixture readings from overlapping panels as one witness (include Privé with --prive).
     - all:       per-panel label + mixture, the Privé breakdown (with --prive), then the consensus.
     """
     vcf_path = _resolve_vcf(vcf, cache_dir)
@@ -1576,9 +1576,9 @@ def _results_cache_dir(cache_dir: Path | None = None) -> Path:
 
 
 def _vcf_fingerprint(vcf_path: Path) -> str:
-    """Cheap fingerprint: file size + mtime (avoids hashing multi-GB VCFs)."""
+    """Invalidate both ancestry and score caches when the genotype reader changes."""
     stat = vcf_path.stat()
-    return f"{stat.st_size}_{int(stat.st_mtime)}"
+    return f"v{NORMALIZATION_VERSION}_{stat.st_size}_{int(stat.st_mtime)}"
 
 
 def _result_cache_key(

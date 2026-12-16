@@ -60,7 +60,7 @@ def test_block_only_evidence_survives_normalization(tmp_path: Path) -> None:
     src = _write(tmp_path, "chr1 1 . C <NON_REF> . PASS END=99 GT:DP 0/0:30\n" + _CALL)
     out = normalize_vcf(src, tmp_path / "n.parquet")
     assert read_genotype_provenance(out)["absence_means"] == "blocks"
-    assert pl.read_parquet(out)["pos"].to_list() == [101]
+    assert pl.read_parquet(out)["pos"].to_list() == [1, 101]
     for path in (out, src):
         assert _infer_genotype_input_mode(read_genotypes(path)) == GenotypeInputMode.ALL_SITES
     with prepare_genotype_tables({"s": out}) as tables:
@@ -109,9 +109,9 @@ def test_x_gt_text_and_ploidy(tmp_path: Path, version: str) -> None:
 
 def test_split_alleles_are_one_site(tmp_path: Path) -> None:
     src = _write(tmp_path, "1 100 . A C . PASS . GT 1/0\n1 100 . A G . PASS . GT 0/1\n")
-    for path in (src, normalize_vcf(src, tmp_path / "n.parquet")):
-        frame = read_genotypes(path).select("ref", "alt", "GT", "genotype").collect()
-        assert frame.rows() == [("A", "C|G", "1/2", ["C", "G"])]
+    assert read_genotypes(src).select("ref", "alt", "GT").collect().rows() == [("A", "C|G", "1/2")]
+    out = normalize_vcf(src, tmp_path / "n.parquet")
+    assert pl.read_parquet(out).select("ref", "alt", "GT", "genotype").rows() == [("A", "C|G", "1/2", ["C", "G"])]
 
 
 def test_mitochondrial_haploid_and_missing(tmp_path: Path) -> None:

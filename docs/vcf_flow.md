@@ -12,7 +12,7 @@ file on disk
   │  (no extension trust — compression is detected by CONTENT)
   ├─ VCF  ─────────► normalize_vcf()            [normalize.py]
   │                    just_vcf.load(path) → rejoin_split for flagged sites
-  │                    project source REF and GT, sort alleles,, PASS/DP/QUAL filter
+  │                    project source REF and GT, sort alleles, PASS/DP/QUAL filter
   │                    → normalized parquet (chrom,pos,ref,alt,GT,genotype)
   │
   └─ array ───────► normalize_array()           [arrays.py]
@@ -22,12 +22,13 @@ file on disk
 normalized parquet
   │
   ├─ detect_genome_build()        [vcf.py]  ← just_prs.genome_build
-  │     raw VCF → facet assembly_label
+  │     raw VCF → header evidence only
   │
   ├─ genotype_input_mode resolution  [prs.py _resolve_genotype_input_mode]
   │     "auto" → _infer_genotype_input_mode():
   │         absence_means = blocks                 → ALL_SITES
-  │         <NON_REF>, <*> in alt or RefCall filter   → ALL_SITES
+  │         other facet absence semantics         → VARIANT_ONLY
+  │         legacy <NON_REF>, <*> or RefCall       → ALL_SITES
   │         otherwise                                   → VARIANT_ONLY
   │
   ├─ scoring join              [prs.py compute_prs / compute_prs_duckdb]
@@ -55,11 +56,26 @@ GT from indices and phase. A partial no-call has an empty genotype. DP comes fro
 When asked for PL, the reader converts just-vcf's log likelihoods back to phred units.
 If both GL and PL are declared, just-vcf combines them without retaining the source per
 row, so request GL. Requesting PL for that ambiguous case raises a clear error.
-The facet decides the build. A DRAGEN command line on its own can now give an unknown
-build. Sites-only files have no facet, so build detection uses just-vcf header evidence.
 
-Reference blocks are separate from calls. `read_genotypes` carries the parquet's
-`just_prs.absence_means=blocks` on the lazy scan even when no calls remain.
+All three raw entry points reject consumer exports and direct callers to
+`normalize_array`. Build detection reads header evidence without selecting a
+sample or loading calls. Explicit hints in `##source` and `##DRAGENCommandLine`
+can supply the build when contig information is missing. Normalization saves
+the same build. Only declared FORMAT fields are projected. Without FORMAT/DP,
+`min_depth` has no effect. QUAL and FILTER are fixed VCF fields and their
+thresholds still apply.
+
+Raw scoring uses `chrom, pos, ref, alt, GT`. The reader carries the facet's
+absence semantics through a scan marker when needed, even on an empty
+frame. A DeepVariant `RefCall` filter alone cannot disable WGS restoration.
+Only legacy parquets and external frames without that evidence use the
+column fallback.
+
+For gVCFs, the wheel separates reference blocks from calls. The reader
+recovers the source records at block starts, including GT, REF, quality and
+depth. Both engines score called starts, including per-base records.
+Block interiors and no-calls remain unscored. A second scan is needed only
+for block inputs because the block table omits several source fields.
 For an external frame stripped of metadata and block markers, pass `genotype_input_mode="all_sites"`.
 
 ## genotype_input_mode semantics
@@ -67,7 +83,7 @@ For an external frame stripped of metadata and block markers, pass `genotype_inp
 | mode | absent scoring locus means | join |
 |---|---|---|
 | `VARIANT_ONLY` (default for plain VCFs) | sample is hom-ref there (callability assumed) | LEFT (scoring-driven) |
-| `ALL_SITES` (gVCF / `<NON_REF>` / `RefCall`) | unavailable — stays missing | INNER (genotype-driven) |
+| `ALL_SITES` (gVCF or legacy block evidence) | unavailable — stays missing | INNER (genotype-driven) |
 | `PLINK_PRESENT_ONLY` | only present variants scored (PLINK parity) | INNER |
 
 Note: a normalized **array auto-infers `VARIANT_ONLY`** (no `NON_REF`/`RefCall`
@@ -163,7 +179,7 @@ Type: `RestorationScope = bool | Chip | Path | pl.DataFrame` (`Chip` is a `StrEn
 
 Policy: **WGS → `True`; unknown → `False`; chip → `Chip`.** Default is still
 `False` until the caller opts in — a `.vcf` is not proof of genome-wide WGS,
-and gVCF / `RefCall` never restores. Why, with the intelligence report
+and `ALL_SITES` never restores. Why, with the intelligence report
 gotcha: [reference-restoration.md](reference-restoration.md). Only positions whose
 `reference_allele` was null/empty are filled; existing values always win. Counters
 `variants_ref_resolved_panel` / `variants_ref_resolved_fasta` (subsets of

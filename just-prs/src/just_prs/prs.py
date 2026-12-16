@@ -47,6 +47,7 @@ from just_prs.scoring import (
 )
 from just_prs.vcf import (
     BLOCKS_MARKER,
+    VARIANT_ONLY_MARKER,
     allele_compatible_expr,
     biallelic_dosage_expr,
     biallelic_snv_record_expr,
@@ -547,13 +548,14 @@ def _normalize_genotype_input_mode(mode: str | GenotypeInputMode) -> GenotypeInp
 def _infer_genotype_input_mode(genotypes_lf: pl.LazyFrame) -> GenotypeInputMode:
     """Best-effort mode detection from normalized genotype rows.
 
-    Most uploaded VCFs are variant-only. gVCF/all-sites inputs commonly contain
-    reference blocks (e.g. ``<NON_REF>`` alleles or ``RefCall`` filters), so we
-    detect those conservatively and otherwise default to variant-only semantics.
+    Facet evidence takes precedence. Use symbolic alleles and RefCall only
+    as a fallback for legacy parquets and externally supplied frames.
     """
     cols = genotypes_lf.collect_schema().names()
     if BLOCKS_MARKER in cols:
         return GenotypeInputMode.ALL_SITES
+    if VARIANT_ONLY_MARKER in cols:
+        return GenotypeInputMode.VARIANT_ONLY
     sample_exprs: list[pl.Expr] = []
     if "alt" in cols:
         sample_exprs.append(pl.col("alt").cast(pl.Utf8).str.contains_any(["NON_REF", "<*>"]).any().alias("has_non_ref"))

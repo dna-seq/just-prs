@@ -19,10 +19,10 @@ class VcfFilterConfig(BaseModel):
 
     pass_filters: list[str] | None = Field(
         default=None,
-        description='Keep rows where FILTER is in this list (e.g. ["PASS", "."]). Excludes RefCall / gVCF blocks.',
+        description='Keep rows where FILTER is in this list (e.g. ["PASS", "."]).',
     )
     min_depth: int | None = Field(
-        default=None, description="Keep rows where DP >= this value."
+        default=None, description="Keep rows where FORMAT/DP >= this value when the field is declared."
     )
     min_qual: float | None = Field(
         default=None, description="Keep rows where QUAL >= this value."
@@ -160,7 +160,7 @@ def normalize_vcf(
 
 
 PROVENANCE_PREFIX = "just_prs."
-NORMALIZATION_VERSION = "2"
+NORMALIZATION_VERSION = "3"
 
 
 def normalized_cache_is_current(output: Path, source: Path) -> bool:

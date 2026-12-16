@@ -17,6 +17,7 @@ import urllib.parse
 from collections.abc import Iterable
 from pathlib import Path
 from typing import Any, Literal
+from uuid import uuid4
 
 import polars as pl
 import reflex as rx
@@ -47,6 +48,7 @@ from just_prs.score_direction import (
 from just_prs.scoring import resolve_cache_dir
 from just_prs.trait_search import group_aliases
 from just_prs.trait_summary import (
+    TraitSummaryStats,
     NO_MAPPED_H2,
     detect_trait_outliers,
     format_percentile_with_panel,
@@ -432,12 +434,13 @@ def _reference_audit_grid_frame(catalog: PRSCatalog) -> pl.LazyFrame:
     if issue_df.is_empty():
         return pl.LazyFrame(schema=schema)
 
+    grouped = issue_df.group_by("pgs_id", maintain_order=True).agg(
+        (pl.col("severity") == "WARN").sum().alias("warnings"),
+        (pl.col("severity") == "ERROR").sum().alias("errors"),
+        pl.col("issue").unique().sort(),
+    )
     rows: list[dict[str, object]] = []
-    for pgs_id, group in issue_df.group_by("pgs_id", maintain_order=True):
-        pgs_id_value = pgs_id[0] if isinstance(pgs_id, tuple) else pgs_id
-        warning_count = group.filter(pl.col("severity") == "WARN").height
-        error_count = group.filter(pl.col("severity") == "ERROR").height
-        issue_codes = sorted(set(group["issue"].to_list()))
+    for pgs_id_value, warning_count, error_count, issue_codes in grouped.iter_rows():
         label = "Errors" if error_count > 0 else "Warnings" if warning_count > 0 else "OK"
         rows.append({
             "pgs_id": str(pgs_id_value),
@@ -1919,6 +1922,7 @@ class PRSComputeStateMixin(rx.State, mixin=True):
     _scores_initialized: bool = False
     _compute_scores_lf: pl.LazyFrame | None = None
     _grid_score_ids: list[str] = []
+    _trait_chart_scope: str = ""
     _prs_genotypes_lf: pl.LazyFrame | None = None
 
     @rx.var
@@ -2771,11 +2775,33 @@ class PRSComputeStateMixin(rx.State, mixin=True):
             self.status_message = "Compute PRS results before building a trait summary."  # type: ignore[attr-defined]
             return
         clear_cached_trait_charts()
+        # Reports contain visitor data. A lazy chart lookup must never reuse
+        # another summary's report just because the trait and filters match.
+        self._trait_chart_scope = uuid4().hex
+
+        # Snapshot Reflex proxies once instead of wrapping every field access
+        # again in grouping, ranking, chart markers and publication links.
+        results = [dict(row) for row in self.prs_results]
+        dashboard_ancestry, dashboard_source = self._trait_dashboard_axes()
+        sample_ancestries = self._detected_sample_ancestries()
+        sample_colors = self._sample_color_map()
+        multi = self.is_multi_sample
+        genome_file = (
+            ", ".join(str(s.get("label") or "") for s in self.prs_samples)
+            if multi else _genome_file_label(self.prs_genotypes_path)
+        )
+
+        def summarize(group: list[dict[str, Any]]) -> TraitSummaryStats:
+            return summarize_trait_rows(
+                group,
+                model_scope=self.trait_model_scope,
+                selected_ancestry=dashboard_ancestry,
+                percentile_source=dashboard_source,
+                sample_ancestries=sample_ancestries,
+            )
 
         summary_rows: list[dict[str, Any]] = []
-        for index, rows in enumerate(
-            _group_prs_rows_by_trait(self.prs_results, self.trait_group_by)
-        ):
+        for index, rows in enumerate(_group_prs_rows_by_trait(results, self.trait_group_by)):
             rows.sort(key=lambda r: float(r.get("synthetic_quality") or 0), reverse=True)
 
             trait, reported_traits = _trait_group_display_label(
@@ -2785,8 +2811,6 @@ class PRSComputeStateMixin(rx.State, mixin=True):
             pgs_ids = list(dict.fromkeys(
                 str(row.get("pgs_id", "")) for row in rows if row.get("pgs_id")
             ))
-            dashboard_ancestry, dashboard_source = self._trait_dashboard_axes()
-            sample_ancestries = self._detected_sample_ancestries()
             refreshed_rows = [
                 refresh_row_absolute_risk(
                     row,
@@ -2796,37 +2820,15 @@ class PRSComputeStateMixin(rx.State, mixin=True):
                 )
                 for row in rows
             ]
-            stats = summarize_trait_rows(
-                refreshed_rows,
-                model_scope=self.trait_model_scope,
-                selected_ancestry=dashboard_ancestry,
-                percentile_source=dashboard_source,
-                sample_ancestries=sample_ancestries,
-            )
-            # Multi-sample: aggregate per sample so medians are never mixed
-            # across genomes.  Headline scalars come from the first sample
-            # (CLI convention); per-sample cards and chart markers carry the
-            # comparison.
-            sample_stats: dict[str, Any] = {}
-            sample_colors = self._sample_color_map()
-            if self.is_multi_sample:
-                refreshed_by_sample = {
-                    label: sample_rows
-                    for label, sample_rows in _group_rows_by_sample(refreshed_rows).items()
-                    if label
-                }
-                if len(refreshed_by_sample) > 1:
-                    sample_stats = {
-                        label: summarize_trait_rows(
-                            sample_rows,
-                            model_scope=self.trait_model_scope,
-                            selected_ancestry=dashboard_ancestry,
-                            percentile_source=dashboard_source,
-                            sample_ancestries=sample_ancestries,
-                        )
-                        for label, sample_rows in refreshed_by_sample.items()
-                    }
-                    stats = sample_stats[next(iter(sample_stats))]
+            # In a comparison, the first sample supplies the headline.
+            # A pooled summary would just be discarded.
+            sample_stats: dict[str, TraitSummaryStats] = {}
+            if multi:
+                by_sample = _group_rows_by_sample(refreshed_rows)
+                by_sample.pop("", None)
+                if len(by_sample) > 1:
+                    sample_stats = {label: summarize(group) for label, group in by_sample.items()}
+            stats = next(iter(sample_stats.values())) if sample_stats else summarize(refreshed_rows)
             confidence_segments = [
                 _trait_segment_card(
                     f"Median (selected) — {stats.scope_label}",
@@ -2862,11 +2864,6 @@ class PRSComputeStateMixin(rx.State, mixin=True):
             heritability = stats.heritability_text
             heritability_detail = stats.heritability_detail
             heritability_metrics = stats.heritability_metrics
-            genome_file = (
-                ", ".join(str(s.get("label") or "") for s in self.prs_samples)
-                if self.is_multi_sample
-                else _genome_file_label(self.prs_genotypes_path)
-            )
             best_quality = str(best_row.get("synthetic_quality_label", "")) or "N/A"
             best_user_pct = stats.user_risk_pct
             pop_avg_pct = stats.pop_avg_pct
@@ -2894,6 +2891,7 @@ class PRSComputeStateMixin(rx.State, mixin=True):
                 # marker shape.
                 for s_index, (s_label, s_stats) in enumerate(sample_stats.items()):
                     s_color = sample_colors.get(s_label, sample_color(s_index))
+                    sample_outliers = set(s_stats.outliers)
                     if s_stats.median_pct is not None:
                         model_items.append({
                             "label": f"{s_label} median",
@@ -2912,16 +2910,17 @@ class PRSComputeStateMixin(rx.State, mixin=True):
                             "value": s_pct,
                             "symbol": (
                                 f"{base_shape}-open"
-                                if s_pgs_id in s_stats.outliers
+                                if s_pgs_id in sample_outliers
                                 else base_shape
                             ),
                             "markerColor": s_color,
                         })
-                        if s_pgs_id in s_stats.outliers:
+                        if s_pgs_id in sample_outliers:
                             model_outlier_labels.append(item_label)
             else:
+                outlier_ids = set(outliers)
                 for pgs_id, pct in sorted(pct_by_id.items(), key=lambda item: item[1], reverse=True):
-                    is_outlier = pgs_id in outliers
+                    is_outlier = pgs_id in outlier_ids
                     quality_label = sq_label_by_id.get(pgs_id, "")
                     base_shape = _quality_marker_shape(quality_label)
                     match_rate_val = float(row_by_id.get(pgs_id, {}).get("match_rate") or 100.0)
@@ -3395,7 +3394,6 @@ class PRSComputeStateMixin(rx.State, mixin=True):
         self.trait_summary_visible = True
         self.status_message = f"Built trait summary for {len(summary_rows)} trait(s)."  # type: ignore[attr-defined]
         self._auto_select_trait_chart()
-        self._warm_remaining_trait_charts()
 
     def _build_prs_results_grid(self) -> None:
         """Convert prs_results into DataGrid rows + column defs."""
@@ -4277,6 +4275,8 @@ class PRSComputeStateMixin(rx.State, mixin=True):
             yield type(self).load_traits()
         elif action == "preselect":
             yield type(self).filter_and_select_scores_by_query(query)
+        elif action == "select":
+            yield type(self).select_scores_by_query(query)
         else:
             yield type(self).load_compute_scores()
 
@@ -4418,6 +4418,9 @@ class PRSComputeStateMixin(rx.State, mixin=True):
         if not term:
             self.deselect_all_scores()
             return
+        if _needs_selector_warmup(_catalog, self.genome_build, self.include_harmonized):
+            # Reflex accepts a returned event from non-generator handlers.
+            return type(self).prepare_prs_selectors("select", term)  # type: ignore[return-value]
         frame = compute_scores_grid_frame(_catalog, self.genome_build, self.include_harmonized, term)
         self.selected_pgs_ids = sorted(set(frame["pgs_id"]))
         self._sync_loaded_grid_selection(self.selected_pgs_ids)
@@ -4851,7 +4854,7 @@ class PRSComputeStateMixin(rx.State, mixin=True):
     # ------------------------------------------------------------------
 
     def _trait_chart_cache_key(self, trait: str) -> str:
-        return trait_chart_cache_key(
+        return self._trait_chart_scope + trait_chart_cache_key(
             trait,
             self.trait_model_scope,
             self.trait_dashboard_population,
@@ -5140,15 +5143,6 @@ class PRSComputeStateMixin(rx.State, mixin=True):
         payload = self._cached_trait_chart_payload(trait_display)
         self._apply_trait_chart_payload(payload)
         return payload["spec"]
-
-    def _warm_remaining_trait_charts(self) -> None:
-        """Pre-render every computed trait so the next row click is a cache hit."""
-        current = _concise_trait_label(self.selected_result_id)
-        for row in self.trait_summary_rows:
-            trait = str(row.get("trait") or "")
-            if not trait or _concise_trait_label(trait) == current:
-                continue
-            self._cached_trait_chart_payload(trait)
 
     @staticmethod
     def _generate_default_spec() -> dict:

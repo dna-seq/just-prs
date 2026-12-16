@@ -86,6 +86,11 @@ def _write_alias_risk_fixture(tmp_path: Path) -> Path:
     """Catalog cache where risk metadata needs a runtime MONDO -> EFO alias."""
     metadata_dir = tmp_path / "metadata"
     metadata_dir.mkdir(parents=True)
+    # Complete the local catalog so loading it never tries to rebuild this
+    # unrelated optional sheet from FTP during the offline risk tests.
+    pl.DataFrame(schema={
+        "pgs_id": pl.String, "dev_ancestry_broad": pl.String, "dev_ancestry_distribution": pl.String,
+    }).write_parquet(metadata_dir / "score_development_ancestry.parquet")
 
     pl.DataFrame({
         "pgs_id": ["PGS_TEST"],

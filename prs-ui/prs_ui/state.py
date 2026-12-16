@@ -36,6 +36,7 @@ from just_prs.viz import (
     SUPERPOP_LABELS,
 )
 
+from prs_ui import mixin
 from prs_ui.curation_browser import (
     CURATION_STATUSES,
     CURATION_VIEWS,
@@ -53,7 +54,6 @@ from prs_ui.mixin import (
     SHEET_LABELS,
     SHEET_NAMES,
     SUPERPOPULATION_LABELS,
-    _catalog,
     loaded_grid_selection_model,
     merge_loaded_grid_selection,
     sample_color,
@@ -419,11 +419,11 @@ class GenomicGridState(LazyFrameGridMixin, AppState):
         """
         try:
             genotypes_lf = pl.scan_parquet(parquet_path)
-            inference = _catalog.infer_ancestry(
+            inference = mixin._catalog.infer_ancestry(
                 genotypes_lf=genotypes_lf,
                 sample_build=build or "GRCh38",
             )
-            fine = _catalog.infer_ancestry(
+            fine = mixin._catalog.infer_ancestry(
                 genotypes_lf=genotypes_lf,
                 sample_build=build or "GRCh38",
                 resolution="population",
@@ -770,7 +770,7 @@ class TraitBrowserState(PRSComputeStateMixin, LazyFrameGridMixin, AppState):
     def _build_trait_df(self) -> pl.DataFrame:
         """Keep only the visitor's visible trait selection mapping on state."""
         frame = trait_group_frame(
-            _catalog, self.genome_build, self.include_harmonized, self.trait_group_by, self.trait_query,
+            mixin._catalog, self.genome_build, self.include_harmonized, self.trait_group_by, self.trait_query,
         )
         self._trait_to_pgs = {
             trait: ids.split(", ") for trait, ids in frame.select("trait", "pgs_ids").iter_rows()
@@ -794,7 +794,7 @@ class TraitBrowserState(PRSComputeStateMixin, LazyFrameGridMixin, AppState):
         """Load trait-grouped data into the grid."""
         self.status_message = "Loading traits..."  # type: ignore[attr-defined]
         yield
-        if _needs_selector_warmup(_catalog, self.genome_build, self.include_harmonized):
+        if _needs_selector_warmup(mixin._catalog, self.genome_build, self.include_harmonized):
             yield type(self).prepare_prs_selectors("traits")
             return
         trait_df = self._build_trait_df()
@@ -1013,7 +1013,7 @@ class CurationGridState(LazyFrameGridMixin, AppState):
                 self.curation_message = "Curation files did not compile."
                 return
         else:
-            published = published_curation_browser(_catalog)
+            published = published_curation_browser(mixin._catalog)
             if published is None:
                 self.curation_loading = False
                 self.curation_error = (

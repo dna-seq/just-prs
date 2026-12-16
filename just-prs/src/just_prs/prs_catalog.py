@@ -15,7 +15,7 @@ from collections.abc import Callable
 from functools import wraps
 from pathlib import Path
 from threading import RLock
-from typing import Concatenate, cast
+from typing import Any, Concatenate, cast
 
 import polars as pl
 from eliot import log_message, start_action
@@ -49,10 +49,11 @@ from just_prs.models import (
     PRSResult,
 )
 from just_prs.ontology import (
-    enrich_with_requested_trait_aliases,
+    TraitMetadataIndex,
+    add_icd_aliases,
     enrich_with_trait_aliases,
-    ensure_ontology_alias_columns,
-    expand_trait_ids_from_alias_columns,
+    icd10_to_efo_map,
+    requested_icd_aliases,
     normalize_trait_id,
 )
 from just_prs.prs import (
@@ -235,6 +236,9 @@ class PRSCatalog:
 
     def _invalidate_derived(self) -> None:
         """Called under the writer lock. Readers can finish on the previous snapshot."""
+        # A parquet scan can retain the old footer after a file is replaced.
+        self._prevalence_lf = None
+        self._heritability_lf = None
         self._derived = {}
 
     def warm_ui_caches(
@@ -248,6 +252,16 @@ class PRSCatalog:
         for build in genome_builds:
             for harmonized in include_harmonized:
                 self.scores(build, harmonized)
+
+        # A selector-only deployment need not download risk metadata. If a
+        # dashboard already has the tables, prepare its indexes in this worker.
+        if (self.metadata_dir / "trait_prevalence.parquet").is_file():
+            self._cached(("risk_traits",), self._build_risk_traits)
+            self._cached(("risk_effects",), self._risk_effects)
+            self._cached(("risk_publications",), self._risk_publications)
+            for name in ("prevalence", "heritability"):
+                if (self.metadata_dir / f"trait_{name}.parquet").is_file():
+                    self._risk_table(name)
 
     @property
     def cache_dir(self) -> Path:
@@ -878,8 +892,6 @@ class PRSCatalog:
         self._curation_checked_at = None
         self._quality_lf = None
         self._dev_ancestry_lf = None
-        self._prevalence_lf = None
-        self._heritability_lf = None
         self._invalidate_derived()
         for p in self.metadata_dir.glob("*.parquet"):
             p.unlink()
@@ -972,13 +984,23 @@ class PRSCatalog:
             lf = lf.filter(pl.col("pgs_id").eq(pgs_id))
         return lf
 
+    def _best_performance_frame(self) -> pl.DataFrame:
+        return self._cached(("best_performance",), lambda: self._ensure_best_performance().collect())
+
+    def _publications_frame(self) -> pl.DataFrame | None:
+        def load() -> pl.DataFrame | None:
+            self._load_all()
+            return None if self._publications_lf is None else self._publications_lf.collect()
+
+        return self._cached(("publications",), load)
+
     def best_performance(self, pgs_id: str | None = None) -> pl.LazyFrame:
         """Return best performance metric per PGS ID (largest sample, European-preferred).
 
         Args:
             pgs_id: If provided, filter to the best metric for this specific PGS ID.
         """
-        lf = self._ensure_best_performance()
+        lf = self._best_performance_frame().lazy()
         if pgs_id is not None:
             lf = lf.filter(pl.col("pgs_id").eq(pgs_id))
         return lf
@@ -996,10 +1018,10 @@ class PRSCatalog:
             Cleaned LazyFrame with columns: pgp_id, pmid, doi, title, authors,
             journal, date_publication. None if publications data unavailable.
         """
-        self._load_all()
-        if self._publications_lf is None:
+        frame = self._publications_frame()
+        if frame is None:
             return None
-        lf = self._publications_lf
+        lf = frame.lazy()
         if pgp_id is not None:
             lf = lf.filter(pl.col("pgp_id").eq(pgp_id))
         return lf
@@ -2212,87 +2234,124 @@ class PRSCatalog:
         Returns:
             List of dicts, one per matching heritability estimate.
         """
-        h2_df, expanded_ids = self._risk_metadata_with_aliases(
-            self.heritability_table(),
-            efo_ids,
-            self.metadata_dir / "trait_heritability.parquet",
+        table, expanded = self._risk_metadata_with_aliases("heritability", efo_ids)
+        return [
+            dict(row) for row in table.rows(expanded)
+            if ancestry is None or row.get("ancestry") == ancestry
+        ]
+
+    def _risk_table(self, name: str) -> TraitMetadataIndex:
+        load = self.prevalence_table if name == "prevalence" else self.heritability_table
+        return self._cached(("risk", name), lambda: TraitMetadataIndex(load().collect()))
+
+    def _publish_aliases(
+        self, name: str, table: TraitMetadataIndex, enriched: pl.DataFrame,
+    ) -> None:
+        """Publish a new snapshot only when aliases actually added rows (under the build lock)."""
+        if enriched.height <= table.frame.height:
+            return
+        path = self.metadata_dir / f"trait_{name}.parquet"
+        _atomic_write_parquet(enriched, path)
+        if name == "heritability":
+            self._heritability_lf = pl.scan_parquet(path)
+        else:
+            self._prevalence_lf = pl.scan_parquet(path)
+        self._derived[("risk", name)] = TraitMetadataIndex(enriched)
+
+    def _build_risk_aliases(self, name: str) -> None:
+        table = self._risk_table(name)
+        if table.frame.height:
+            enriched = enrich_with_trait_aliases(
+                table.frame, cache_dir=self.raw_metadata_dir / "ontology_xrefs", allow_network=False,
+            )
+            self._publish_aliases(name, table, enriched)
+
+    def _icd_mapping(self) -> dict[str, str]:
+        from just_prs.heritability import download_efo_ukb_mappings
+
+        path = self.raw_metadata_dir / "heritability" / "efo_ukb_mappings.parquet"
+        return icd10_to_efo_map(download_efo_ukb_mappings(path, overwrite=False))
+
+    def _resolve_icd_alias(self, name: str, trait_id: str) -> None:
+        table = self._risk_table(name)
+        aliases = requested_icd_aliases(
+            [trait_id], table.efo_ids, self._cached(("icd_mapping",), self._icd_mapping),
+            self.raw_metadata_dir / "ontology_xrefs", allow_network=True,
         )
-        if h2_df.height == 0:
-            return []
-
-        filtered = h2_df.lazy().filter(pl.col("efo_id").is_in(expanded_ids))
-        if ancestry is not None:
-            filtered = filtered.filter(pl.col("ancestry").eq(ancestry))
-
-        rows = filtered.collect()
-        if rows.height == 0:
-            return []
-
-        return rows.to_dicts()
+        if aliases:
+            self._publish_aliases(name, table, add_icd_aliases(table.frame, aliases))
 
     def _risk_metadata_with_aliases(
-        self,
-        lf: pl.LazyFrame,
-        trait_ids: list[str],
-        local_path: Path,
-    ) -> tuple[pl.DataFrame, list[str]]:
-        """Return risk metadata with ontology aliases and expanded requested IDs."""
-        requested = [
-            normalized
-            for trait_id in trait_ids
-            if (normalized := normalize_trait_id(trait_id)) is not None
-        ]
-        if not requested:
-            return pl.DataFrame(), []
+        self, name: str, trait_ids: list[str],
+    ) -> tuple[TraitMetadataIndex, list[str]]:
+        """Try direct matches, then local EFO aliases once, then ICD once per unresolved ID."""
+        requested = [value for raw in trait_ids if (value := normalize_trait_id(raw)) is not None]
+        table = self._risk_table(name)
+        expanded = table.expand(requested)
+        non_efo = [value for value in requested if not value.startswith("EFO_")]
+        if not non_efo or not table.frame.height or set(expanded) != set(requested):
+            return table, expanded
 
-        df = ensure_ontology_alias_columns(lf.collect())
-        expanded = expand_trait_ids_from_alias_columns(requested, df)
-        has_non_efo_request = any(not trait_id.startswith("EFO_") for trait_id in requested)
-        needs_runtime_aliases = has_non_efo_request and set(expanded) == set(requested)
+        # Remember misses as well as additions. A successful enrichment
+        # publishes a new index, so only repeat expansion if it changed.
+        self._cached(("risk_aliases", name), lambda: self._build_risk_aliases(name))
+        current = self._risk_table(name)
+        if current is not table:
+            expanded = current.expand(requested)
+            if set(expanded) != set(requested):
+                return current, expanded
+        for trait_id in non_efo:
+            self._cached(("icd_alias", name, trait_id), lambda: self._resolve_icd_alias(name, trait_id))
+        latest = self._risk_table(name)
+        return latest, expanded if latest is current else latest.expand(requested)
 
-        if needs_runtime_aliases and df.height > 0:
-            enriched = enrich_with_trait_aliases(
-                df,
-                cache_dir=self.raw_metadata_dir / "ontology_xrefs",
-                allow_network=False,
-            )
-            if enriched.height > df.height:
-                # Atomic: concurrent readers (other processes sharing the cache) must never
-                # see a half-written parquet ("File out of specification").
-                _atomic_write_parquet(enriched, local_path)
-                if local_path.name == "trait_heritability.parquet":
-                    self._heritability_lf = pl.scan_parquet(local_path)
-                elif local_path.name == "trait_prevalence.parquet":
-                    self._prevalence_lf = pl.scan_parquet(local_path)
-                df = enriched
-                expanded = expand_trait_ids_from_alias_columns(requested, df)
+    def _build_risk_traits(self) -> dict[str, str | None]:
+        # Risk needs only the raw score-to-trait link, including quarantined
+        # scores. Do not load development ancestry or curation per result.
+        return dict(self._ensure_scores().select("pgs_id", "trait_efo_id").collect().iter_rows())
 
-        needs_icd_fallback = has_non_efo_request and set(expanded) == set(requested)
-        if needs_icd_fallback and df.height > 0:
-            from just_prs.heritability import download_efo_ukb_mappings
+    def _risk_trait_ids(self, pgs_id: str) -> list[str]:
+        traits = self._cached(("risk_traits",), self._build_risk_traits)
+        raw = traits.get(pgs_id.upper())
+        return [] if raw is None else [item.strip() for item in str(raw).split(",")]
 
-            mapping_path = self.raw_metadata_dir / "heritability" / "efo_ukb_mappings.parquet"
-            mappings_df = download_efo_ukb_mappings(mapping_path, overwrite=False)
-            requested_df = pl.DataFrame({"trait_efo_id": requested})
-            enriched = enrich_with_requested_trait_aliases(
-                df,
-                requested_traits_df=requested_df,
-                efo_mappings_df=mappings_df,
-                cache_dir=self.raw_metadata_dir / "ontology_xrefs",
-                allow_network=True,
-            )
-            if enriched.height > df.height:
-                # Atomic: concurrent readers (other processes sharing the cache) must never
-                # see a half-written parquet ("File out of specification").
-                _atomic_write_parquet(enriched, local_path)
-                if local_path.name == "trait_heritability.parquet":
-                    self._heritability_lf = pl.scan_parquet(local_path)
-                elif local_path.name == "trait_prevalence.parquet":
-                    self._prevalence_lf = pl.scan_parquet(local_path)
-                df = enriched
-                expanded = expand_trait_ids_from_alias_columns(requested, df)
+    def _risk_effects(self) -> dict[str, dict[str, Any]]:
+        return self._best_performance_frame().rows_by_key("pgs_id", named=True, unique=True)
 
-        return df, expanded
+    def _risk_publications(self) -> dict[str, dict[str, Any]]:
+        pubs = self._publications_frame()
+        return {} if pubs is None else pubs.rows_by_key("pgp_id", named=True, unique=True)
+
+    def _risk_effect(self, pgs_id: str) -> tuple[float | None, float | None, str | None]:
+        best = self._cached(("risk_effects",), self._risk_effects).get(pgs_id, {})
+        odds = best.get("or_estimate")
+        auroc = best.get("auroc_estimate")
+        pgp_id = best.get("pgp_id")
+        citation = None
+        if pgp_id is not None:
+            pub = self._cached(("risk_publications",), self._risk_publications).get(pgp_id)
+            if pub is not None:
+                authors = pub.get("authors")
+                parts = [str(authors).split(",")[0].strip() if authors else ""]
+                if pub.get("journal"):
+                    parts.append(str(pub["journal"]))
+                if pub.get("pmid") is not None:
+                    parts.append(f"PMID: {pub['pmid']}")
+                citation = ", ".join(part for part in parts if part)
+        return (
+            float(odds) if odds is not None else None,
+            float(auroc) if auroc is not None else None,
+            citation,
+        )
+
+    @staticmethod
+    def _prevalence_rows(
+        table: TraitMetadataIndex, ids: list[str], sex: str | None,
+    ) -> list[dict[str, Any]]:
+        rows = table.rows(ids)
+        if sex is None:
+            return rows
+        return [row for row in rows if row.get("sex") in (sex, None)] or rows
 
     def absolute_risk_bundle(
         self,
@@ -2324,50 +2383,27 @@ class PRSCatalog:
         from just_prs.absolute_risk import estimate_all_absolute_risks
         from just_prs.trait_summary import prefer_prevalence_row, sort_by_selected_ancestry
 
-        score_info = self.score_info_row(pgs_id)
-        if score_info is None:
-            return AbsoluteRiskBundle()
-
-        efo_ids_raw = score_info.get("trait_efo_id")
-        if efo_ids_raw is None:
-            return AbsoluteRiskBundle()
-
-        efo_ids = [e.strip() for e in str(efo_ids_raw).split(",")]
+        efo_ids = self._risk_trait_ids(pgs_id)
         if not efo_ids:
             return AbsoluteRiskBundle()
 
-        prev_df, expanded_efo_ids = self._risk_metadata_with_aliases(
-            self.prevalence_table(),
-            efo_ids,
-            self.metadata_dir / "trait_prevalence.parquet",
-        )
-        if prev_df.height == 0:
+        prev, expanded_efo_ids = self._risk_metadata_with_aliases("prevalence", efo_ids)
+        if not prev.frame.height or not expanded_efo_ids:
             return AbsoluteRiskBundle(
                 heritability_status="table_unavailable",
                 heritability_detail="Risk metadata tables are unavailable or empty.",
                 heritability_trait_ids=efo_ids,
             )
 
-        prev_lf = prev_df.lazy()
-        prev_filter = prev_lf.filter(pl.col("efo_id").is_in(expanded_efo_ids))
-        if sex is not None:
-            sex_filtered = prev_filter.filter(
-                pl.col("sex").eq(sex) | pl.col("sex").is_null()
-            )
-            prev_rows = sex_filtered.collect()
-            if prev_rows.height == 0:
-                prev_rows = prev_filter.collect()
-        else:
-            prev_rows = prev_filter.collect()
-
-        if prev_rows.height == 0:
+        prev_rows = self._prevalence_rows(prev, expanded_efo_ids, sex)
+        if not prev_rows:
             return AbsoluteRiskBundle(
                 heritability_status="not_checked",
                 heritability_detail="No prevalence metadata matched this trait, so absolute risk could not be estimated.",
                 heritability_trait_ids=expanded_efo_ids,
             )
 
-        prev_row = prefer_prevalence_row(prev_rows.to_dicts(), selected_ancestry) or prev_rows.row(0, named=True)
+        prev_row = prefer_prevalence_row(prev_rows, selected_ancestry) or prev_rows[0]
         prevalence = prev_row.get("prevalence")
         if prevalence is None or prevalence <= 0 or prevalence >= 1.0:
             return AbsoluteRiskBundle()
@@ -2376,57 +2412,19 @@ class PRSCatalog:
         prevalence_type = prev_row.get("prevalence_type", "lifetime")
         prev_confidence = prev_row.get("confidence", "moderate")
 
-        best_df = self.best_performance(pgs_id=pgs_id).collect()
-        or_estimate: float | None = None
-        auroc_estimate: float | None = None
-        effect_citation: str | None = None
+        or_estimate, auroc_estimate, effect_citation = self._risk_effect(pgs_id)
 
-        if best_df.height > 0:
-            best_row = best_df.row(0, named=True)
-            or_val = best_row.get("or_estimate")
-            if or_val is not None:
-                or_estimate = float(or_val)
-            auroc_val = best_row.get("auroc_estimate")
-            if auroc_val is not None:
-                auroc_estimate = float(auroc_val)
-
-            pgp_id = best_row.get("pgp_id")
-            if pgp_id is not None:
-                pub_lf = self.publications(pgp_id=pgp_id)
-                if pub_lf is not None:
-                    pub_rows = pub_lf.collect()
-                    if pub_rows.height > 0:
-                        pub = pub_rows.row(0, named=True)
-                        authors = pub.get("authors", "")
-                        journal = pub.get("journal", "")
-                        pmid = pub.get("pmid")
-                        first_author = str(authors).split(",")[0].strip() if authors else ""
-                        parts = [first_author]
-                        if journal:
-                            parts.append(str(journal))
-                        if pmid is not None:
-                            parts.append(f"PMID: {pmid}")
-                        effect_citation = ", ".join(p for p in parts if p)
-
-        h2_df, expanded_h2_ids = self._risk_metadata_with_aliases(
-            self.heritability_table(),
-            efo_ids,
-            self.metadata_dir / "trait_heritability.parquet",
-        )
-        if h2_df.height > 0:
-            h2_matches = h2_df.filter(pl.col("efo_id").is_in(expanded_h2_ids))
-            dedupe_cols = [
-                col
-                for col in ("canonical_efo_id", "source", "ancestry", "method", "h2_liability")
-                if col in h2_matches.columns
-            ]
-            if dedupe_cols:
-                h2_matches = h2_matches.unique(subset=dedupe_cols, maintain_order=True)
-            h2_rows = h2_matches.to_dicts()
-        else:
-            h2_rows = []
+        h2, expanded_h2_ids = self._risk_metadata_with_aliases("heritability", efo_ids)
+        # Preserve the first row for each estimate even when both an alias
+        # and its canonical ID match.
+        dedupe = ("canonical_efo_id", "source", "ancestry", "method", "h2_liability")
+        seen: set[tuple[object, ...]] = set()
         h2_estimates: list[dict] = []
-        for h2_row in h2_rows:
+        for h2_row in h2.rows(expanded_h2_ids):
+            key = tuple(h2_row.get(column) for column in dedupe)
+            if key in seen:
+                continue
+            seen.add(key)
             h2_lia = h2_row.get("h2_liability")
             if h2_lia is not None and h2_lia > 0:
                 h2_estimates.append({
@@ -2442,7 +2440,7 @@ class PRSCatalog:
             label_key="ancestry",
         )
 
-        if h2_df.height == 0:
+        if not h2.frame.height:
             heritability_status = "table_unavailable"
             heritability_detail = "Heritability metadata is unavailable, so no h²-liability method could be computed."
         elif h2_estimates:
@@ -2499,34 +2497,15 @@ class PRSCatalog:
         """
         from just_prs.absolute_risk import estimate_absolute_risk
 
-        score_info = self.score_info_row(pgs_id)
-        if score_info is None:
-            return None
-
-        efo_ids_raw = score_info.get("trait_efo_id")
-        if efo_ids_raw is None:
-            return None
-
-        efo_ids = [e.strip() for e in str(efo_ids_raw).split(",")]
+        efo_ids = self._risk_trait_ids(pgs_id)
         if not efo_ids:
             return None
 
-        prev_lf = self.prevalence_table()
-        prev_filter = prev_lf.filter(pl.col("efo_id").is_in(efo_ids))
-        if sex is not None:
-            sex_filtered = prev_filter.filter(
-                pl.col("sex").eq(sex) | pl.col("sex").is_null()
-            )
-            prev_rows = sex_filtered.collect()
-            if prev_rows.height == 0:
-                prev_rows = prev_filter.collect()
-        else:
-            prev_rows = prev_filter.collect()
-
-        if prev_rows.height == 0:
+        # The single-estimate API historically uses exact IDs and the first match.
+        prev_rows = self._prevalence_rows(self._risk_table("prevalence"), efo_ids, sex)
+        if not prev_rows:
             return None
-
-        prev_row = prev_rows.row(0, named=True)
+        prev_row = prev_rows[0]
         prevalence = prev_row.get("prevalence")
         if prevalence is None or prevalence <= 0 or prevalence >= 1.0:
             return None
@@ -2535,38 +2514,7 @@ class PRSCatalog:
         prevalence_type = prev_row.get("prevalence_type", "lifetime")
         confidence = prev_row.get("confidence", "moderate")
 
-        best_df = self.best_performance(pgs_id=pgs_id).collect()
-        or_estimate: float | None = None
-        auroc_estimate: float | None = None
-        effect_citation: str | None = None
-
-        if best_df.height > 0:
-            best_row = best_df.row(0, named=True)
-            or_val = best_row.get("or_estimate")
-            if or_val is not None:
-                or_estimate = float(or_val)
-            auroc_val = best_row.get("auroc_estimate")
-            if auroc_val is not None:
-                auroc_estimate = float(auroc_val)
-
-            pgp_id = best_row.get("pgp_id")
-            if pgp_id is not None:
-                pub_lf = self.publications(pgp_id=pgp_id)
-                if pub_lf is not None:
-                    pub_rows = pub_lf.collect()
-                    if pub_rows.height > 0:
-                        pub = pub_rows.row(0, named=True)
-                        authors = pub.get("authors", "")
-                        title = pub.get("title", "")
-                        journal = pub.get("journal", "")
-                        pmid = pub.get("pmid")
-                        first_author = str(authors).split(",")[0].strip() if authors else ""
-                        parts = [first_author]
-                        if journal:
-                            parts.append(str(journal))
-                        if pmid is not None:
-                            parts.append(f"PMID: {pmid}")
-                        effect_citation = ", ".join(p for p in parts if p)
+        or_estimate, auroc_estimate, effect_citation = self._risk_effect(pgs_id)
 
         caveats: list[str] = []
         if prevalence_source in ("gwas_catalog_cohort", "pgs_eval_cohort"):

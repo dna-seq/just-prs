@@ -10,6 +10,7 @@ import json
 import logging
 import re
 from pathlib import Path
+from tempfile import NamedTemporaryFile
 from typing import Any
 from urllib.parse import quote
 
@@ -102,7 +103,7 @@ def trait_iri(value: str) -> str | None:
     return None
 
 
-def query_ols_trait_xrefs(trait_id: str) -> dict[str, Any]:
+def query_ols_trait_xrefs(trait_id: str, *, timeout: float = 10.0) -> dict[str, Any]:
     """Query OLS4 by IRI and return labels, ontology aliases, and ICD10 xrefs."""
     import httpx
 
@@ -125,7 +126,7 @@ def query_ols_trait_xrefs(trait_id: str) -> dict[str, Any]:
 
     url = f"https://www.ebi.ac.uk/ols4/api/terms?iri={quote(iri, safe='')}"
     try:
-        resp = httpx.get(url, follow_redirects=True, timeout=10.0)
+        resp = httpx.get(url, follow_redirects=True, timeout=timeout)
     except httpx.HTTPError as exc:
         logger.debug("OLS4 request failed for %s: %s", normalized, exc)
         return result
@@ -360,6 +361,27 @@ def enrich_with_requested_trait_aliases(
     return add_icd_aliases(base, aliases, id_col)
 
 
+def cached_trait_xrefs(
+    trait_id: str, cache_dir: Path | None, *, allow_network: bool, timeout: float = 10.0,
+) -> dict[str, Any] | None:
+    """Read a complete hit or miss. Concurrent readers never see a partial JSON file."""
+    path = _ols_cache_file(cache_dir, trait_id) if cache_dir is not None else None
+    if path is not None and path.exists():
+        try:
+            return json.loads(path.read_text())
+        except (json.JSONDecodeError, OSError):
+            logger.warning("Ignoring unreadable ontology xref cache file: %s", path)
+    if not allow_network:
+        return None
+    answer = query_ols_trait_xrefs(trait_id, timeout=timeout)
+    if path is not None:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with NamedTemporaryFile(dir=path.parent, mode="w", delete=False) as tmp:
+            json.dump(answer, tmp, indent=2)
+        Path(tmp.name).replace(path)
+    return answer
+
+
 def requested_icd_aliases(
     raw_ids: list[str],
     available_efo_ids: set[str],
@@ -374,20 +396,7 @@ def requested_icd_aliases(
     for trait_id in raw_ids:
         if trait_id.startswith("EFO_"):
             continue
-        cache_file = _ols_cache_file(cache_dir, trait_id) if cache_dir is not None else None
-        cached: dict[str, Any] | None = None
-        if cache_file is not None and cache_file.exists():
-            try:
-                cached = json.loads(cache_file.read_text())
-            except json.JSONDecodeError:
-                logger.warning("Ignoring corrupt ontology xref cache file: %s", cache_file)
-                cache_file.unlink(missing_ok=True)
-        xrefs = cached
-        if xrefs is None and allow_network:
-            xrefs = query_ols_trait_xrefs(trait_id)
-            if cache_file is not None:
-                cache_file.parent.mkdir(parents=True, exist_ok=True)
-                cache_file.write_text(json.dumps(xrefs, indent=2))
+        xrefs = cached_trait_xrefs(trait_id, cache_dir, allow_network=allow_network)
         if not xrefs:
             continue
         for code in xrefs.get("icd10_codes", []):

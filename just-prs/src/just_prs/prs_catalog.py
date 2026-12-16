@@ -57,10 +57,12 @@ from just_prs.models import (
 from just_prs.ontology import (
     TraitMetadataIndex,
     add_icd_aliases,
+    cached_trait_xrefs,
     enrich_with_trait_aliases,
     icd10_to_efo_map,
     requested_icd_aliases,
     normalize_trait_id,
+    trait_iri,
 )
 from just_prs.prs import (
     ReferenceUniverse,
@@ -187,6 +189,7 @@ _UI_GRIDS = {"ui_scores", "ui_traits", "ui_ready"}
 _SELECTORS = _UI_GRIDS | {"scores", "search_terms", "search_text"}
 _CLEANED = _SELECTORS | {
     "metadata", "best_performance", "publications", "risk_traits", "risk_effects", "risk_publications",
+    "local_risk", "alias_warmup",
 }
 
 
@@ -258,9 +261,10 @@ class PRSCatalog:
         Downloads use separate keys from local projections. A page can always read
         the previous snapshot while a refresh is in flight.
         """
-        cache = self._derived
-        if key in cache:
-            return cast(T, cache[key])
+        try:
+            return cast(T, self._derived[key])
+        except KeyError:
+            pass
         with self._cache_lock:
             if key in self._derived:
                 return cast(T, self._derived[key])
@@ -348,7 +352,8 @@ class PRSCatalog:
             self._cached(("risk_publications",), self._risk_publications)
             for name in ("prevalence", "heritability"):
                 if (self.metadata_dir / f"trait_{name}.parquet").is_file():
-                    self._risk_table(name)
+                    self._risk_table(name, allow_network=False)
+                    self._cached(("risk_aliases", name), lambda: self._build_risk_aliases(name))
 
     @property
     def cache_dir(self) -> Path:
@@ -583,6 +588,8 @@ class PRSCatalog:
         directory = self.curation_dir
         try:
             if not force and not self._curation_pull_due(directory):
+                # A process may start near the end of a cached copy's lifetime.
+                self._curation_checked_at = (directory / _CURATION_PULL_STAMP).stat().st_mtime
                 return
             directory.mkdir(parents=True, exist_ok=True)
             with start_action(action_type="prs_catalog:refresh_curation", directory=str(directory), force=force):
@@ -967,7 +974,11 @@ class PRSCatalog:
         local = self.percentiles_dir / distributions_by_sex_filename(panel)
         if needs_pull(local):
             try:
-                pulled = pull_reference_distributions_by_sex(self.percentiles_dir, panel=panel)
+                pulled = self._cached(
+                    ("pull_by_sex", panel),
+                    lambda: pull_reference_distributions_by_sex(self.percentiles_dir, panel=panel),
+                    retain=False,
+                )
             except (HfHubHTTPError, LocalEntryNotFoundError, OSError) as exc:
                 # The legacy curves still answer; the caller falls back to them.
                 log_message(message_type="prs_catalog:by_sex_pull_failed", panel=panel, error=str(exc))
@@ -998,7 +1009,12 @@ class PRSCatalog:
         with start_action(action_type="prs_catalog:refresh_reference_distributions", panel=panel):
             with TemporaryDirectory(dir=directory) as tmp:
                 staging = Path(tmp)
-                if pull_reference_distributions(staging, panel=panel) is None:
+                try:
+                    pulled = pull_reference_distributions(staging, panel=panel)
+                except Exception as exc:
+                    log_message(message_type="prs_catalog:reference_pull_failed", panel=panel, error=str(exc))
+                    return None
+                if pulled is None:
                     return None
                 changes = _changed_files(staging, directory)
                 affected = set()
@@ -2272,83 +2288,189 @@ class PRSCatalog:
             if ancestry is None or row.get("ancestry") == ancestry
         ]
 
-    def _risk_table(self, name: str) -> TraitMetadataIndex:
-        load = self.prevalence_table if name == "prevalence" else self.heritability_table
-        def build() -> TraitMetadataIndex:
-            path = self.metadata_dir / f"trait_{name}.parquet"
-            self._track_local_file(path)
-            return TraitMetadataIndex(load().collect())
-
-        return self._cached(("risk", name), build)
-
-    def _publish_aliases(
-        self, name: str, table: TraitMetadataIndex, enriched: pl.DataFrame,
-    ) -> None:
-        """Publish a new snapshot only when aliases actually added rows (under the build lock)."""
-        if enriched.height <= table.frame.height:
-            return
+    def _risk_table(self, name: str, *, allow_network: bool = True) -> TraitMetadataIndex:
+        key = ("risk", name)
+        cached = self._derived.get(key)
+        if cached is not None:
+            return cast(TraitMetadataIndex, cached)
         path = self.metadata_dir / f"trait_{name}.parquet"
-        _atomic_write_parquet(enriched, path)
-        if name == "heritability":
-            self._heritability_lf = pl.scan_parquet(path)
-        else:
-            self._prevalence_lf = pl.scan_parquet(path)
-        self._derived[("risk", name)] = TraitMetadataIndex(enriched)
+        if not path.is_file():
+            if not allow_network:
+                # Never publish a temporary miss as the live library's table.
+                return self._cached(("empty_risk",), lambda: TraitMetadataIndex(
+                    pl.DataFrame(schema={"efo_id": pl.String})
+                ))
+            load = self.prevalence_table if name == "prevalence" else self.heritability_table
+            self._cached(("pull_risk", name), load, retain=False)
+
+        def build() -> TraitMetadataIndex:
+            self._track_local_file(path)
+            if path.is_file():
+                return TraitMetadataIndex(pl.read_parquet(path))
+            return TraitMetadataIndex(pl.DataFrame(schema={"efo_id": pl.String}))
+
+        return self._cached(key, build)
+
+    def _extend_risk_table(self, name: str, enrich: Callable[[pl.DataFrame], pl.DataFrame]) -> None:
+        """Rebase concurrent alias additions on the latest local snapshot."""
+        while True:
+            table = self._risk_table(name, allow_network=False)
+            if not table.frame.height:
+                return
+            enriched = enrich(table.frame)
+            if enriched.height <= table.frame.height:
+                return
+            index = TraitMetadataIndex(enriched)
+            path = self.metadata_dir / f"trait_{name}.parquet"
+            with self._cache_lock:
+                if self._derived.get(("risk", name)) is not table:
+                    continue
+                _atomic_write_parquet(enriched, path)
+                self._track_local_file(path)
+                if name == "heritability":
+                    self._heritability_lf = enriched.lazy()
+                else:
+                    self._prevalence_lf = enriched.lazy()
+                self._derived[("risk", name)] = index
+                return
 
     def _build_risk_aliases(self, name: str) -> None:
-        table = self._risk_table(name)
-        if table.frame.height:
-            enriched = enrich_with_trait_aliases(
-                table.frame, cache_dir=self.raw_metadata_dir / "ontology_xrefs", allow_network=False,
-            )
-            self._publish_aliases(name, table, enriched)
+        self._extend_risk_table(name, lambda frame: enrich_with_trait_aliases(
+            frame, cache_dir=self.raw_metadata_dir / "ontology_xrefs", allow_network=False,
+        ))
 
-    def _icd_mapping(self) -> dict[str, str]:
-        from just_prs.heritability import download_efo_ukb_mappings
-
+    def _icd_mapping(self, *, allow_network: bool, timeout: float = 60.0) -> dict[str, str]:
         path = self.raw_metadata_dir / "heritability" / "efo_ukb_mappings.parquet"
-        return icd10_to_efo_map(download_efo_ukb_mappings(path, overwrite=False))
+        if ("icd_mapping",) not in self._derived and not path.exists():
+            if not allow_network:
+                return {}
+            from just_prs.heritability import download_efo_ukb_mappings
 
-    def _resolve_icd_alias(self, name: str, trait_id: str) -> None:
-        table = self._risk_table(name)
+            self._cached(("pull_mapping",), lambda: download_efo_ukb_mappings(path, timeout=timeout), retain=False)
+        return self._cached(("icd_mapping",), lambda: icd10_to_efo_map(pl.read_parquet(path)))
+
+    def _fetch_xrefs(self, trait_id: str, timeout: float) -> None:
+        # Share the network step across both risk tables and all live callers.
+        def fetch() -> None:
+            cached_trait_xrefs(
+                trait_id, self.raw_metadata_dir / "ontology_xrefs", allow_network=True, timeout=timeout,
+            )
+
+        self._cached(("ols", trait_id), fetch)
+
+    def _resolve_icd_alias(self, name: str, trait_id: str, allow_network: bool) -> None:
+        table = self._risk_table(name, allow_network=False)
+        mapping = self._icd_mapping(allow_network=allow_network)
+        if not mapping or not table.efo_ids:
+            return
+        if allow_network:
+            self._fetch_xrefs(trait_id, 10.0)
         aliases = requested_icd_aliases(
-            [trait_id], table.efo_ids, self._cached(("icd_mapping",), self._icd_mapping),
-            self.raw_metadata_dir / "ontology_xrefs", allow_network=True,
+            [trait_id], table.efo_ids, mapping,
+            self.raw_metadata_dir / "ontology_xrefs", allow_network=False,
         )
         if aliases:
-            self._publish_aliases(name, table, add_icd_aliases(table.frame, aliases))
+            self._extend_risk_table(name, lambda frame: add_icd_aliases(frame, aliases))
+
+    def start_alias_warmup(self) -> Thread | None:
+        """After selector readiness, give missing ontology terms one bounded background pass."""
+        cache = self._derived
+        if ("risk_traits",) not in cache or ("risk", "prevalence") not in cache:
+            return None
+
+        def start() -> Thread:
+            thread = Thread(target=self._warm_missing_aliases, name="prs-ontology", daemon=True)
+            thread.start()
+            return thread
+
+        return self._cached(("alias_warmup",), start)
+
+    def _warm_missing_aliases(self) -> None:
+        """Stop scheduling requests after 15 seconds and limit each request to two seconds."""
+        deadline = time.monotonic() + 15.0
+        checked: set[str] = set()
+        try:
+            mapping = self._icd_mapping(allow_network=True, timeout=2.0)
+            if not mapping:
+                return
+            traits = self._cached(("risk_traits",), self._build_risk_traits)
+            tables = [self._risk_table(name, allow_network=False) for name in ("prevalence", "heritability")]
+            requested = dict.fromkeys(
+                term for raw in traits.values() for part in (raw or "").split(",")
+                if (term := normalize_trait_id(part)) and not term.startswith("EFO_") and trait_iri(term)
+            )
+            for term in requested:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    break
+                if any(t.efo_ids and t.expand([term]) == [term] for t in tables):
+                    self._fetch_xrefs(term, min(remaining, 2.0))
+                    checked.add(term)
+        except Exception as exc:
+            log_message(message_type="prs_catalog:alias_warmup_failed", error=str(exc))
+        finally:
+            # Reread only ICD answers. Local EFO expansion, indexes, and all UI
+            # projections are still valid. A page miss must never mask a new hit.
+            with self._cache_lock:
+                for term in checked:
+                    for name in ("prevalence", "heritability"):
+                        key = ("icd_alias", name, term, False)
+                        self._derived.pop(key, None)
+                        self._pending.pop(key, None)
 
     def _risk_metadata_with_aliases(
-        self, name: str, trait_ids: list[str],
+        self, name: str, trait_ids: list[str], *, allow_network: bool = True,
     ) -> tuple[TraitMetadataIndex, list[str]]:
-        """Try direct matches, then local EFO aliases once, then ICD once per unresolved ID."""
+        """Try direct matches, then local EFO aliases, then the permitted ICD source."""
         requested = [value for raw in trait_ids if (value := normalize_trait_id(raw)) is not None]
-        table = self._risk_table(name)
+        table = self._risk_table(name, allow_network=allow_network)
         expanded = table.expand(requested)
         non_efo = [value for value in requested if not value.startswith("EFO_")]
         if not non_efo or not table.frame.height or set(expanded) != set(requested):
             return table, expanded
 
-        # Remember misses as well as additions. A successful enrichment
-        # publishes a new index, so only repeat expansion if it changed.
         self._cached(("risk_aliases", name), lambda: self._build_risk_aliases(name))
-        current = self._risk_table(name)
+        current = self._risk_table(name, allow_network=False)
         if current is not table:
             expanded = current.expand(requested)
             if set(expanded) != set(requested):
                 return current, expanded
         for trait_id in non_efo:
-            self._cached(("icd_alias", name, trait_id), lambda: self._resolve_icd_alias(name, trait_id))
-        latest = self._risk_table(name)
+            self._cached(
+                ("icd_alias", name, trait_id, allow_network),
+                lambda: self._resolve_icd_alias(name, trait_id, allow_network),
+            )
+        latest = self._risk_table(name, allow_network=False)
         return latest, expanded if latest is current else latest.expand(requested)
+
+    def _risk_lookup(
+        self, key: str, build: Callable[[], dict], filename: str, id_col: str, allow_network: bool,
+    ) -> dict:
+        """On cold page reads bypass even an in-flight full metadata bootstrap."""
+        cached = self._derived.get((key,))
+        if cached is not None:
+            return cast(dict, cached)
+        if allow_network:
+            return self._cached((key,), build)
+        path = self.metadata_dir / filename
+        if not path.exists():
+            return {}
+
+        def local() -> dict:
+            if key == "risk_traits":
+                return dict(pl.read_parquet(path, columns=["pgs_id", "trait_efo_id"]).iter_rows())
+            frame = pl.read_parquet(path)
+            return frame.rows_by_key(id_col, named=True, unique=True) if id_col in frame.columns else {}
+
+        return self._cached(("local_risk", key), local)
 
     def _build_risk_traits(self) -> dict[str, str | None]:
         # Risk needs only the raw score-to-trait link, including quarantined
         # scores. Do not load development ancestry or curation per result.
         return dict(self._ensure_scores().select("pgs_id", "trait_efo_id").collect().iter_rows())
 
-    def _risk_trait_ids(self, pgs_id: str) -> list[str]:
-        traits = self._cached(("risk_traits",), self._build_risk_traits)
+    def _risk_trait_ids(self, pgs_id: str, *, allow_network: bool = True) -> list[str]:
+        traits = self._risk_lookup("risk_traits", self._build_risk_traits, "scores.parquet", "pgs_id", allow_network)
         raw = traits.get(pgs_id.upper())
         return [] if raw is None else [item.strip() for item in str(raw).split(",")]
 
@@ -2359,14 +2481,20 @@ class PRSCatalog:
         pubs = self._publications_frame()
         return {} if pubs is None else pubs.rows_by_key("pgp_id", named=True, unique=True)
 
-    def _risk_effect(self, pgs_id: str) -> tuple[float | None, float | None, str | None]:
-        best = self._cached(("risk_effects",), self._risk_effects).get(pgs_id, {})
+    def _risk_effect(
+        self, pgs_id: str, *, allow_network: bool = True,
+    ) -> tuple[float | None, float | None, str | None]:
+        best = self._risk_lookup(
+            "risk_effects", self._risk_effects, "best_performance.parquet", "pgs_id", allow_network,
+        ).get(pgs_id, {})
         odds = best.get("or_estimate")
         auroc = best.get("auroc_estimate")
         pgp_id = best.get("pgp_id")
         citation = None
         if pgp_id is not None:
-            pub = self._cached(("risk_publications",), self._risk_publications).get(pgp_id)
+            pub = self._risk_lookup(
+                "risk_publications", self._risk_publications, "publications.parquet", "pgp_id", allow_network,
+            ).get(pgp_id)
             if pub is not None:
                 authors = pub.get("authors")
                 parts = [str(authors).split(",")[0].strip() if authors else ""]
@@ -2396,6 +2524,7 @@ class PRSCatalog:
         z_score: float,
         sex: str | None = None,
         selected_ancestry: str | None = None,
+        *, allow_network: bool = True,
     ) -> AbsoluteRiskBundle:
         """Compute ALL available absolute risk estimates for a PGS score.
 
@@ -2411,6 +2540,7 @@ class PRSCatalog:
             pgs_id: PGS Catalog Score ID.
             z_score: PRS z-score (SDs from population mean).
             sex: Optional sex filter for sex-specific prevalence.
+            allow_network: False for local-only dashboard reads, including ontology aliases.
             selected_ancestry: Preferred 1000G superpopulation (e.g. ``EUR``)
                 for prevalence-row choice and h² estimate order.
 
@@ -2420,11 +2550,11 @@ class PRSCatalog:
         from just_prs.absolute_risk import estimate_all_absolute_risks
         from just_prs.trait_summary import prefer_prevalence_row, sort_by_selected_ancestry
 
-        efo_ids = self._risk_trait_ids(pgs_id)
+        efo_ids = self._risk_trait_ids(pgs_id, allow_network=allow_network)
         if not efo_ids:
             return AbsoluteRiskBundle()
 
-        prev, expanded_efo_ids = self._risk_metadata_with_aliases("prevalence", efo_ids)
+        prev, expanded_efo_ids = self._risk_metadata_with_aliases("prevalence", efo_ids, allow_network=allow_network)
         if not prev.frame.height or not expanded_efo_ids:
             return AbsoluteRiskBundle(
                 heritability_status="table_unavailable",
@@ -2449,9 +2579,9 @@ class PRSCatalog:
         prevalence_type = prev_row.get("prevalence_type", "lifetime")
         prev_confidence = prev_row.get("confidence", "moderate")
 
-        or_estimate, auroc_estimate, effect_citation = self._risk_effect(pgs_id)
+        or_estimate, auroc_estimate, effect_citation = self._risk_effect(pgs_id, allow_network=allow_network)
 
-        h2, expanded_h2_ids = self._risk_metadata_with_aliases("heritability", efo_ids)
+        h2, expanded_h2_ids = self._risk_metadata_with_aliases("heritability", efo_ids, allow_network=allow_network)
         # Preserve the first row for each estimate even when both an alias
         # and its canonical ID match.
         dedupe = ("canonical_efo_id", "source", "ancestry", "method", "h2_liability")
@@ -2517,6 +2647,7 @@ class PRSCatalog:
         pgs_id: str,
         z_score: float,
         sex: str | None = None,
+        *, allow_network: bool = True,
     ) -> AbsoluteRisk | None:
         """Estimate absolute disease risk for a given PGS score and z-score.
 
@@ -2528,18 +2659,20 @@ class PRSCatalog:
             pgs_id: PGS Catalog Score ID.
             z_score: PRS z-score (SDs from population mean).
             sex: Optional sex filter for sex-specific prevalence ('male'/'female').
+            allow_network: False to consult only local metadata.
 
         Returns:
             AbsoluteRisk model or None if estimation is not possible.
         """
         from just_prs.absolute_risk import estimate_absolute_risk
 
-        efo_ids = self._risk_trait_ids(pgs_id)
+        efo_ids = self._risk_trait_ids(pgs_id, allow_network=allow_network)
         if not efo_ids:
             return None
 
         # The single-estimate API historically uses exact IDs and the first match.
-        prev_rows = self._prevalence_rows(self._risk_table("prevalence"), efo_ids, sex)
+        table = self._risk_table("prevalence", allow_network=allow_network)
+        prev_rows = self._prevalence_rows(table, efo_ids, sex)
         if not prev_rows:
             return None
         prev_row = prev_rows[0]
@@ -2551,7 +2684,7 @@ class PRSCatalog:
         prevalence_type = prev_row.get("prevalence_type", "lifetime")
         confidence = prev_row.get("confidence", "moderate")
 
-        or_estimate, auroc_estimate, effect_citation = self._risk_effect(pgs_id)
+        or_estimate, auroc_estimate, effect_citation = self._risk_effect(pgs_id, allow_network=allow_network)
 
         caveats: list[str] = []
         if prevalence_source in ("gwas_catalog_cohort", "pgs_eval_cohort"):

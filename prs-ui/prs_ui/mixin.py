@@ -603,6 +603,8 @@ def warm_prs_ui_caches(
     catalog: PRSCatalog | None = None,
     genome_builds: tuple[str, ...] = ("GRCh38",),
     include_harmonized: tuple[bool, ...] = (True, False),
+    *,
+    resolve_aliases: bool = True,
 ) -> None:
     """Prepare both selector grids in a worker, independent of Reflex state."""
     if catalog is None:
@@ -614,6 +616,8 @@ def warm_prs_ui_caches(
                 ("ui_ready", build, harmonized),
                 lambda: _warm_selector_pair(catalog, build, harmonized),
             )
+    if resolve_aliases:
+        catalog.start_alias_warmup()
 
 
 def _warm_selector_pair(catalog: PRSCatalog, build: str, harmonized: bool) -> None:
@@ -2214,6 +2218,7 @@ def _render_trait_chart(
         chart_row = refresh_row_absolute_risk(
             chart_row,
             catalog,
+            allow_network=False,
             percentile_source=percentile_source,
             selected_ancestry=ancestry,
         )
@@ -2356,6 +2361,7 @@ def build_trait_summary_rows(
             refresh_row_absolute_risk(
                 row,
                 catalog,
+                allow_network=False,
                 percentile_source=percentile_source,
                 selected_ancestry=ancestry,
             )

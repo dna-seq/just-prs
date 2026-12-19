@@ -441,6 +441,8 @@ prs reference audit --panel 1000g --severity all  # also show WARN (kept-but-fla
 
 `prs reference audit` is a lightweight, read-only inspector of `{panel}_distribution_quality_issues.parquet` (recomputed from `{panel}_distributions.parquet` + `{panel}_quality.parquet` if the sidecar is absent). It mirrors exactly what `PRSCatalog.reference_distributions()` excludes — every PGS ID with an `ERROR`-severity audit issue (e.g. `quality_low_match_rate`, zero-variance, non-finite, quantile-ordering) is dropped so the UI never surfaces percentiles from a degenerate/low-coverage reference distribution. Distinct from the heavy `uv run pipeline audit` job, which recomputes and *uploads* the sidecars.
 
+**Set `NUMPY_MADVISE_HUGEPAGE=0` for long reference scoring runs.** On a host whose memory is fragmented, numpy's transparent huge pages make each genotype chunk wait for memory compaction: a score took 54 s with them and 2.8 s without (october, 2026-12-16, rescoring 1,145 scores for #13). The setting changes no number.
+
 **Via Python API (batch scoring — primary workflow):**
 
 ```python

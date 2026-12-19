@@ -229,6 +229,8 @@ Published individual PRS for registered public genomes live in `just-dna-seq/prs
 
 ### Running the UI
 
+**An installed prs-ui runs from its own app folder.** Reflex needs `rxconfig.py` and `assets/` in its working directory and writes `.web/` there. A checkout has them in `prs-ui/`; a wheel ships them as `prs_ui/_reflex/rxconfig.py` and `prs_ui/assets`, and `cli._reflex_app_dir` copies them into `platformdirs.user_data_dir("prs-ui")/app` on every start (up to 0.5.2 an installed `ui` never started: `rxconfig.py not found`). Test: `prs-ui/tests/test_standalone_launch.py`; before a release, start the built wheel from a clean venv.
+
 The web UI is a Reflex app in the `prs-ui/` workspace member:
 
 ```bash

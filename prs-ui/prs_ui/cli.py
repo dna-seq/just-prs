@@ -91,6 +91,23 @@ def _default_data_dir(invocation_dir: Path) -> Path:
     return (root or invocation_dir) / "data"
 
 
+def _reflex_app_dir(package_dir: Path, app_dir: Path) -> Path:
+    """The folder Reflex runs in: the source checkout, else ``app_dir`` made ready.
+
+    Reflex reads ``rxconfig.py`` and ``assets/`` from its working directory and writes
+    ``.web/`` there. A checkout has them beside the package. An installed copy has only
+    ``site-packages``, so the copies shipped inside the package are put in ``app_dir``,
+    replaced on every start so an upgrade brings its own.
+    """
+    checkout = package_dir.parent
+    if (checkout / "rxconfig.py").exists():
+        return checkout
+    app_dir.mkdir(parents=True, exist_ok=True)
+    shutil.copyfile(package_dir / "_reflex" / "rxconfig.py", app_dir / "rxconfig.py")
+    shutil.copytree(package_dir / "assets", app_dir / "assets", dirs_exist_ok=True)
+    return app_dir
+
+
 def _launch_reflex() -> None:
     """Start the Reflex dev server after environment setup.
 
@@ -104,7 +121,9 @@ def _launch_reflex() -> None:
     invocation_dir = Path.cwd()
     os.environ.setdefault(_DATA_DIR_ENV, str(_default_data_dir(invocation_dir)))
 
-    prs_ui_dir = Path(__file__).resolve().parent.parent
+    from platformdirs import user_data_dir
+
+    prs_ui_dir = _reflex_app_dir(Path(__file__).resolve().parent, Path(user_data_dir("prs-ui")) / "app")
     os.chdir(prs_ui_dir)
 
     host = os.environ.get("PRS_UI_HOST", _DEFAULT_HOST)

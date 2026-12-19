@@ -14,9 +14,9 @@ pip install prs-ui
 
 ## Running the Standalone App
 
-```bash
-uv run start
-```
+From a checkout: `uv run start`. From an install: `pip install prs-ui`, then `ui` (or `uvx --from prs-ui@latest ui`).
+An installed copy runs Reflex in a folder of its own, `~/.local/share/prs-ui/app` on Linux (the platform's user data
+folder elsewhere), which holds the web build; uploads still go to `./data` where you start it.
 
 The launcher reads `.env`, resolves both the Reflex frontend port (`PRS_UI_PORT`, default `3000`) and backend port (`PRS_UI_BACKEND_PORT`, default `8000`), and passes the resolved pair explicitly to Reflex so another running Reflex app cannot shift only one side. Runtime uploads go under `PRS_UI_DATA_DIR/input/` (default: `./data/input/` from the directory where the launcher was invoked), which keeps `uvx` runs from writing into the installed package.
 

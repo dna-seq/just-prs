@@ -14,8 +14,8 @@ PERCENTILES_REPO = "just-dna-seq/prs-percentiles"
 
 SAMPLE_SCORES_REVISION = "1248dc9223f131c953af8d90a08e2472685d8fec"
 EVIDENCE_PARENT_REVISION = "d575527f1767fe199dc90ea8b50eb286bce965e5"
-CATALOG_REVISION = "1c32cc15987e6bba5a3cf5929fcff9926742a7eb"
-PERCENTILES_REVISION = "440e705d1b02bec48cfb22ebc374e16cf25806a5"
+CATALOG_REVISION = "6b3c5ba5c8adf6156f41cfe561a80da6e024e392"
+PERCENTILES_REVISION = "f61fbe9326b1bae8e797a6ea94fac2f694919004"
 
 SUPERPOPULATIONS: tuple[str, ...] = ("AFR", "AMR", "EAS", "EUR", "SAS")
 FINE_COHORT_DISCLAIMER = (
@@ -193,7 +193,7 @@ PINNED_FILES: tuple[PinnedFile, ...] = (
         repo_id=CATALOG_REPO,
         revision=CATALOG_REVISION,
         repo_path="data/metadata/trait_prevalence.parquet",
-        sha256="a0d11c2eec44066a659b8c1e9145fc8996b9bba3fa86cfcbf6ac11001da00523",
+        sha256="325d0afe05ea4b61109bb891084df982c8144d95584573060c6cc75cc006f0bf",
         expected_rows=3087,
         local_name="trait_prevalence.parquet",
     ),
@@ -201,7 +201,7 @@ PINNED_FILES: tuple[PinnedFile, ...] = (
         repo_id=CATALOG_REPO,
         revision=CATALOG_REVISION,
         repo_path="data/metadata/trait_heritability.parquet",
-        sha256="1cdd6b9766a16b3a4546059d2ee601d2ed459dc52c374e87c62838209d44aa81",
+        sha256="26ae58b5a0b76ca4ecf9e0213b3a91d8106c16eabf80fc11f201f638cc850b7d",
         expected_rows=2754,
         local_name="trait_heritability.parquet",
     ),
@@ -209,39 +209,39 @@ PINNED_FILES: tuple[PinnedFile, ...] = (
         repo_id=CATALOG_REPO,
         revision=CATALOG_REVISION,
         repo_path="data/metadata/catalog_scoring_flags.parquet",
-        sha256="1de49ed1c47be604eb31112c91417c11bad07bde5f4aa7a8a83e8a0aec0ff93f",
-        expected_rows=847,
+        sha256="c134bc8b01ee85170ef90810afff8141d51ac3b1ff757eb8bbd9af927029fbfd",
+        expected_rows=843,
         local_name="catalog_scoring_flags.parquet",
     ),
     PinnedFile(
         repo_id=PERCENTILES_REPO,
         revision=PERCENTILES_REVISION,
         repo_path="data/1000g_distributions.parquet",
-        sha256="d23b1f8c4bc1df22e7749f8c473bd2066616455a8acc78c8a3d5513409993b86",
-        expected_rows=26660,
+        sha256="647943113908b435043ab11a5182289dc7b1ae643b40ea5b45a7c8be83dbe1f1",
+        expected_rows=30605,
         local_name="1000g_distributions.parquet",
     ),
     PinnedFile(
         repo_id=PERCENTILES_REPO,
         revision=PERCENTILES_REVISION,
         repo_path="data/1000g_quality.parquet",
-        sha256="01a55eed49553839813d64b90c5766c879344f802907dba1801da97ca9aee5d5",
-        expected_rows=5332,
+        sha256="409c825476b53b0e0ca76387c7f5d99c016a44c4ad456dd46d09c164030b044f",
+        expected_rows=6982,
         local_name="1000g_quality.parquet",
     ),
     PinnedFile(
         repo_id=PERCENTILES_REPO,
         revision=PERCENTILES_REVISION,
         repo_path="data/1000g_distribution_quality_issues.parquet",
-        sha256="3dca33b829381498639f035b1047eeb2faf9b2b90d93a72bb9fccaffef4bf323",
-        expected_rows=4331,
+        sha256="8ca48c00368e2a839c21c1ee1ca7ba3ba0ab83149529c27d875181af15601047",
+        expected_rows=4311,
         local_name="1000g_distribution_quality_issues.parquet",
     ),
     PinnedFile(
         repo_id=PERCENTILES_REPO,
         revision=PERCENTILES_REVISION,
         repo_path="data/1000g_distribution_audit_summary.json",
-        sha256="05cb38f671eba445ea142e6b8a8f2b124b36cbdc72f2b75c759e1c8e1ae77233",
+        sha256="02e4a93ffdc2b6757c78a8e068e40610839c014c45bc6daeab0764f65acb30a9",
         local_name="1000g_distribution_audit_summary.json",
     ),
 )

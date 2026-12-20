@@ -16,6 +16,11 @@ SAMPLE_SCORES_REVISION = "1248dc9223f131c953af8d90a08e2472685d8fec"
 EVIDENCE_PARENT_REVISION = "d575527f1767fe199dc90ea8b50eb286bce965e5"
 CATALOG_REVISION = "6b3c5ba5c8adf6156f41cfe561a80da6e024e392"
 PERCENTILES_REVISION = "f61fbe9326b1bae8e797a6ea94fac2f694919004"
+# The prs-sample-scores head an integration publish expects to commit on top of.
+# Not a source: SAMPLE_SCORES_REVISION stays the runtime/evidence tables' revision,
+# and the published docs name that one. Move this in the same commit as any pin
+# change, and after each integration publish (the publish itself moves the head).
+INTEGRATION_PARENT_REVISION = "3a41a1f365b7d6c168e6e7889aead7f57aff5831"
 
 SUPERPOPULATIONS: tuple[str, ...] = ("AFR", "AMR", "EAS", "EUR", "SAS")
 FINE_COHORT_DISCLAIMER = (

@@ -2036,7 +2036,7 @@ def hf_sample_score_dataset(
     hf_resource: HuggingFaceResource,
 ) -> Output[str]:
     """Publish integration-owned paths only."""
-    from just_prs.sample_scores.integration.pins import SAMPLE_SCORES_REVISION
+    from just_prs.sample_scores.integration.pins import INTEGRATION_PARENT_REVISION
     from just_prs.sample_scores.integration.publish import publish_sample_score_integration
     from just_prs.sample_scores.store import sample_scores_dir
 
@@ -2044,7 +2044,7 @@ def hf_sample_score_dataset(
     local_dir = sample_scores_dir(cache_dir)
     repo_id = hf_resource.get_sample_scores_repo()
     token = hf_resource.get_token()
-    parent = os.environ.get("PRS_INTEGRATION_PARENT_COMMIT", SAMPLE_SCORES_REVISION).strip()
+    parent = os.environ.get("PRS_INTEGRATION_PARENT_COMMIT", INTEGRATION_PARENT_REVISION).strip()
     revision = None
     with resource_tracker("hf_sample_score_dataset", context=context):
         if token:

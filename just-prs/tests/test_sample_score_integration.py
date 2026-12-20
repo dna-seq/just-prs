@@ -556,3 +556,45 @@ def test_integration_commit_is_exactly_owned_paths(tmp_path: Path) -> None:
         sample_score_commit_operations(tmp_path, ("ANALYSIS.md",))
     with pytest.raises(SampleScorePublishError, match="forbidden"):
         sample_score_commit_operations(tmp_path, ("identity_cache.json",))
+
+
+def test_publish_parent_is_the_hf_head_and_docs_name_the_source_revision(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The commit parent and the documented runtime/evidence revision are two pins.
+
+    The default parent once was SAMPLE_SCORES_REVISION, which stopped being the
+    repo's head after the first integration publish, so every later run was refused.
+    Passing a different parent must not change the revision the docs name.
+    """
+    import inspect
+
+    from just_prs.sample_scores.integration import publish
+    from just_prs.sample_scores.integration.pins import INTEGRATION_PARENT_REVISION
+    from just_prs.sample_scores.integration.staging import staged_path
+
+    for fn in (publish.build_sample_score_integration, publish.publish_sample_score_integration):
+        assert inspect.signature(fn).parameters["parent_commit"].default == INTEGRATION_PARENT_REVISION
+
+    staged_path("runtime_results.parquet", tmp_path).parent.mkdir(parents=True)
+    pl.DataFrame({"pgs_id": ["PGS000001"]}).write_parquet(staged_path("runtime_results.parquet", tmp_path))
+    pl.DataFrame({"pgs_id": ["PGS000001"]}).write_parquet(staged_path("1000g_distributions.parquet", tmp_path))
+    _empty_issues().write_parquet(staged_path("1000g_distribution_quality_issues.parquet", tmp_path))
+    monkeypatch.setattr(publish, "stage_pinned_sources", lambda *a, **k: [])
+    monkeypatch.setattr(publish, "build_model_analysis", lambda *a, **k: pl.DataFrame())
+    monkeypatch.setattr(publish, "build_trait_summaries", lambda *a, **k: pl.DataFrame())
+
+    class _DocsReached(Exception):
+        pass
+
+    seen: dict[str, object] = {}
+
+    def record_docs(*args: object, **kwargs: object) -> None:
+        seen.update(kwargs)
+        raise _DocsReached
+
+    monkeypatch.setattr(publish, "write_final_docs", record_docs)
+    other_parent = "f" * 40
+    with pytest.raises(_DocsReached):
+        publish.build_sample_score_integration(tmp_path, allow_network=False, parent_commit=other_parent)
+    assert seen["parent_revision"] == SAMPLE_SCORES_REVISION

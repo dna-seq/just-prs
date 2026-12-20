@@ -25,6 +25,7 @@ from just_prs.sample_scores.integration.checks import (
 )
 from just_prs.sample_scores.integration.docs import write_final_docs
 from just_prs.sample_scores.integration.pins import (
+    INTEGRATION_PARENT_REVISION,
     SAMPLE_SCORES_REPO,
     SAMPLE_SCORES_REVISION,
     PinnedFile,
@@ -68,7 +69,7 @@ def build_sample_score_integration(
     local_files: dict[tuple[str, str], Path] | None = None,
     pins: tuple[PinnedFile, ...] | None = None,
     token: str | None = None,
-    parent_commit: str = SAMPLE_SCORES_REVISION,
+    parent_commit: str = INTEGRATION_PARENT_REVISION,
     repo_id: str = SAMPLE_SCORES_REPO,
     recompute_summary_checks: bool = True,
 ) -> IntegrationBuildResult:
@@ -115,7 +116,7 @@ def build_sample_score_integration(
             n_pgs_ids=int(runtime["pgs_id"].n_unique()),
             pgs_without_distribution=missing,
             omitted_catalog_tables=["score_development_ancestry.parquet"],
-            parent_revision=parent_commit,
+            parent_revision=SAMPLE_SCORES_REVISION,
         )
         check = validate_integration_outputs(
             cache_dir=root,
@@ -150,7 +151,7 @@ def publish_sample_score_integration(
     *,
     repo_id: str = DEFAULT_HF_SAMPLE_SCORES_REPO,
     token: str | None = None,
-    parent_commit: str = SAMPLE_SCORES_REVISION,
+    parent_commit: str = INTEGRATION_PARENT_REVISION,
 ) -> str | None:
     return push_sample_score_integration(
         local_dir,

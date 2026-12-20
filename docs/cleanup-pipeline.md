@@ -97,17 +97,17 @@ PRSCatalog                        Lazy loading, search, PRS computation, percent
 
 ## Percentile estimation
 
-`PRSCatalog.percentile()` estimates population percentiles for a PRS score using
-one of two approaches:
+`PRSCatalog.percentile()` estimates population percentiles for a PRS score from
+one of two sources:
 
-1. **Explicit mean/std** (preferred): When a reference cohort provides population
-   statistics, pass `mean` and `std` directly. The percentile is `Phi((score - mean) / std) * 100`.
+1. **Reference distribution** (preferred): the precomputed 1000G distribution for
+   the score and ancestry.
+2. **Explicit mean/std**: when a cohort provides population statistics, pass `mean`
+   and `std` directly. The percentile is `Phi((score - mean) / std) * 100`.
 
-2. **AUROC-based estimation** (fallback): When only the best AUROC from evaluation
-   studies is available, Cohen's d is estimated via `d = sqrt(2) * Phi^{-1}(AUROC)`.
-   The effective population SD is derived from the mixture distribution:
-   `sigma_eff = sqrt(1 + d^2/4)`. This is an approximation; exact percentiles
-   require a matched reference cohort.
+A score with only an AUROC gets **no** percentile (`method="auroc_approx"`,
+percentile `None`, `reliable=False`). AUROC measures how well the score separates
+cases from controls; it says nothing about the mean or SD of the raw score in a
+population, so it cannot place a score on a population scale (issue #10).
 
-The normal CDF and its inverse are implemented without scipy using `math.erfc`
-and the Abramowitz & Stegun rational approximation.
+The normal CDF is implemented without scipy using `math.erfc`.

@@ -327,7 +327,6 @@ def resolve_quality_key(
 _PERCENTILE_METHOD_DESC: dict[str, str] = {
     "reference_panel": "from a reference-panel population distribution",
     "theoretical": "theoretical, from allele frequencies in the scoring file",
-    "auroc_approx": "an AUROC-based approximation",
 }
 
 
@@ -343,7 +342,7 @@ def interpret_prs_result(
 
     Returns a dict with keys: quality_label, quality_color, summary.
 
-    ``percentile_method`` (``'reference_panel'`` / ``'theoretical'`` / ``'auroc_approx'``)
+    ``percentile_method`` (``'reference_panel'`` / ``'theoretical'``)
     lets the summary describe *how* the percentile was derived, instead of always
     attributing it to scoring-file allele frequencies. When ``reliable`` is False the
     ``caveat`` is appended. The percentile-unavailable message is generic and no longer

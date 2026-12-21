@@ -15,12 +15,12 @@ PERCENTILES_REPO = "just-dna-seq/prs-percentiles"
 SAMPLE_SCORES_REVISION = "1248dc9223f131c953af8d90a08e2472685d8fec"
 EVIDENCE_PARENT_REVISION = "d575527f1767fe199dc90ea8b50eb286bce965e5"
 CATALOG_REVISION = "6b3c5ba5c8adf6156f41cfe561a80da6e024e392"
-PERCENTILES_REVISION = "f61fbe9326b1bae8e797a6ea94fac2f694919004"
+PERCENTILES_REVISION = "4fa0b067ebd19aac815042570067ba14df521401"
 # The prs-sample-scores head an integration publish expects to commit on top of.
 # Not a source: SAMPLE_SCORES_REVISION stays the runtime/evidence tables' revision,
 # and the published docs name that one. Move this in the same commit as any pin
 # change, and after each integration publish (the publish itself moves the head).
-INTEGRATION_PARENT_REVISION = "3a41a1f365b7d6c168e6e7889aead7f57aff5831"
+INTEGRATION_PARENT_REVISION = "9d842bdabaf2a0b4b11cbac627f49e9397cd2231"
 
 SUPERPOPULATIONS: tuple[str, ...] = ("AFR", "AMR", "EAS", "EUR", "SAS")
 FINE_COHORT_DISCLAIMER = (
@@ -222,7 +222,7 @@ PINNED_FILES: tuple[PinnedFile, ...] = (
         repo_id=PERCENTILES_REPO,
         revision=PERCENTILES_REVISION,
         repo_path="data/1000g_distributions.parquet",
-        sha256="647943113908b435043ab11a5182289dc7b1ae643b40ea5b45a7c8be83dbe1f1",
+        sha256="08fe4ae65cd58bf051f067b9d245f6f78e64f16d387f1e9ae3ed4dcc51d5aaca",
         expected_rows=30605,
         local_name="1000g_distributions.parquet",
     ),
@@ -230,7 +230,7 @@ PINNED_FILES: tuple[PinnedFile, ...] = (
         repo_id=PERCENTILES_REPO,
         revision=PERCENTILES_REVISION,
         repo_path="data/1000g_quality.parquet",
-        sha256="409c825476b53b0e0ca76387c7f5d99c016a44c4ad456dd46d09c164030b044f",
+        sha256="55a295e410e139d4b560bffe1e64d76bc8f87d8579056ba88745f4ae477d41be",
         expected_rows=6982,
         local_name="1000g_quality.parquet",
     ),
@@ -238,7 +238,7 @@ PINNED_FILES: tuple[PinnedFile, ...] = (
         repo_id=PERCENTILES_REPO,
         revision=PERCENTILES_REVISION,
         repo_path="data/1000g_distribution_quality_issues.parquet",
-        sha256="8ca48c00368e2a839c21c1ee1ca7ba3ba0ab83149529c27d875181af15601047",
+        sha256="a9ca1cc0fe643def2e7ef6215e3b3fd800b8c020c5db8b661303a29cc3c97fda",
         expected_rows=4311,
         local_name="1000g_distribution_quality_issues.parquet",
     ),
@@ -246,7 +246,7 @@ PINNED_FILES: tuple[PinnedFile, ...] = (
         repo_id=PERCENTILES_REPO,
         revision=PERCENTILES_REVISION,
         repo_path="data/1000g_distribution_audit_summary.json",
-        sha256="02e4a93ffdc2b6757c78a8e068e40610839c014c45bc6daeab0764f65acb30a9",
+        sha256="a943b197525f31f9177079b8f39a888ba6aa06af75d9a0839f7b736f8c3cbf7f",
         local_name="1000g_distribution_audit_summary.json",
     ),
 )

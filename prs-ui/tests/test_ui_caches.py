@@ -710,3 +710,43 @@ def test_dashboard_does_not_join_library_ols(catalog: CountingCatalog, monkeypat
         for result in live:
             assert not result.result().estimates
     assert len(calls) == 1
+
+
+def test_uncalibrated_row_is_not_called_low_coverage() -> None:
+    """A score with only an AUROC has no percentile (issue #10); it must not be shown
+    as a low-coverage percentile, while a real low-coverage percentile still is."""
+    from prs_ui import build_results_grid
+
+    base = {
+        "trait": "Height", "trait_reported": "Height", "trait_efo": "height",
+        "score": 0.2, "match_rate": 90.0, "quality_label": "High",
+        "percentile_reliable": False,
+    }
+    uncalibrated = {
+        **base, "pgs_id": "PGS000001", "percentile": "", "percentile_method": "auroc_approx",
+        "percentile_caveat": "AUROC alone does not establish the raw-score population mean or SD.",
+    }
+    low_coverage = {
+        **base, "pgs_id": "PGS000002", "percentile": "97.0", "percentile_method": "reference_panel",
+        "weight_mass_coverage": 0.1, "percentile_caveat": "Only 10% of the weight mass matched.",
+    }
+    rows, _, _ = build_results_grid([uncalibrated, low_coverage])
+    by_id = {row["pgs_id"]: row for row in rows}
+
+    def side_labels(row: dict) -> list[str]:
+        return [item["label"] for item in row["population_percentiles_chart"]["sideItems"]]
+
+    def badges(row: dict) -> list[str]:
+        return [badge["label"] for badge in row["result_suggestions"]]
+
+    first = by_id["PGS000001"]
+    assert first["percentile_method"] == "No calibration"
+    assert "No calibrated percentile" in side_labels(first)
+    assert "⚠ Low-coverage percentile" not in side_labels(first)
+    assert not any("weight-mass coverage" in label for label in badges(first))
+
+    second = by_id["PGS000002"]
+    assert second["percentile_method"] == "1000G ref"
+    assert "⚠ Low-coverage percentile" in side_labels(second)
+    assert "No calibrated percentile" not in side_labels(second)
+    assert any("weight-mass coverage" in label for label in badges(second))

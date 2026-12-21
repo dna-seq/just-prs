@@ -379,7 +379,10 @@ class PRSResult(BaseModel):
     )
     percentile_method: str | None = Field(
         default=None,
-        description="Method used to compute percentile: 'reference_panel', 'theoretical', or 'auroc_approx'",
+        description=(
+            "Method used to compute percentile: 'reference_panel' or 'theoretical'; "
+            "'auroc_approx' marks a score with only an AUROC, which gets no percentile"
+        ),
     )
     z_score: float | None = Field(
         default=None,

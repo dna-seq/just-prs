@@ -1274,7 +1274,7 @@ def _percentile_method_tone(method_label: str) -> str:
         return "good"
     if method_label == "theoretical":
         return "info"
-    if method_label == "AUROC est.":
+    if method_label == "No calibration":
         return "warning"
     if method_label == "Insufficient coverage":
         return "warning"
@@ -3204,14 +3204,14 @@ def build_results_grid(
                 "colorMap": {
                     "1000G ref": "#2e7d32",
                     "theoretical": "#1565c0",
-                    "AUROC est.": "#e65100",
+                    "No calibration": "#e65100",
                     "Insufficient coverage": "#c62828",
                     "unavailable": "#757575",
                 },
                 "bgColorMap": {
                     "1000G ref": "#e8f5e9",
                     "theoretical": "#e3f2fd",
-                    "AUROC est.": "#fff3e0",
+                    "No calibration": "#fff3e0",
                     "Insufficient coverage": "#ffebee",
                     "unavailable": "#f5f5f5",
                 },
@@ -3317,7 +3317,7 @@ def build_results_grid(
         method_label = {
             "reference_panel": "1000G ref",
             "theoretical": "theoretical",
-            "auroc_approx": "AUROC est.",
+            "auroc_approx": "No calibration",
             "insufficient_coverage": "Insufficient coverage",
             "": "unavailable",
         }.get(method_raw, method_raw)
@@ -3517,13 +3517,23 @@ def build_results_grid(
         ]
         # Surface the C_wt reliability caveat prominently when the percentile
         # is flagged unreliable — the value stays shown, never silently dropped.
+        # Without a percentile there is nothing to flag as low coverage: the
+        # caveat then says why no population calibration exists.
         if not percentile_reliable and percentile_caveat:
-            percentile_side_items.insert(0, {
-                "label": "⚠ Low-coverage percentile",
-                "value": f"C_wt {cwt_pct:.0f}%" if cwt_pct is not None else "Unreliable",
-                "tone": "warning",
-                "subtext": percentile_caveat,
-            })
+            if pct_num == "N/A":
+                percentile_side_items.insert(0, {
+                    "label": "No calibrated percentile",
+                    "value": "N/A",
+                    "tone": "neutral",
+                    "subtext": percentile_caveat,
+                })
+            else:
+                percentile_side_items.insert(0, {
+                    "label": "⚠ Low-coverage percentile",
+                    "value": f"C_wt {cwt_pct:.0f}%" if cwt_pct is not None else "Unreliable",
+                    "tone": "warning",
+                    "subtext": percentile_caveat,
+                })
         # Non-blocking warning when the uploaded VCF's detected build differs
         # from the build the score was computed on.
         if build_mismatch:
@@ -3809,7 +3819,7 @@ def build_results_grid(
                 "label": "Match rate usable",
                 "tone": "good",
             })
-        if not percentile_reliable:
+        if not percentile_reliable and pct_num != "N/A":
             suggestion_badges.insert(0, {
                 "label": "⚠ Low weight-mass coverage — percentile may be a coverage artifact",
                 "tone": "warning",

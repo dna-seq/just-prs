@@ -2769,38 +2769,6 @@ class PRSCatalog:
         }
 
 
-def _auroc_to_cohens_d(auroc: float) -> float | None:
-    """Convert AUROC to Cohen's d using the formula: AUROC = Phi(d / sqrt(2)).
-
-    Inverts to: d = sqrt(2) * Phi^{-1}(AUROC)
-    """
-    if auroc <= 0.5 or auroc >= 1.0:
-        return None
-    z = _norm_ppf(auroc)
-    return math.sqrt(2) * z
-
-
 def _norm_cdf(x: float) -> float:
     """Standard normal CDF using math.erfc (no scipy dependency)."""
     return 0.5 * math.erfc(-x / math.sqrt(2))
-
-
-def _norm_ppf(p: float) -> float:
-    """Inverse standard normal CDF (quantile function).
-
-    Rational approximation from Abramowitz & Stegun, accurate to ~4.5e-4.
-    """
-    if p <= 0.0 or p >= 1.0:
-        raise ValueError(f"p must be in (0, 1), got {p}")
-
-    if p < 0.5:
-        return -_norm_ppf(1.0 - p)
-
-    t = math.sqrt(-2.0 * math.log(1.0 - p))
-    c0 = 2.515517
-    c1 = 0.802853
-    c2 = 0.010328
-    d1 = 1.432788
-    d2 = 0.189269
-    d3 = 0.001308
-    return t - (c0 + c1 * t + c2 * t * t) / (1.0 + d1 * t + d2 * t * t + d3 * t * t * t)

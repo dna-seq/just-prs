@@ -67,6 +67,9 @@ def seed_catalog(root: Path, n: int = 6) -> CountingCatalog:
     pl.DataFrame(schema={"ukb_code": pl.String, "efo_id": pl.String}).write_parquet(mappings / "efo_ukb_mappings.parquet")
     pl.DataFrame(schema={"pgs_id": pl.String}).write_parquet(meta / "catalog_scoring_flags.parquet")
     pl.DataFrame(schema={"pgs_id": pl.String}).write_parquet(catalog.percentiles_dir / "chip_coverage.parquet")
+    # A seeded cache stands for a warm host that already asked HF for a newer list
+    # today, as PRS_CURATION_DIR stands for its curation; these tests count network calls.
+    (meta / ".catalog_checked_at").touch()
     return catalog
 
 

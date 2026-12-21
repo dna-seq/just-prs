@@ -7,10 +7,12 @@ import tempfile
 import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass, field
+from email.utils import parsedate_to_datetime
 from pathlib import Path
 from typing import Callable, Literal
 
 import fsspec
+import httpx
 import polars as pl
 from eliot import log_message, start_action
 
@@ -67,6 +69,31 @@ def _atomic_write_parquet(df: pl.DataFrame, dest: Path) -> None:
         except OSError:
             pass
         raise
+
+
+def metadata_sheet_is_stale(sheet: MetadataSheet, cached_path: Path) -> bool:
+    """Whether EBI's copy of a metadata sheet is newer than ``cached_path``.
+
+    Missing cache is stale. The remote ``Last-Modified`` is read with a one-byte
+    range GET (EBI answers HEAD inconsistently). If the server cannot be asked,
+    the cache is kept: a stale catalog is better than none.
+    """
+    if not cached_path.exists():
+        return True
+    url = f"{PGS_METADATA_BASE}/{METADATA_FILES[sheet]}"
+    try:
+        transport = httpx.HTTPTransport(retries=3)
+        with httpx.Client(transport=transport, follow_redirects=True, timeout=30.0) as client:
+            response = client.get(url, headers={"Range": "bytes=0-0"})
+            response.raise_for_status()
+    except httpx.HTTPError as exc:
+        log_message(message_type="ftp:metadata_freshness_unknown", sheet=sheet, error=str(exc))
+        return False
+    last_modified = response.headers.get("last-modified")
+    if not last_modified:
+        return False
+    remote_time = parsedate_to_datetime(last_modified).timestamp()
+    return remote_time > cached_path.stat().st_mtime
 
 
 def download_metadata_sheet(

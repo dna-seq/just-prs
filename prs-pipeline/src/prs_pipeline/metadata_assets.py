@@ -32,7 +32,7 @@ from just_prs.cleanup import (
     clean_score_development_samples,
     clean_scores,
 )
-from just_prs.ftp import PGS_METADATA_BASE, download_metadata_sheet
+from just_prs.ftp import PGS_METADATA_BASE, download_metadata_sheet, metadata_sheet_is_stale
 from just_prs.gwas import build_gwas_trait_summary, download_gwas_studies, download_gwas_trait_mappings
 from just_prs.heritability import (
     build_heritability_table,
@@ -82,6 +82,7 @@ def raw_pgs_metadata(
 
     with resource_tracker("raw_pgs_metadata", context=context):
         sheet_meta: dict[str, int] = {}
+        n_refreshed = 0
         for sheet_name in (
             "scores",
             "performance_metrics",
@@ -90,14 +91,21 @@ def raw_pgs_metadata(
             "score_development_samples",
         ):
             dest = raw_dir / f"{sheet_name}.parquet"
+            # Existence is not freshness: a cached sheet older than EBI's copy is
+            # re-downloaded (robustness guarantees 1 and 5), else the catalog
+            # published from it stays at the day it was first fetched.
+            refresh = overwrite or metadata_sheet_is_stale(sheet_name, dest)
+            n_refreshed += int(refresh)
             with start_action(action_type="pipeline:download_metadata_sheet", sheet=sheet_name):
-                df = download_metadata_sheet(sheet_name, dest, overwrite=overwrite)
+                df = download_metadata_sheet(sheet_name, dest, overwrite=refresh)
             sheet_meta[sheet_name] = df.height
-            context.log.info(f"Downloaded {sheet_name}: {df.height:,} rows → {dest}")
+            how = "downloaded" if refresh else "cached, current with EBI"
+            context.log.info(f"{sheet_name}: {df.height:,} rows ({how}) → {dest}")
 
     context.add_output_metadata({
         "raw_dir": str(raw_dir),
         "source_url": PGS_METADATA_BASE,
+        "n_sheets_refreshed": n_refreshed,
         **{f"n_{k}": v for k, v in sheet_meta.items()},
     })
     return Output(raw_dir)

@@ -1711,3 +1711,27 @@ def pull_cleaned_parquets(
                 continue
             downloaded.append(target)
         return downloaded
+
+
+def published_cleaned_metadata_time(
+    repo_id: str = DEFAULT_HF_CATALOG_REPO,
+    token: str | None = None,
+) -> float | None:
+    """Unix time of the last HF commit that changed ``data/metadata/scores.parquet``.
+
+    One API call, no download. ``None`` when the file is not in the repo.
+    An installed catalog compares this with its local copy's mtime to decide
+    whether the published list is newer than the one it holds.
+    """
+    resolved_token = _resolve_token(token)
+    infos = HfApi(token=resolved_token).get_paths_info(
+        repo_id,
+        [f"{HF_DATA_PREFIX}/metadata/scores.parquet"],
+        repo_type="dataset",
+        expand=True,
+    )
+    for info in infos:
+        commit = getattr(info, "last_commit", None)
+        if commit is not None and commit.date is not None:
+            return commit.date.timestamp()
+    return None

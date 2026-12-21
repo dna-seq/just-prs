@@ -44,6 +44,7 @@ from just_prs.hf import (
     pull_curation_tables,
     pull_reference_distributions,
     pull_reference_distributions_by_sex,
+    published_cleaned_metadata_time,
 )
 from just_prs.karyotype import XChromosomeCoding, reference_curve_sex
 from just_prs.models import (
@@ -114,6 +115,28 @@ def _curation_max_age_hours() -> float:
     except ValueError:
         logger.warning("Ignoring %s=%r (not a number)", CURATION_MAX_AGE_ENV, raw)
         return DEFAULT_CURATION_MAX_AGE_HOURS
+
+
+# Cleaned catalog metadata (scores/performance/...): an installed catalog asks HF at
+# most once per PRS_CATALOG_MAX_AGE_HOURS whether the published list is newer than its
+# own copy, and pulls it if so (0 = ask at every catalog load). A local copy newer than
+# the published one (a pipeline host's own build) is never replaced.
+CATALOG_MAX_AGE_ENV = "PRS_CATALOG_MAX_AGE_HOURS"
+DEFAULT_CATALOG_MAX_AGE_HOURS = 24.0
+# Touched on every check, so an offline host waits a full max-age before asking again.
+_CATALOG_CHECK_STAMP = ".catalog_checked_at"
+_CORE_CLEANED_FILES = ("scores.parquet", "performance.parquet", "best_performance.parquet")
+
+
+def _catalog_max_age_hours() -> float:
+    raw = os.environ.get(CATALOG_MAX_AGE_ENV, "").strip()
+    if not raw:
+        return DEFAULT_CATALOG_MAX_AGE_HOURS
+    try:
+        return max(0.0, float(raw))
+    except ValueError:
+        logger.warning("Ignoring %s=%r (not a number)", CATALOG_MAX_AGE_ENV, raw)
+        return DEFAULT_CATALOG_MAX_AGE_HOURS
 
 
 # Genome build each ancestry-panel model is built in (samples are lifted to it at inference).
@@ -374,10 +397,52 @@ class PRSCatalog:
         Requires the 3 core files; publications.parquet is optional for
         backward compatibility with older caches.
         """
-        return all(
-            (self.metadata_dir / f).exists()
-            for f in ("scores.parquet", "performance.parquet", "best_performance.parquet")
-        )
+        return all((self.metadata_dir / f).exists() for f in _CORE_CLEANED_FILES)
+
+    def _catalog_check_due(self) -> bool:
+        stamp = self.metadata_dir / _CATALOG_CHECK_STAMP
+        if not stamp.exists():
+            return True
+        age = _catalog_max_age_hours()
+        return age == 0 or (time.time() - stamp.stat().st_mtime) / 3600.0 >= age
+
+    def _refresh_cleaned_parquets_if_newer(self) -> bool:
+        """Pull the published cleaned metadata when it is newer than the local copy.
+
+        Called at catalog load only: a running process keeps the list it loaded
+        (``reload()`` picks up a newer one). Every failure keeps the local copy.
+        Returns True when the local files were replaced.
+        """
+        if not self._catalog_check_due():
+            return False
+        self.metadata_dir.mkdir(parents=True, exist_ok=True)
+        (self.metadata_dir / _CATALOG_CHECK_STAMP).touch()
+        local_time = (self.metadata_dir / "scores.parquet").stat().st_mtime
+        with start_action(action_type="prs_catalog:check_published_metadata") as action:
+            try:
+                published = published_cleaned_metadata_time()
+            except Exception as exc:
+                action.add_success_fields(outcome="check_failed", error=str(exc))
+                return False
+            if published is None or published <= local_time:
+                action.add_success_fields(outcome="local_current", published=published, local=local_time)
+                return False
+            with TemporaryDirectory(dir=self.metadata_dir) as tmp:
+                staging = Path(tmp)
+                try:
+                    pulled = pull_cleaned_parquets(staging)
+                except Exception as exc:
+                    action.add_success_fields(outcome="pull_failed", error=str(exc))
+                    return False
+                core = [staging / f for f in _CORE_CLEANED_FILES]
+                if any(needs_pull(path) for path in core):
+                    action.add_success_fields(outcome="pull_incomplete")
+                    return False
+                # All files read back: swap them in together, never a mix of versions.
+                for path in pulled:
+                    os.replace(path, self.metadata_dir / path.name)
+            action.add_success_fields(outcome="pulled", published=published, local=local_time)
+            return True
 
     def _try_pull_from_hf(self) -> bool:
         """Attempt to pull cleaned parquets from HuggingFace. Returns True on success."""
@@ -734,6 +799,7 @@ class PRSCatalog:
 
         with start_action(action_type="prs_catalog:load_all"):
             if self._has_cleaned_parquets():
+                self._refresh_cleaned_parquets_if_newer()
                 self._scores_lf = pl.scan_parquet(self.metadata_dir / "scores.parquet")
                 self._perf_lf = pl.scan_parquet(self.metadata_dir / "performance.parquet")
                 self._best_perf_lf = pl.scan_parquet(self.metadata_dir / "best_performance.parquet")

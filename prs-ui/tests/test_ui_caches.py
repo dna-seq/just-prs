@@ -750,3 +750,30 @@ def test_uncalibrated_row_is_not_called_low_coverage() -> None:
     assert "⚠ Low-coverage percentile" in side_labels(second)
     assert "No calibrated percentile" not in side_labels(second)
     assert any("weight-mass coverage" in label for label in badges(second))
+
+
+def test_heritability_column_shows_the_samples_population_summary() -> None:
+    """The grid's Heritability column shows the same population-filtered h² as the
+    row's own detail panel, not the raw every-population string it once overwrote it with."""
+    from prs_ui import build_results_grid
+
+    metrics = [
+        {"population": "European", "h2": "0.40", "source": "Pan-UKBB"},
+        {"population": "African", "h2": "0.10", "source": "Pan-UKBB"},
+    ]
+    row = {
+        "pgs_id": "PGS000001", "trait": "Height", "trait_reported": "Height", "trait_efo": "height",
+        "score": 0.2, "percentile": "60.0", "percentile_method": "reference_panel",
+        "percentile_reliable": True, "match_rate": 90.0, "quality_label": "High",
+        "heritability": "European h²=0.40 (Pan-UKBB); African h²=0.10 (Pan-UKBB)",
+        "heritability_metrics": metrics,
+    }
+    rows, _, _ = build_results_grid([row], selected_ancestry="EUR")
+    shown = rows[0]["heritability"]
+    panel = [
+        item["value"] for item in rows[0]["population_percentiles_chart"]["sideItems"]
+        if item["label"].startswith("Heritability")
+    ]
+    assert "African" not in shown
+    assert "European h²=0.40" in shown
+    assert panel and panel[0] == shown

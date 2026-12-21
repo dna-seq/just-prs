@@ -3878,7 +3878,6 @@ def build_results_grid(
             "effect_size_detail": effect_size_detail,
             "absolute_risk": r.get("absolute_risk", ""),
             "absolute_risk_detail": r.get("absolute_risk_detail", ""),
-            "heritability": r.get("heritability", ""),
             "heritability_detail": r.get("heritability_detail", ""),
             "risk_agreement": r.get("risk_agreement", ""),
             "risk_context": risk_context_items,

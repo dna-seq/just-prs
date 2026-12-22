@@ -263,6 +263,7 @@ class PRSCatalog:
         self._catalog_checked_at: float | None = None
         self._catalog_refreshing = False
         self._catalog_refresh_thread: Thread | None = None
+        self._loaded_scores_version: tuple[int, int, int] | None = None
         self._catalog_flags_lf: pl.LazyFrame | None = None
         self._catalog_flags_loaded = False
         self._prevalence_lf: pl.LazyFrame | None = None
@@ -795,6 +796,8 @@ class PRSCatalog:
 
     def _load_all(self) -> None:
         self._cached(("metadata",), self._load_metadata)
+        if self._loaded_scores_version is None and self._scores_lf is not None:
+            self._loaded_scores_version = _file_version(self.metadata_dir / "scores.parquet")
         self._check_catalog_age()
 
     def _check_catalog_age(self) -> None:
@@ -819,9 +822,14 @@ class PRSCatalog:
 
     def _refresh_loaded_catalog(self) -> None:
         try:
-            if not self._refresh_cleaned_parquets_if_newer():
+            replaced = self._refresh_cleaned_parquets_if_newer()
+            # Processes sharing the cache share the stamp: another one may have
+            # swapped in the newer list while this one's check was not due.
+            current = _file_version(self.metadata_dir / "scores.parquet")
+            if not replaced and current == self._loaded_scores_version:
                 return
             with self._cache_lock:
+                self._loaded_scores_version = current
                 self._scores_lf = pl.scan_parquet(self.metadata_dir / "scores.parquet")
                 self._perf_lf = pl.scan_parquet(self.metadata_dir / "performance.parquet")
                 self._best_perf_lf = pl.scan_parquet(self.metadata_dir / "best_performance.parquet")
@@ -931,6 +939,7 @@ class PRSCatalog:
                     for path in paths.values():
                         (Path(tmp) / path.name).replace(path)
                     self._scores_lf = scores_lf
+                    self._loaded_scores_version = _file_version(self.metadata_dir / "scores.parquet")
                     self._perf_lf = perf_lf
                     self._best_perf_lf = best_perf_lf
                     self._publications_lf = pub_lf
@@ -1156,6 +1165,7 @@ class PRSCatalog:
 
     def _reset_metadata(self) -> None:
         self._scores_lf = None
+        self._loaded_scores_version = None
         self._perf_lf = None
         self._best_perf_lf = None
         self._publications_lf = None

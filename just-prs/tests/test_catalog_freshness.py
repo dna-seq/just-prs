@@ -106,6 +106,29 @@ def test_a_running_catalog_picks_up_a_newer_published_list(tmp_path, monkeypatch
     loaded = set(catalog._ensure_scores().select("pgs_id").collect()["pgs_id"])
     assert loaded == _published_pgs_ids(tmp_path)
 
+
+def test_a_running_catalog_follows_a_list_another_process_pulled(tmp_path, monkeypatch):
+    """Processes sharing a cache share the stamp, so the check is not due in the one that did not pull."""
+    monkeypatch.setenv(CATALOG_MAX_AGE_ENV, "24")
+    running = PRSCatalog(cache_dir=tmp_path / "cache")
+    _plant_old_copy(running.metadata_dir, _OLD)
+    stamp = running.metadata_dir / ".catalog_checked_at"
+    stamp.touch()
+    assert running._ensure_scores().select("pgs_id").collect()["pgs_id"].to_list() == ["PGS999999"]
+
+    os.utime(stamp, (_OLD, _OLD))
+    PRSCatalog(cache_dir=tmp_path / "cache")._load_metadata()  # another worker starts and pulls
+    assert time.time() - stamp.stat().st_mtime < 3600
+
+    running._catalog_checked_at = _OLD
+    running._ensure_scores()
+    thread = getattr(running, "_catalog_refresh_thread", None)
+    if thread is not None:
+        thread.join(timeout=300)
+
+    loaded = set(running._ensure_scores().select("pgs_id").collect()["pgs_id"])
+    assert loaded == _published_pgs_ids(tmp_path)
+
 def test_a_metadata_sheet_older_than_ebis_is_stale(tmp_path):
     cached = tmp_path / "scores.parquet"
     assert metadata_sheet_is_stale("scores", cached) is True  # missing

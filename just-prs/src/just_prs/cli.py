@@ -567,13 +567,11 @@ def bulk_push_catalog(
     else:
         console.print(f"  converted={converted}, failed={failed}")
 
-    console.print(f"\n[bold]Step 3/4:[/bold] Building cleaned metadata...")
-    if not all((metadata_dir / f).exists() for f in ("scores.parquet", "performance.parquet", "best_performance.parquet")):
-        catalog = PRSCatalog()
-        catalog.build_cleaned_parquets(output_dir=metadata_dir)
-        console.print("  Built cleaned metadata parquets")
-    else:
-        console.print("  Cleaned metadata already exists, skipping")
+    console.print(f"\n[bold]Step 3/4:[/bold] Building cleaned metadata from EBI's current sheets...")
+    # Always rebuilt: an existing copy may be one pulled from HF, and pushing it
+    # back would republish the old list.
+    PRSCatalog().build_cleaned_parquets(output_dir=metadata_dir)
+    console.print("  Built cleaned metadata parquets")
 
     scoring_parquets = [
         p for p in scores_dir.glob("*_hmPOS_*.parquet")

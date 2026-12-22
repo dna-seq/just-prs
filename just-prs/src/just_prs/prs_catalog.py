@@ -260,6 +260,9 @@ class PRSCatalog:
         self._chip_coverage_lf: pl.LazyFrame | None = None
         self._chip_coverage_loaded = False
         self._curation_checked_at: float | None = None
+        self._catalog_checked_at: float | None = None
+        self._catalog_refreshing = False
+        self._catalog_refresh_thread: Thread | None = None
         self._catalog_flags_lf: pl.LazyFrame | None = None
         self._catalog_flags_loaded = False
         self._prevalence_lf: pl.LazyFrame | None = None
@@ -403,20 +406,22 @@ class PRSCatalog:
         stamp = self.metadata_dir / _CATALOG_CHECK_STAMP
         if not stamp.exists():
             return True
+        self._catalog_checked_at = stamp.stat().st_mtime
         age = _catalog_max_age_hours()
-        return age == 0 or (time.time() - stamp.stat().st_mtime) / 3600.0 >= age
+        return age == 0 or (time.time() - self._catalog_checked_at) / 3600.0 >= age
 
     def _refresh_cleaned_parquets_if_newer(self) -> bool:
         """Pull the published cleaned metadata when it is newer than the local copy.
 
-        Called at catalog load only: a running process keeps the list it loaded
-        (``reload()`` picks up a newer one). Every failure keeps the local copy.
-        Returns True when the local files were replaced.
+        Called at catalog load, and by a running catalog's background check
+        (``_check_catalog_age``). Every failure keeps the local copy. Returns
+        True when the local files were replaced.
         """
         if not self._catalog_check_due():
             return False
         self.metadata_dir.mkdir(parents=True, exist_ok=True)
         (self.metadata_dir / _CATALOG_CHECK_STAMP).touch()
+        self._catalog_checked_at = time.time()
         local_time = (self.metadata_dir / "scores.parquet").stat().st_mtime
         with start_action(action_type="prs_catalog:check_published_metadata") as action:
             try:
@@ -439,8 +444,9 @@ class PRSCatalog:
                     action.add_success_fields(outcome="pull_incomplete")
                     return False
                 # All files read back: swap them in together, never a mix of versions.
-                for path in pulled:
-                    os.replace(path, self.metadata_dir / path.name)
+                with self._cache_lock:
+                    for path in pulled:
+                        os.replace(path, self.metadata_dir / path.name)
             action.add_success_fields(outcome="pulled", published=published, local=local_time)
             return True
 
@@ -789,6 +795,45 @@ class PRSCatalog:
 
     def _load_all(self) -> None:
         self._cached(("metadata",), self._load_metadata)
+        self._check_catalog_age()
+
+    def _check_catalog_age(self) -> None:
+        """A long-running catalog asks HF again once per ``PRS_CATALOG_MAX_AGE_HOURS``.
+
+        The check runs in a background thread; readers keep the current snapshot
+        until a newer published list has been swapped in, then the cleaned
+        projections are rebuilt on their next read. Age ``0`` means at load only.
+        """
+        age = _catalog_max_age_hours()
+        last = self._catalog_checked_at
+        if age == 0 or self._catalog_refreshing or (last is not None and time.time() - last < age * 3600):
+            return
+        with self._cache_lock:
+            if self._catalog_refreshing or self._scores_lf is None or not self._has_cleaned_parquets():
+                return
+            self._catalog_refreshing = True
+            self._catalog_checked_at = time.time()
+            thread = Thread(target=self._refresh_loaded_catalog, name="prs-catalog-refresh", daemon=True)
+            self._catalog_refresh_thread = thread
+        thread.start()
+
+    def _refresh_loaded_catalog(self) -> None:
+        try:
+            if not self._refresh_cleaned_parquets_if_newer():
+                return
+            with self._cache_lock:
+                self._scores_lf = pl.scan_parquet(self.metadata_dir / "scores.parquet")
+                self._perf_lf = pl.scan_parquet(self.metadata_dir / "performance.parquet")
+                self._best_perf_lf = pl.scan_parquet(self.metadata_dir / "best_performance.parquet")
+                self._publications_lf = self._load_publications_from_cache()
+                self._dev_ancestry_lf = self._load_dev_ancestry_from_cache()
+                self._quality_lf = self._load_quality_from_cache()
+                self._invalidate_derived(_CLEANED)
+        except Exception as exc:
+            log_message(message_type="prs_catalog:catalog_refresh_failed", error=str(exc))
+        finally:
+            with self._cache_lock:
+                self._catalog_refreshing = False
 
     def _load_metadata(self) -> None:
         """Load cleaned LazyFrames, using the fallback chain:
@@ -898,8 +943,10 @@ class PRSCatalog:
     def push_to_hf(self, token: str | None = None, repo_id: str | None = None) -> None:
         """Push cleaned metadata and scoring parquets to the combined HF dataset.
 
-        Builds cleaned metadata first if not present locally. Scoring parquets
-        must already exist in ``<cache_dir>/scores/``.
+        Always rebuilds the cleaned metadata from EBI's current sheets first: a
+        local copy may be the one this catalog pulled from Hugging Face, and
+        pushing it back would republish the old list. Scoring parquets must
+        already exist in ``<cache_dir>/scores/``.
 
         Args:
             token: HF API token. If None, loaded from .env / HF_TOKEN env var.
@@ -907,8 +954,7 @@ class PRSCatalog:
         """
         from just_prs.hf import push_pgs_catalog, DEFAULT_HF_CATALOG_REPO
 
-        if not self._has_cleaned_parquets():
-            self.build_cleaned_parquets()
+        self.build_cleaned_parquets()
 
         scores_dir = self._cache_dir / "scores"
         if not scores_dir.exists() or not any(scores_dir.glob("*_hmPOS_*.parquet")):

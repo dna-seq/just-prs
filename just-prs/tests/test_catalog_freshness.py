@@ -86,6 +86,26 @@ def test_an_expired_check_asks_again(tmp_path, monkeypatch, age):
     assert catalog._refresh_cleaned_parquets_if_newer() is True
 
 
+
+def test_a_running_catalog_picks_up_a_newer_published_list(tmp_path, monkeypatch):
+    """A long-running UI used to keep its first list until restart or ``reload()``."""
+    monkeypatch.setenv(CATALOG_MAX_AGE_ENV, "24")
+    catalog = PRSCatalog(cache_dir=tmp_path / "cache")
+    _plant_old_copy(catalog.metadata_dir, _OLD)
+    stamp = catalog.metadata_dir / ".catalog_checked_at"
+    stamp.touch()  # checked moments ago: the load keeps the planted copy
+    assert catalog._ensure_scores().select("pgs_id").collect()["pgs_id"].to_list() == ["PGS999999"]
+
+    catalog._catalog_checked_at = _OLD  # a day later, in the same process
+    os.utime(stamp, (_OLD, _OLD))
+    catalog._ensure_scores()
+    thread = getattr(catalog, "_catalog_refresh_thread", None)
+    if thread is not None:
+        thread.join(timeout=300)
+
+    loaded = set(catalog._ensure_scores().select("pgs_id").collect()["pgs_id"])
+    assert loaded == _published_pgs_ids(tmp_path)
+
 def test_a_metadata_sheet_older_than_ebis_is_stale(tmp_path):
     cached = tmp_path / "scores.parquet"
     assert metadata_sheet_is_stale("scores", cached) is True  # missing
@@ -97,3 +117,28 @@ def test_a_metadata_sheet_older_than_ebis_is_stale(tmp_path):
     now = time.time()
     os.utime(cached, (now, now))
     assert metadata_sheet_is_stale("scores", cached) is False
+
+
+def test_push_to_hf_publishes_ebis_current_list_not_the_local_copy(tmp_path, monkeypatch):
+    """A local copy may be the one pulled from HF; pushing it back republished the old list.
+
+    Only the upload itself is replaced, by a recorder: the rebuild runs on EBI's real sheets.
+    """
+    import just_prs.hf
+
+    catalog = PRSCatalog(cache_dir=tmp_path / "cache")
+    _plant_old_copy(catalog.metadata_dir, _OLD)
+    scores_dir = tmp_path / "cache" / "scores"
+    scores_dir.mkdir()
+    pl.DataFrame({"x": [1]}).write_parquet(scores_dir / "PGS000001_hmPOS_GRCh38.parquet")
+    pushed: dict[str, set[str]] = {}
+
+    def record(*, metadata_dir: Path, **_: object) -> None:
+        pushed["ids"] = set(pl.read_parquet(metadata_dir / "scores.parquet", columns=["pgs_id"])["pgs_id"])
+
+    monkeypatch.setattr(just_prs.hf, "push_pgs_catalog", record)
+    catalog.push_to_hf(token="unused")
+
+    assert pushed["ids"] != {"PGS999999"}, "the planted local copy was pushed"
+    raw = pl.read_parquet(catalog.raw_metadata_dir / "scores.parquet")
+    assert pushed["ids"] == set(raw["Polygenic Score (PGS) ID"])

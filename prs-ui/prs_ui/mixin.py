@@ -5000,6 +5000,9 @@ class PRSComputeStateMixin(rx.State, mixin=True):
                 reference_restoration=True,
             )
 
+        # The published strand-flip table (#16), read once; None until it is published.
+        strand_flips = _catalog.resolve_strand_flips(None, self.genome_build)  # type: ignore[attr-defined]
+
         step = 0
         for sample_label, sample_path, sample_genotypes, pgs_id in work_items:
             step += 1
@@ -5036,6 +5039,7 @@ class PRSComputeStateMixin(rx.State, mixin=True):
                         genotypes_lf=sample_genotypes,
                         reference_restoration=bool(self.reference_restoration),
                         reference_universe=reference_universe,
+                        strand_flips=strand_flips,
                     )
                 else:
                     result = compute_prs(
@@ -5048,6 +5052,7 @@ class PRSComputeStateMixin(rx.State, mixin=True):
                         genotypes_lf=sample_genotypes,
                         reference_restoration=bool(self.reference_restoration),
                         reference_universe=reference_universe,
+                        strand_flips=strand_flips,
                     )
 
             native_ancestry = pgs_native_superpopulation(

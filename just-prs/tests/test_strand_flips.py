@@ -230,3 +230,51 @@ def test_apply_keeps_row_order_and_keys_on_alleles(tmp_path: Path) -> None:
         ("T", "C", False), ("C", "T", True), ("A", None, False),
     ]
     assert out["effect_is_snv"].to_list() == [True, True, True]
+
+
+class TestPublishedTable:
+    """``PRSCatalog`` resolves ``<cache>/reference/strand_flips[_<build>].parquet``, pulling once."""
+
+    def test_filename_is_build_aware(self) -> None:
+        from just_prs.hf import strand_flips_filename
+
+        assert strand_flips_filename("GRCh38") == "strand_flips.parquet"
+        assert strand_flips_filename("GRCh37") == "strand_flips_GRCh37.parquet"
+
+    def test_local_table_is_used_without_a_pull(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+        import just_prs.hf as hf_mod
+        from just_prs.prs_catalog import PRSCatalog
+
+        def _no_network(*args: object, **kwargs: object) -> None:
+            raise AssertionError("a readable local table must not be pulled")
+
+        monkeypatch.setattr(hf_mod, "pull_strand_flips", _no_network)
+        table = _flips(tmp_path, _scoring([SPECIMEN_ROW]), PANEL_CT)
+        path = tmp_path / "reference" / "strand_flips_GRCh37.parquet"
+        path.parent.mkdir(parents=True)
+        table.write_parquet(path)
+        catalog = PRSCatalog(cache_dir=tmp_path)
+        assert catalog.strand_flips_path("GRCh37") == path
+        resolved = catalog.resolve_strand_flips(None, "GRCh37")
+        assert isinstance(resolved, pl.DataFrame)
+        assert resolved.equals(table)
+        explicit = table.head(0)
+        assert catalog.resolve_strand_flips(explicit, "GRCh37") is explicit
+
+    def test_unpublished_table_degrades_to_no_flips_and_asks_once(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        import just_prs.hf as hf_mod
+        from just_prs.prs_catalog import PRSCatalog
+
+        calls: list[str] = []
+
+        def _miss(local_dir: Path, genome_build: str = "GRCh38", **kwargs: object) -> None:
+            calls.append(genome_build)
+            return None
+
+        monkeypatch.setattr(hf_mod, "pull_strand_flips", _miss)
+        catalog = PRSCatalog(cache_dir=tmp_path)
+        assert catalog.strand_flips_path("GRCh38") is None
+        assert catalog.resolve_strand_flips(None, "GRCh38") is None
+        assert calls == ["GRCh38"]

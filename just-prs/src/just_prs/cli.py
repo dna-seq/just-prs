@@ -796,6 +796,10 @@ def compute(
         alias_names = {name.casefold() for name in _load_aliases(cache_dir.parent if cache_dir == DEFAULT_CACHE_DIR else cache_dir)}
         lookup_alias = vcf.strip() if vcf.strip().casefold() in alias_names else None
         root_cache = cache_dir.parent if cache_dir == DEFAULT_CACHE_DIR else cache_dir
+        from just_prs.scoring import resolve_cache_dir as _resolve_cache_dir
+
+        # The published strand-flip table (#16); absent until published, then nothing flips.
+        flips_path = PRSCatalog(cache_dir=_resolve_cache_dir()).strand_flips_path(build)
 
         def _lookup(pid: str) -> PRSResult | None:
             if policy is PrecomputedPolicy.OFF:
@@ -836,6 +840,7 @@ def compute(
                         reference_restoration=scope,
                         reference_universe_path=universe_path,
                         sample_build=sample_build,
+                        strand_flips=flips_path,
                     ),
                 )
             except PrecomputedMiss as exc:
@@ -867,6 +872,7 @@ def compute(
                     reference_restoration=scope,
                     reference_universe_path=universe_path,
                     sample_build=sample_build,
+                    strand_flips=flips_path,
                 )
                 for item in batch.results:
                     item.computation_source = item.computation_source or "computed"

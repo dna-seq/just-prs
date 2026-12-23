@@ -71,6 +71,7 @@ from just_prs.prs import (
     compute_prs,
     prepare_reference_universe,
 )
+from just_prs.strand import StrandFlips
 from just_prs.sample_scores import (
     PrecomputedPolicy,
     lookup_precomputed_prs,
@@ -272,6 +273,7 @@ class PRSCatalog:
         self._ref_dist_by_sex_cache: dict[str, pl.LazyFrame | None] = {}
         self._ref_dist_refresh_attempted: set[str] = set()
         self._ref_dist_source: dict[str, str] = {}
+        self._strand_flips_checked: set[str] = set()
 
     def __getstate__(self) -> dict[str, Path]:
         """Send configuration only. Locks, scans and materialized data are process-local."""
@@ -1717,6 +1719,47 @@ class PRSCatalog:
                 logger.debug("Reference-allele universe HF pull failed: %s", exc)
         return path if path.exists() else None
 
+    def strand_flips_path(self, genome_build: str = "GRCh38") -> Path | None:
+        """The published strand-flip table (#16) for a build, pulled from HF on a miss.
+
+        ``<cache>/reference/strand_flips[_<build>].parquet`` (``hf.strand_flips_filename``),
+        gated on readability like the reference-allele universe. HF is asked at most once
+        per build and catalog instance, so a table that is not published yet costs one
+        request, not one per score. Returns None when it is unavailable: then nothing
+        flips, and an eliot message says so.
+        """
+        from just_prs.hf import pull_strand_flips, strand_flips_filename
+
+        ref_dir = self._cache_dir / "reference"
+        path = ref_dir / strand_flips_filename(genome_build)
+        if needs_pull(path) and genome_build not in self._strand_flips_checked:
+            self._strand_flips_checked.add(genome_build)
+            try:
+                pull_strand_flips(ref_dir, genome_build=genome_build)
+            except Exception as exc:
+                log_message(
+                    message_type="prs_catalog:strand_flips_pull_failed",
+                    genome_build=genome_build,
+                    error=str(exc),
+                )
+        if path.exists():
+            return path
+        log_message(
+            message_type="prs_catalog:strand_flips_unavailable",
+            genome_build=genome_build,
+            path=str(path),
+        )
+        return None
+
+    def resolve_strand_flips(
+        self, strand_flips: StrandFlips | None, genome_build: str
+    ) -> StrandFlips | None:
+        """An explicit table wins; otherwise the published one, read once for a batch."""
+        if strand_flips is not None:
+            return strand_flips
+        path = self.strand_flips_path(genome_build)
+        return pl.read_parquet(path) if path is not None else None
+
     def prepare_reference_universe(
         self,
         genome_build: str = "GRCh38",
@@ -1829,6 +1872,7 @@ class PRSCatalog:
         ancestry_include_prive: bool = False,
         ancestry_include_aadr: bool = False,
         precomputed_policy: str = PrecomputedPolicy.AUTO.value,
+        strand_flips: StrandFlips | None = None,
     ) -> PRSResult:
         """Compute PRS for a VCF file against a single PGS score.
 
@@ -1840,7 +1884,9 @@ class PRSCatalog:
         be reused *and* best performance attached in one call (F23). ``reference_restoration``
         (``True`` for WGS, a ``Chip`` for arrays, or ``False`` to disable) fills missing
         reference alleles from the precomputed REF universe (pulled from HF on cache miss)
-        so absent loci recover coverage within the chosen scope.
+        so absent loci recover coverage within the chosen scope. ``strand_flips`` overrides the
+        published strand-flip table (#16, :meth:`strand_flips_path`), which is used by default;
+        when it is not published nothing flips.
         """
         with start_action(
             action_type="prs_catalog:compute_prs",
@@ -1877,6 +1923,7 @@ class PRSCatalog:
                     ),
                     reference_universe=reference_universe,
                     sample_build=sample_build,
+                    strand_flips=self.resolve_strand_flips(strand_flips, genome_build),
                 ),
             )
             if attach_performance:
@@ -1907,6 +1954,7 @@ class PRSCatalog:
         ancestry_include_prive: bool = False,
         ancestry_include_aadr: bool = False,
         precomputed_policy: str = PrecomputedPolicy.AUTO.value,
+        strand_flips: StrandFlips | None = None,
     ) -> "PRSBatchResult":
         """Compute PRS for a VCF file against multiple PGS scores.
 
@@ -1915,7 +1963,8 @@ class PRSCatalog:
         auto-retries once on corrupt parquet caches. ``reference_restoration``
         (``True`` for WGS, a ``Chip`` for arrays, ``False`` to disable) fills
         missing reference alleles from the precomputed REF universe within the
-        chosen scope (the universe is resolved once before the loop).
+        chosen scope (the universe is resolved once before the loop). The strand-flip
+        table (``strand_flips``, else the published one) is read once as well.
 
         Uses cached metadata for trait lookup instead of per-score REST API calls.
         """
@@ -1941,6 +1990,9 @@ class PRSCatalog:
             reference_universe = self.prepare_reference_universe(
                 genome_build, reference_restoration=reference_restoration
             )
+
+        # The strand-flip table is read once for the whole batch (#16).
+        flips = self.resolve_strand_flips(strand_flips, genome_build)
 
         with start_action(
             action_type="prs_catalog:compute_prs_batch",
@@ -1995,6 +2047,7 @@ class PRSCatalog:
                             genotype_input_mode=genotype_input_mode,
                             reference_restoration=reference_restoration,
                             reference_universe=reference_universe,
+                            strand_flips=flips,
                         )
                     else:
                         result = compute_prs(
@@ -2008,6 +2061,7 @@ class PRSCatalog:
                             genotype_input_mode=genotype_input_mode,
                             reference_restoration=reference_restoration,
                             reference_universe=reference_universe,
+                            strand_flips=flips,
                         )
 
                     results.append(result)
@@ -2043,6 +2097,7 @@ class PRSCatalog:
                                         genotype_input_mode=genotype_input_mode,
                                         reference_restoration=reference_restoration,
                                         reference_universe=reference_universe,
+                                        strand_flips=flips,
                                     )
                                 else:
                                     result = compute_prs(
@@ -2056,6 +2111,7 @@ class PRSCatalog:
                                         genotype_input_mode=genotype_input_mode,
                                         reference_restoration=reference_restoration,
                                         reference_universe=reference_universe,
+                                        strand_flips=flips,
                                     )
                                 results.append(result)
                                 outcomes.append(PRSBatchOutcome(

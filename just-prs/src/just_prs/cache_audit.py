@@ -115,11 +115,11 @@ CACHE_MANIFEST: dict[str, ManifestEntry] = {
     ),
     "percentiles": ManifestEntry(
         artifact_class=ArtifactClass.RUNTIME,
-        note="Reference distributions, quality + audit sidecars, chip coverage",
+        note="Reference distributions, quality + audit sidecars, chip coverage; precomputed reference-allele universes and strand-flip tables",
     ),
     "reference": ManifestEntry(
         artifact_class=ArtifactClass.RUNTIME,
-        note="Reference-allele universes pulled from HF",
+        note="Reference-allele universes and strand-flip tables (strand_flips[_<build>].parquet) pulled from HF",
     ),
     "ancestry": ManifestEntry(
         artifact_class=ArtifactClass.RUNTIME,

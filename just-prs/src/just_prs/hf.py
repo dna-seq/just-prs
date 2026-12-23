@@ -630,6 +630,78 @@ def pull_reference_allele_universe(
             return None
 
 
+STRAND_FLIPS_FILE = "strand_flips.parquet"
+
+
+def strand_flips_filename(genome_build: str = "GRCh38") -> str:
+    """Build-aware filename of the strand-flip table (#16): GRCh38 unsuffixed, others ``_<build>``."""
+    if genome_build == "GRCh38":
+        return STRAND_FLIPS_FILE
+    return f"strand_flips_{genome_build}.parquet"
+
+
+def push_strand_flips(
+    parquet_path: Path,
+    repo_id: str = DEFAULT_HF_CATALOG_REPO,
+    token: str | None = None,
+    genome_build: str = "GRCh38",
+) -> None:
+    """Upload the strand-flip table to the catalog HF repo.
+
+    Stored as ``data/reference/strand_flips[_<build>].parquet``: one row per scoring
+    row given on the reverse strand (``pgs_id, chrom, pos, effect_allele,
+    other_allele`` → flipped alleles), decided once from the 1000G panel's sites
+    (``just_prs.strand``) and applied by every matcher.
+    """
+    filename = strand_flips_filename(genome_build)
+    resolved_token = _resolve_token(token)
+    with start_action(
+        action_type="hf:push_strand_flips",
+        repo_id=repo_id,
+        genome_build=genome_build,
+    ):
+        _configure_hf_timeouts()
+        api = HfApi(token=resolved_token)
+        api.create_repo(repo_id=repo_id, repo_type="dataset", exist_ok=True)
+        api.upload_file(
+            path_or_fileobj=str(parquet_path),
+            path_in_repo=f"{HF_REFERENCE_PREFIX}/{filename}",
+            repo_id=repo_id,
+            repo_type="dataset",
+        )
+
+
+def pull_strand_flips(
+    local_dir: Path,
+    repo_id: str = DEFAULT_HF_CATALOG_REPO,
+    token: str | None = None,
+    genome_build: str = "GRCh38",
+) -> Path | None:
+    """Download the strand-flip table into ``local_dir`` (``<cache>/reference/``).
+
+    Returns the local path, or None if the repo does not host it yet.
+    """
+    from huggingface_hub.errors import EntryNotFoundError, RepositoryNotFoundError
+
+    filename = strand_flips_filename(genome_build)
+    resolved_token = _resolve_token(token)
+    with start_action(
+        action_type="hf:pull_strand_flips",
+        repo_id=repo_id,
+        genome_build=genome_build,
+    ):
+        local_dir.mkdir(parents=True, exist_ok=True)
+        try:
+            return _pull_flat(
+                repo_id=repo_id,
+                hf_path=f"{HF_REFERENCE_PREFIX}/{filename}",
+                local_dir=local_dir,
+                token=resolved_token,
+            )
+        except (EntryNotFoundError, RepositoryNotFoundError):
+            return None
+
+
 HF_METADATA_PREFIX = "data/metadata"
 CURATION_FILES = (
     "score_annotations.parquet",

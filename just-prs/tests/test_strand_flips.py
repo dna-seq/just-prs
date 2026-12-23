@@ -458,3 +458,109 @@ class TestReferenceScorer:
         assert rewritten["variants_strand_flipped"].unique().to_list() == [1]
         # The scores were not recomputed, so the file stays stale for the next batch.
         assert rewritten["scores_version"].unique().to_list() == [3]
+
+
+class TestSampleScoreFingerprints:
+    """A published sample score made without a score's flip rows is stale once the table lists it."""
+
+    @staticmethod
+    def _scoring_parquet(scores: Path, pgs_id: str) -> Path:
+        path = scores / f"{pgs_id}_hmPOS_GRCh38.parquet"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        pl.DataFrame({
+            "hm_chr": [SITE[0]], "hm_pos": [SITE[1]], "effect_allele": ["G"], "effect_weight": [1.0],
+        }).write_parquet(path)
+        return path
+
+    def test_no_flip_rows_keep_the_pre_16_digest(self, tmp_path: Path) -> None:
+        import hashlib
+
+        from just_prs.sample_scores.fingerprints import scoring_file_fingerprint
+
+        path = self._scoring_parquet(tmp_path / "scores", PGS)
+        # The version-1 digest as it was computed before #16: header, name, bytes.
+        legacy = hashlib.sha256()
+        legacy.update(b"scoring_file_fingerprint_v1\n")
+        legacy.update(path.name.encode() + b"\n")
+        legacy.update(path.read_bytes())
+        assert scoring_file_fingerprint(path) == legacy.hexdigest()
+        empty = pl.DataFrame(schema=dict.fromkeys(STRAND_FLIP_COLUMNS, pl.Utf8))
+        assert scoring_file_fingerprint(path, empty) == legacy.hexdigest()
+
+    def test_flip_rows_change_the_digest_in_any_order(self, tmp_path: Path) -> None:
+        from just_prs.sample_scores.fingerprints import scoring_file_fingerprint
+
+        path = self._scoring_parquet(tmp_path / "scores", PGS)
+        rows = pl.concat([
+            _flips(tmp_path, _scoring([SPECIMEN_ROW]), PANEL_CT),
+            _flips(tmp_path, _scoring([{"effect_allele": "G", "other_allele": "A"}]), PANEL_CT),
+        ])
+        with_flips = scoring_file_fingerprint(path, rows)
+        assert with_flips != scoring_file_fingerprint(path)
+        assert scoring_file_fingerprint(path, rows.reverse()) == with_flips
+        assert scoring_file_fingerprint(path, rows.head(1)) != with_flips
+
+    def test_engine_and_lookup_agree_and_ignore_other_scores(self, tmp_path: Path) -> None:
+        from just_prs.sample_scores.engine import _scoring_fingerprint_for
+        from just_prs.sample_scores.fingerprints import scoring_file_fingerprint
+        from just_prs.sample_scores.lookup import _optional_scoring_fingerprint
+        from just_prs.strand import flips_for_score
+
+        scores = tmp_path / "scores"
+        path = self._scoring_parquet(scores, PGS)
+        self._scoring_parquet(scores, "PGS_OTHER")
+        flips = _flips(tmp_path, _scoring([SPECIMEN_ROW]), PANEL_CT)
+        table = tmp_path / "reference" / "strand_flips.parquet"
+        table.parent.mkdir()
+        flips.write_parquet(table)
+
+        expected = scoring_file_fingerprint(path, flips_for_score(flips, PGS))
+        assert expected != scoring_file_fingerprint(path)
+        assert _scoring_fingerprint_for(PGS, "GRCh38", scores, {}, flips) == expected
+        assert _optional_scoring_fingerprint(PGS, "GRCh38", scores, tmp_path) == expected
+        other = scores / "PGS_OTHER_hmPOS_GRCh38.parquet"
+        assert _scoring_fingerprint_for("PGS_OTHER", "GRCh38", scores, {}, flips) == scoring_file_fingerprint(other)
+
+    def test_worker_scores_and_fingerprints_with_the_table(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        from just_prs.sample_scores.checkpoints import CheckpointMeta
+        from just_prs.sample_scores.engine import (
+            CheckpointWork, PreparedSample, WorkerWorkOrder, run_worker,
+        )
+        from just_prs.sample_scores.fingerprints import scoring_file_fingerprint
+        from just_prs.sample_scores.models import UNRESTORED_PROFILE_ID, SampleRecord
+        from just_prs.strand import flips_for_score
+
+        monkeypatch.setattr("just_prs.sample_scores.engine.recycle_reason", lambda snap, budget_bytes=None: None)
+        genome = tmp_path / "anton.parquet"
+        _genotypes([(SITE[0], SITE[1], "C", "T", "0/1"), ("1", 1000, "A", "G", "0/1")]).write_parquet(genome)
+        scores = tmp_path / "scores"
+        path = self._scoring_parquet(scores, PGS)
+        flips = _flips(tmp_path, _scoring([SPECIMEN_ROW]), PANEL_CT)
+        table = tmp_path / "reference" / "strand_flips.parquet"
+        table.parent.mkdir()
+        flips.write_parquet(table)
+        record = SampleRecord(
+            sample_id="anton", aliases=[], display_name="anton", license="CC0", publication_allowed=True,
+            consent_basis="test", source_sha256="a" * 64, genotype_sha256_v1="b" * 64,
+        )
+        meta = CheckpointMeta(
+            checkpoint_key="flips", score_profile_id=UNRESTORED_PROFILE_ID, pgs_ids=[PGS],
+            scoring_set_fingerprint="deferred", sample_set_genotype_fingerprint="g" * 64, n_rows=1,
+        )
+        order = WorkerWorkOrder(
+            cache_dir=str(tmp_path), scores_cache=str(scores), profile_id=UNRESTORED_PROFILE_ID,
+            genome_build="GRCh38", reference_restoration=False, strand_flips_path=str(table),
+            samples=[PreparedSample(record=record, parquet_path=str(genome), vcf_path="anton.vcf")],
+            checkpoints=[CheckpointWork(meta=meta, scoring_fingerprints={})],
+            just_prs_version="0.0.0", computed_at="2026-12-23T00:00:00+00:00",
+        )
+        report = run_worker(order)
+        assert report.n_ok == 1
+        parts = list((tmp_path / "sample_scores" / "parts" / "runtime" / UNRESTORED_PROFILE_ID).glob("*.parquet"))
+        assert len(parts) == 1
+        row = pl.read_parquet(parts[0]).row(0, named=True)
+        assert row["score"] == pytest.approx(1.0)
+        assert row["scoring_fingerprint"] == scoring_file_fingerprint(path, flips_for_score(flips, PGS))
+

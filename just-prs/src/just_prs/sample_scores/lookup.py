@@ -9,7 +9,7 @@ import polars as pl
 from eliot import log_message, start_action
 
 from just_prs.models import PRSResult
-from just_prs.sample_scores.fingerprints import scoring_file_fingerprint
+from just_prs.sample_scores.fingerprints import local_strand_flips_path, scoring_file_fingerprint
 from just_prs.sample_scores.identity import resolve_sample
 from just_prs.sample_scores.models import (
     DEFAULT_SAMPLE_SCORES_REPO,
@@ -39,11 +39,21 @@ def _optional_scoring_fingerprint(
     pgs_id: str,
     genome_build: str,
     scores_cache: Path,
+    cache_dir: Path,
 ) -> str | None:
+    """The scoring fingerprint the engine would publish, strand flips included (#16).
+
+    The flip table is the one in ``<cache>/reference/`` (``PRSCatalog`` and
+    ``prs compute`` pull it before looking up); without it a listed score's
+    digest differs from the published one and the lookup misses.
+    """
+    from just_prs.strand import flips_for_score
+
     path = scoring_parquet_path(pgs_id, scores_cache, genome_build)
     if not parquet_cache_is_readable(path):
         return None
-    return scoring_file_fingerprint(path)
+    flips = local_strand_flips_path(cache_dir, genome_build)
+    return scoring_file_fingerprint(path, flips_for_score(flips, pgs_id))
 
 
 def lookup_precomputed_prs(
@@ -132,6 +142,7 @@ def lookup_precomputed_prs(
             pgs_id,
             genome_build,
             scores_cache if scores_cache is not None else root / "scores",
+            root,
         )
         row = lookup_runtime_row(
             sample_id=sample.sample_id,

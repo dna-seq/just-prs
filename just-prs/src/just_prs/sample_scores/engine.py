@@ -26,7 +26,7 @@ from collections.abc import Callable
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from pydantic import BaseModel, Field
 
@@ -74,7 +74,12 @@ from just_prs.sample_scores.publish import (
     runtime_row_from_result,
 )
 from just_prs.prs import PreparedGenotypeTables
+from just_prs.sample_scores.fingerprints import local_strand_flips_path
+from just_prs.strand import StrandFlips, flips_for_score
 from just_prs.scoring import ensure_scoring_file, resolve_cache_dir, scoring_parquet_path
+
+if TYPE_CHECKING:
+    import polars as pl
 
 DEFAULT_CHECKPOINT_SIZE = 10
 
@@ -104,6 +109,7 @@ class WorkerWorkOrder(BaseModel):
     reference_restoration: bool
     universe_path: str | None = None
     universe_fingerprint: str | None = None
+    strand_flips_path: str | None = None
     samples: list[PreparedSample]
     checkpoints: list[CheckpointWork]
     traits: dict[str, str] = Field(default_factory=dict)
@@ -464,6 +470,7 @@ def record_worker_crash_failures(
     just_prs_version: str,
     computed_at: str,
     error: str,
+    strand_flips: StrandFlips | None = None,
 ) -> int:
     """Persist failed rows for a checkpoint the worker could not finish."""
     filled = materialize_checkpoint_fingerprints(
@@ -472,6 +479,7 @@ def record_worker_crash_failures(
         profile,
         {},
         universe_fp=universe_fp,
+        strand_flips=strand_flips,
     )
     rows = [
         failed_runtime_row(
@@ -520,12 +528,21 @@ def _catalog_pgs_ids(
     return ids
 
 
+def _load_strand_flips(path: Path | None) -> pl.DataFrame | None:
+    """Read the strand-flip table once per process; None when there is none."""
+    import polars as pl
+
+    return pl.read_parquet(path) if path is not None else None
+
+
 def _scoring_fingerprint_for(
     pgs_id: str,
     genome_build: str,
     scores_cache: Path,
     cache: dict[str, str],
+    strand_flips: StrandFlips | None = None,
 ) -> str:
+    """File-byte fingerprint of one score plus its strand-flip rows (#16); cached per PGS ID."""
     from just_prs.sample_scores.fingerprints import scoring_file_fingerprint
 
     if pgs_id in cache:
@@ -539,7 +556,7 @@ def _scoring_fingerprint_for(
         ).hexdigest()
         cache[pgs_id] = digest
         return digest
-    digest = scoring_file_fingerprint(path)
+    digest = scoring_file_fingerprint(path, flips_for_score(strand_flips, pgs_id))
     cache[pgs_id] = digest
     return digest
 
@@ -558,8 +575,9 @@ def current_scoring_fingerprints(
             | completed_pgs_for_profile(cache_dir, RESTORED_PROFILE_ID)
         )
     cache: dict[str, str] = {}
+    flips = _load_strand_flips(local_strand_flips_path(cache_dir, "GRCh38"))
     return {
-        pgs_id: _scoring_fingerprint_for(pgs_id, "GRCh38", scores, cache)
+        pgs_id: _scoring_fingerprint_for(pgs_id, "GRCh38", scores, cache, flips)
         for pgs_id in ids
     }
 
@@ -607,6 +625,7 @@ def plan_checkpoints(
     batch_size: int | None = None,
     log: Callable[[str], None] | None = None,
     defer_fingerprints: bool = False,
+    strand_flips: StrandFlips | None = None,
 ) -> list[CheckpointWork]:
     """Split the PGS list into deterministic checkpoint work items.
 
@@ -647,7 +666,7 @@ def plan_checkpoints(
                 )
             fps = {
                 pgs_id: _scoring_fingerprint_for(
-                    pgs_id, profile.genome_build, scores_cache, fingerprint_cache
+                    pgs_id, profile.genome_build, scores_cache, fingerprint_cache, strand_flips
                 )
                 for pgs_id in batch
             }
@@ -686,13 +705,14 @@ def materialize_checkpoint_fingerprints(
     fingerprint_cache: dict[str, str],
     *,
     universe_fp: str | None,
+    strand_flips: StrandFlips | None = None,
 ) -> CheckpointWork:
     """Fill file-byte scoring fingerprints and the real checkpoint key."""
     if work.scoring_fingerprints and work.meta.scoring_set_fingerprint != "deferred":
         return work
     fps = {
         pgs_id: _scoring_fingerprint_for(
-            pgs_id, profile.genome_build, scores_cache, fingerprint_cache
+            pgs_id, profile.genome_build, scores_cache, fingerprint_cache, strand_flips
         )
         for pgs_id in work.meta.pgs_ids
     }
@@ -725,8 +745,13 @@ def score_checkpoint(
     computed_at: str,
     duckdb_limit: str,
     genotype_tables: PreparedGenotypeTables | None = None,
+    strand_flips: StrandFlips | None = None,
 ) -> list[RuntimeResultRow]:
-    """Prepare each PGS once, then score every public sample."""
+    """Prepare each PGS once, then score every public sample.
+
+    ``strand_flips`` is the strand-flip table (#16): the engine applies it and
+    the scoring fingerprint includes this score's rows of it.
+    """
     import polars as pl
     from just_prs.prs import compute_prs_duckdb
 
@@ -736,6 +761,7 @@ def score_checkpoint(
         profile,
         {},
         universe_fp=universe_fp,
+        strand_flips=strand_flips,
     )
     import gc
 
@@ -782,6 +808,7 @@ def score_checkpoint(
                     reference_restoration=profile.reference_restoration,
                     reference_universe=universe if profile.reference_restoration else None,
                     sample_build=sample.record.genome_build,
+                    strand_flips=strand_flips,
                 )
                 rows.append(
                     runtime_row_from_result(
@@ -835,6 +862,7 @@ def run_worker(
     budget = sample_score_memory_budget_bytes()
     report = WorkerReport(profile_id=order.profile_id)
     fingerprint_cache: dict[str, str] = {}
+    strand_flips = _load_strand_flips(Path(order.strand_flips_path) if order.strand_flips_path else None)
     pgs_done = order.pgs_already_done
     checkpoint_done = order.checkpoints_already_done
     pgs_total = order.pgs_total or sum(len(item.meta.pgs_ids) for item in order.checkpoints) + pgs_done
@@ -869,6 +897,7 @@ def run_worker(
                 profile,
                 fingerprint_cache,
                 universe_fp=order.universe_fingerprint,
+                strand_flips=strand_flips,
             )
             started = time.perf_counter()
             rows = score_checkpoint(
@@ -883,6 +912,7 @@ def run_worker(
                 computed_at=order.computed_at,
                 duckdb_limit=duckdb_limit,
                 genotype_tables=genotype_tables,
+                strand_flips=strand_flips,
             )
             n_ok = sum(1 for row in rows if row.status == "ok")
             n_failed = len(rows) - n_ok
@@ -1040,6 +1070,7 @@ def run_phase(
     retry_failed: bool = False,
     repair_invalid: bool = False,
     current_scoring_fingerprints: dict[str, str] | None = None,
+    strand_flips_path: Path | None = None,
 ) -> PhaseProgress:
     """Resume missing checkpoints with recycled workers.
 
@@ -1112,6 +1143,7 @@ def run_phase(
             reference_restoration=profile.reference_restoration,
             universe_path=str(universe_path) if universe_path else None,
             universe_fingerprint=universe_fp if profile.reference_restoration else None,
+            strand_flips_path=str(strand_flips_path) if strand_flips_path else None,
             samples=prepared,
             checkpoints=remaining,
             traits=traits,
@@ -1181,6 +1213,7 @@ def run_phase(
                 just_prs_version=just_prs_version,
                 computed_at=computed_at,
                 error=crash_error,
+                strand_flips=_load_strand_flips(strand_flips_path),
             )
             progress.n_failed += n_failed
             emit(
@@ -1268,6 +1301,14 @@ def score_public_samples_pgs_major(
             )
             universe_path = catalog._reference_universe_path("GRCh38")
 
+    # The strand-flip table (#16): pulled here once, then read from <cache>/reference/
+    # by every worker and fingerprint, so scoring and lookup agree on it.
+    catalog.strand_flips_path("GRCh38")
+    strand_flips_path = local_strand_flips_path(root, "GRCh38")
+    strand_flips = _load_strand_flips(strand_flips_path)
+    if strand_flips_path is None:
+        emit("Sample scores: no published strand-flip table; scoring without strand flips")
+
     current_fps: dict[str, str] | None = None
     if repair_invalid and skip_existing:
         existing_ids = sorted(
@@ -1275,7 +1316,9 @@ def score_public_samples_pgs_major(
             | completed_pgs_for_profile(root, RESTORED_PROFILE_ID)
         )
         current_fps = {
-            pgs_id: _scoring_fingerprint_for(pgs_id, "GRCh38", scores_cache, fingerprint_cache)
+            pgs_id: _scoring_fingerprint_for(
+                pgs_id, "GRCh38", scores_cache, fingerprint_cache, strand_flips
+            )
             for pgs_id in existing_ids
         }
         emit(
@@ -1295,6 +1338,7 @@ def score_public_samples_pgs_major(
             universe_fp=universe_fp,
             log=emit,
             defer_fingerprints=True,
+            strand_flips=strand_flips,
         )
         if not skip_existing:
             for meta_path in (root / "sample_scores" / "parts" / "runtime" / profile_id).glob("*.parquet"):
@@ -1319,6 +1363,7 @@ def score_public_samples_pgs_major(
             retry_failed=retry_failed and skip_existing,
             repair_invalid=repair_invalid and skip_existing,
             current_scoring_fingerprints=current_fps,
+            strand_flips_path=strand_flips_path,
             log=emit,
         )
         progress.n_total += len(ids) * len(prepared)
@@ -1359,6 +1404,7 @@ def expected_checkpoint_keys(
         from just_prs.sample_scores.fingerprints import reference_universe_fingerprint
 
         universe_fp = reference_universe_fingerprint(Path(universe_path))
+    strand_flips = _load_strand_flips(local_strand_flips_path(cache_dir, "GRCh38"))
     planned_by_profile: dict[str, list[CheckpointWork]] = {}
     for profile in SCORE_PROFILES.values():
         planned_by_profile[profile.score_profile_id] = plan_checkpoints(
@@ -1368,5 +1414,6 @@ def expected_checkpoint_keys(
             scores_cache,
             fingerprint_cache,
             universe_fp=universe_fp,
+            strand_flips=strand_flips,
         )
     return reconcile_checkpoint_keys(planned_by_profile, cache_dir)

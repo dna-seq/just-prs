@@ -1895,6 +1895,9 @@ class PRSCatalog:
         ):
             info = self.score_info_row(pgs_id)
             trait = info["trait_reported"] if info else None
+            # Resolved before the lookup: a published result's fingerprint includes the
+            # score's flip rows, read from the same <cache>/reference/ file.
+            flips = self.resolve_strand_flips(strand_flips, genome_build)
 
             result = resolve_official_prs(
                 policy=precomputed_policy,
@@ -1923,7 +1926,7 @@ class PRSCatalog:
                     ),
                     reference_universe=reference_universe,
                     sample_build=sample_build,
-                    strand_flips=self.resolve_strand_flips(strand_flips, genome_build),
+                    strand_flips=flips,
                 ),
             )
             if attach_performance:

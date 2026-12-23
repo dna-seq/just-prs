@@ -8,18 +8,25 @@ from pathlib import Path
 import polars as pl
 
 from just_prs.prs import _normalize_scoring_columns, is_dosage_weight_format
+from just_prs.strand import STRAND_FLIP_COLUMNS
 
 SCORING_FINGERPRINT_VERSION = 1
 SCORING_FILE_FINGERPRINT_VERSION = 1
 UNIVERSE_FINGERPRINT_VERSION = 1
+STRAND_FLIPS_FINGERPRINT_VERSION = 1
 
 
-def scoring_file_fingerprint(path: Path) -> str:
-    """SHA-256 of a scoring parquet's bytes. Never materializes the table.
+def scoring_file_fingerprint(path: Path, strand_flip_rows: pl.DataFrame | None = None) -> str:
+    """SHA-256 of a scoring parquet's bytes plus the score's strand-flip rows.
 
     Used for checkpoint keys and lookup so planning 5k+ catalog files stays
     bounded. A byte change (weights, positions, or a re-parse) invalidates
     the key. In-memory logical identity is ``scoring_fingerprint``.
+
+    ``strand_flip_rows`` are this score's rows of the strand-flip table (#16,
+    ``strand.flips_for_score``). They are what the engines scored, so a result
+    made without them is stale once the table lists the score. A score with no
+    flip rows keeps the digest it had before #16, byte for byte.
     """
     digest = hashlib.sha256()
     digest.update(f"scoring_file_fingerprint_v{SCORING_FILE_FINGERPRINT_VERSION}\n".encode())
@@ -30,7 +37,23 @@ def scoring_file_fingerprint(path: Path) -> str:
             if not chunk:
                 break
             digest.update(chunk)
+    if strand_flip_rows is not None and strand_flip_rows.height > 0:
+        digest.update(f"strand_flips_v{STRAND_FLIPS_FINGERPRINT_VERSION}\n".encode())
+        columns = [c for c in STRAND_FLIP_COLUMNS if c != "pgs_id"]
+        for row in strand_flip_rows.select(columns).unique().sort(columns, nulls_last=True).iter_rows():
+            digest.update(("\t".join("" if part is None else str(part) for part in row) + "\n").encode())
     return digest.hexdigest()
+
+
+def local_strand_flips_path(cache_dir: Path, genome_build: str = "GRCh38") -> Path | None:
+    """The strand-flip table already in ``<cache>/reference/``, if readable. Never pulls.
+
+    ``PRSCatalog.strand_flips_path`` pulls it; fingerprinting reads the same file.
+    """
+    from just_prs.hf import needs_pull, strand_flips_filename
+
+    path = cache_dir / "reference" / strand_flips_filename(genome_build)
+    return None if needs_pull(path) else path
 
 
 def scoring_fingerprint(scoring: pl.DataFrame | pl.LazyFrame) -> str:

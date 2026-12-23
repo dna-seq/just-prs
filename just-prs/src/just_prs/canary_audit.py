@@ -542,6 +542,8 @@ def score_canary_catalog(
             continue
 
         parquet = _normalized_canary_parquet(cache_dir, sample)
+        # The published strand-flip table (#16), as the reference curves were scored.
+        strand_flips = catalog.resolve_strand_flips(None, build)
         for index, pgs_id in enumerate(todo, start=1):
             try:
                 result = compute_prs_duckdb(
@@ -551,6 +553,7 @@ def score_canary_catalog(
                     cache_dir=cache_dir / "scores",
                     pgs_id=pgs_id,
                     genotypes_parquet=str(parquet),
+                    strand_flips=strand_flips,
                 )
                 pctl = catalog.percentile_full(
                     result.score,

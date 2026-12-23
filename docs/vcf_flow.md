@@ -152,8 +152,31 @@ anchor base with any SNV at the same position.
   karyotype, the caller's ploidy model (`sex_aware` / `diploid`) and the
   inferred karyotype as parquet metadata; read them with
   `normalize.read_genotype_provenance`.
-- No strand flipping: harmonized scoring files are on the forward strand. An
-  effect allele that is neither REF nor any ALT of an SNV record scores 0.
+- **Strand-flipped SNV rows are complemented once, per row, before matching**
+  ([#16](https://github.com/dna-seq/just-prs/issues/16)). Most harmonized rows are
+  on the forward strand, but some are not (PGS003429's rsID-crosswalk rows give
+  effect `G` at a C>T site). Before #16 such a row matched any SNV record and
+  scored dose 0, while the reference scorer left it unmatched. `just_prs.strand`
+  decides it from the reference panel's SNV records at the row's position, never
+  from one sample's record (which cannot tell a flip from a locus restored from
+  REF, a third allele or an array's `ref=alt` hom): the row flips when the site
+  holds the complement of its effect allele and not the allele itself, the site
+  is neither palindromic (A and T, or C and G) nor multi-allelic, and a one-base
+  author `other_allele` is absent while its complement is present (a multi-base
+  one holds the row; `hm_inferOtherAllele` is not read). PAR1/PAR2 are named X.
+  The decisions are built once per build into `strand_flips[_<build>].parquet`
+  (pipeline asset `strand_flips`, published to `data/reference/` in
+  `just-dna-seq/pgs-catalog`). The engines take it as `strand_flips=` (a frame or
+  path; `None` flips nothing and nothing is fetched) and complement the listed
+  rows right after column normalization, before restoration, matching, dosage and
+  ploidy: the effect allele, a one-base `other_allele` and a one-base author
+  `reference_allele` become their complements. `PRSCatalog`, `prs compute`,
+  `prs contributions` and the UI pass the published table (absent until it is
+  published: then nothing flips). `PRSResult.variants_strand_flipped` counts the
+  rows flipped, and a contributions row carries `strand_flipped`. The reference
+  scorer decides the same rows from the panel it scans (`REFERENCE_SCORES_VERSION`
+  4). An effect allele that is neither REF nor any ALT of an SNV record, and is
+  not a flipped row, still scores 0.
 - Scores the additive sum only approximates (dominant/recessive/interaction/
   diplotype/haplotype rows, ratio-scale weights, ignored per-dosage weights) are
   still summed additively, and listed in `PRSResult.model_flags`.

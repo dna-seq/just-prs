@@ -1,0 +1,232 @@
+"""Strand-flipped SNV rows (#16): one decision per row from the panel's site, applied by every matcher.
+
+The type specimen is PGS003429's rsID-crosswalk row: effect ``G`` at chr8:2362286, a site the
+1000G panel (and the sample) hold as C>T. Before #16 both sample engines scored that row as
+matched with dose 0 (any SNV record is compatible with an SNV row), while the reference scorer
+left it unmatched. With the flip table the row is effect ``C`` everywhere.
+"""
+
+from __future__ import annotations
+
+from pathlib import Path
+
+import polars as pl
+import pytest
+
+from just_prs.models import PRSResult
+from just_prs.prs import compute_prs, compute_prs_duckdb
+from just_prs.strand import (
+    STRAND_FLIP_COLUMNS,
+    apply_strand_flips,
+    decide_strand_flips,
+    scoring_rows_for_flips,
+)
+
+PGS = "PGS_FLIPTEST"
+SITE = ("8", 2362286)
+
+
+def _pvar_parquet(path: Path, records: list[tuple[str, int, str, str]]) -> Path:
+    """A parsed-pvar parquet as ``reference.parse_pvar`` writes it."""
+    pl.DataFrame(
+        {
+            "#CHROM": [r[0] for r in records],
+            "POS": [r[1] for r in records],
+            "ID": [f"{r[0]}:{r[1]}:{r[2]}:{r[3]}" for r in records],
+            "REF": [r[2] for r in records],
+            "ALT": [r[3] for r in records],
+        },
+        schema={"#CHROM": pl.Utf8, "POS": pl.Int64, "ID": pl.Utf8, "REF": pl.Utf8, "ALT": pl.Utf8},
+    ).with_row_index("variant_idx").with_columns(
+        pl.col("#CHROM").str.replace("(?i)^chr", "").alias("chrom")
+    ).write_parquet(path)
+    return path
+
+
+def _scoring(rows: list[dict[str, object]]) -> pl.LazyFrame:
+    base: dict[str, object] = {
+        "chr_name": SITE[0], "chr_position": SITE[1], "effect_weight": 1.0,
+        "other_allele": None, "hm_inferOtherAllele": None,
+    }
+    frame = pl.DataFrame([{**base, **row} for row in rows])
+    return frame.with_columns(
+        pl.col("chr_name").cast(pl.Utf8),
+        pl.col("chr_position").cast(pl.Int64),
+        pl.col("effect_allele").cast(pl.Utf8),
+        pl.col("other_allele").cast(pl.Utf8),
+        pl.col("hm_inferOtherAllele").cast(pl.Utf8),
+        pl.col("effect_weight").cast(pl.Float64),
+    ).lazy()
+
+
+def _flips(tmp_path: Path, scoring: pl.LazyFrame, records: list[tuple[str, int, str, str]]) -> pl.DataFrame:
+    pvar = _pvar_parquet(tmp_path / "panel.pvar.parquet", records)
+    return decide_strand_flips(scoring_rows_for_flips(scoring, PGS), pvar)
+
+
+def _genotypes(rows: list[tuple[str, int, str, str, str]]) -> pl.DataFrame:
+    return pl.DataFrame(
+        rows,
+        schema={"chrom": pl.Utf8, "pos": pl.Int64, "ref": pl.Utf8, "alt": pl.Utf8, "GT": pl.Utf8},
+        orient="row",
+    )
+
+
+def _both_engines(
+    tmp_path: Path,
+    genotypes: pl.DataFrame,
+    scoring: pl.LazyFrame,
+    **kwargs: object,
+) -> tuple[PRSResult, PRSResult]:
+    parquet = tmp_path / "genotypes.parquet"
+    genotypes.write_parquet(parquet)
+    polars_result = compute_prs(
+        vcf_path="__unused__", scoring_file=scoring, pgs_id=PGS, cache_dir=tmp_path,
+        genotypes_lf=genotypes.lazy(), genotype_input_mode="variant_only", **kwargs,  # type: ignore[arg-type]
+    )
+    duckdb_result = compute_prs_duckdb(
+        vcf_path="__unused__", scoring_file=scoring, pgs_id=PGS, cache_dir=tmp_path,
+        genotypes_parquet=parquet, genotype_input_mode="variant_only", **kwargs,  # type: ignore[arg-type]
+    )
+    return polars_result, duckdb_result
+
+
+def _assert_same(a: PRSResult, b: PRSResult) -> None:
+    for field in (
+        "score", "variants_matched", "variants_observed", "variants_no_call",
+        "variants_allele_mismatch", "variants_unscorable_absent", "variants_assumed_hom_ref",
+        "variants_strand_flipped",
+    ):
+        assert getattr(a, field) == pytest.approx(getattr(b, field)), field
+
+
+# The site the panel holds as C>T, plus an unrelated record so the sample is not empty.
+PANEL_CT = [(SITE[0], SITE[1], "C", "T"), ("1", 1000, "A", "G")]
+SPECIMEN_ROW = {"effect_allele": "G", "hm_inferOtherAllele": "C"}
+
+
+class TestSampleEngines:
+    def test_flipped_row_scores_the_complement_in_both_engines(self, tmp_path: Path) -> None:
+        scoring = _scoring([SPECIMEN_ROW])
+        flips = _flips(tmp_path, scoring, PANEL_CT)
+        assert flips.select("effect_allele", "flipped_effect_allele").rows() == [("G", "C")]
+        geno = _genotypes([(SITE[0], SITE[1], "C", "T", "0/1"), ("1", 1000, "A", "G", "0/1")])
+
+        # Without the table (today's behaviour): matched, dose 0 — a G is never in a C/T record.
+        without = _both_engines(tmp_path, geno, scoring)
+        for result in without:
+            assert result.variants_matched == 1
+            assert result.score == 0.0
+            assert result.variants_strand_flipped == 0
+        _assert_same(*without)
+
+        # With the table: effect C, one copy in a C/T het.
+        with_flips = _both_engines(tmp_path, geno, scoring, strand_flips=flips)
+        for result in with_flips:
+            assert result.variants_matched == 1
+            assert result.score == 1.0
+            assert result.variants_strand_flipped == 1
+        _assert_same(*with_flips)
+
+    def test_table_as_parquet_path_and_other_score_untouched(self, tmp_path: Path) -> None:
+        scoring = _scoring([SPECIMEN_ROW])
+        flips_path = tmp_path / "strand_flips.parquet"
+        _flips(tmp_path, scoring, PANEL_CT).write_parquet(flips_path)
+        geno = _genotypes([(SITE[0], SITE[1], "C", "T", "0/0")])  # C/C: two copies of flipped effect C
+        polars_result, duckdb_result = _both_engines(tmp_path, geno, scoring, strand_flips=flips_path)
+        assert polars_result.score == duckdb_result.score == 2.0
+        # The table is keyed by PGS ID: another score with the same row flips nothing.
+        other = compute_prs(
+            vcf_path="__unused__", scoring_file=scoring, pgs_id="PGS_OTHER", cache_dir=tmp_path,
+            genotypes_lf=geno.lazy(), genotype_input_mode="variant_only", strand_flips=flips_path,
+        )
+        assert other.score == 0.0
+        assert other.variants_strand_flipped == 0
+
+    def test_absent_locus_restored_from_ref_counts_the_flipped_allele(self, tmp_path: Path) -> None:
+        """Hom-ref by absence: REF C restored from the universe, flipped effect C ⇒ dose 2."""
+        scoring = _scoring([SPECIMEN_ROW])
+        flips = _flips(tmp_path, scoring, PANEL_CT)
+        universe = tmp_path / "reference_allele_universe.parquet"
+        pl.DataFrame({
+            "genome_build": ["GRCh38"], "chrom": [SITE[0]], "pos": [SITE[1]],
+            "ref": ["C"], "ref_source": ["panel"],
+        }).write_parquet(universe)
+        geno = _genotypes([("1", 1000, "A", "G", "0/1")])
+        restore = {"reference_restoration": True, "reference_universe_path": universe}
+
+        unflipped = _both_engines(tmp_path, geno, scoring, **restore)
+        for result in unflipped:
+            assert result.variants_assumed_hom_ref == 1
+            assert result.score == 0.0  # effect G is not REF C
+        flipped = _both_engines(tmp_path, geno, scoring, strand_flips=flips, **restore)
+        for result in flipped:
+            assert result.variants_assumed_hom_ref == 1
+            assert result.score == 2.0
+            assert result.variants_strand_flipped == 1
+        _assert_same(*flipped)
+
+
+class TestFlipRule:
+    """``decide_strand_flips`` on a tiny pvar parquet: the pgscatalog-match defaults."""
+
+    @staticmethod
+    def _decide(tmp_path: Path, rows: list[dict[str, object]], records: list[tuple[str, int, str, str]]) -> set[tuple[object, ...]]:
+        table = _flips(tmp_path, _scoring(rows), records)
+        assert tuple(table.columns) == STRAND_FLIP_COLUMNS
+        return set(table.select("effect_allele", "other_allele", "flipped_effect_allele", "flipped_other_allele").rows())
+
+    def test_biallelic_site_flips_effect_and_one_base_other(self, tmp_path: Path) -> None:
+        rows = [{"effect_allele": "G"}, {"effect_allele": "G", "other_allele": "A"}]
+        assert self._decide(tmp_path, rows, PANEL_CT) == {("G", None, "C", None), ("G", "A", "C", "T")}
+
+    def test_direct_match_never_flips(self, tmp_path: Path) -> None:
+        rows = [{"effect_allele": "C"}, {"effect_allele": "T", "other_allele": "C"}]
+        assert self._decide(tmp_path, rows, PANEL_CT) == set()
+
+    def test_disagreeing_one_base_other_holds_the_row(self, tmp_path: Path) -> None:
+        # Effect G's complement C is at the site, but the author's other allele C is present
+        # as written: the row is on the forward strand with a wrong effect allele, not flipped.
+        assert self._decide(tmp_path, [{"effect_allele": "G", "other_allele": "C"}], PANEL_CT) == set()
+
+    def test_multi_base_other_holds_the_row(self, tmp_path: Path) -> None:
+        assert self._decide(tmp_path, [{"effect_allele": "G", "other_allele": "AT"}], PANEL_CT) == set()
+
+    def test_palindromic_multiallelic_site_never_flips(self, tmp_path: Path) -> None:
+        # Records C>T and C>G at one position: alleles C, G, T (C and G make it palindromic,
+        # and three alleles make it multi-allelic). Effect A's complement T is there, A is not.
+        records = [(SITE[0], SITE[1], "C", "T"), (SITE[0], SITE[1], "C", "G")]
+        assert self._decide(tmp_path, [{"effect_allele": "A"}], records) == set()
+
+    def test_palindromic_biallelic_site_never_flips(self, tmp_path: Path) -> None:
+        # At an A/T site every effect allele whose complement is present is itself present,
+        # so no row there can flip; effect C (complement G absent) does not flip either.
+        records = [(SITE[0], SITE[1], "A", "T")]
+        assert self._decide(tmp_path, [{"effect_allele": "T"}, {"effect_allele": "C"}], records) == set()
+
+    def test_par_contig_is_matched_as_x(self, tmp_path: Path) -> None:
+        records = [("PAR1", 15000, "C", "T")]
+        rows = [{"chr_name": "X", "chr_position": 15000, "effect_allele": "G"}]
+        assert self._decide(tmp_path, rows, records) == {("G", None, "C", None)}
+
+    def test_indel_records_do_not_count_as_site_alleles(self, tmp_path: Path) -> None:
+        records = [(SITE[0], SITE[1], "C", "CT")]
+        assert self._decide(tmp_path, [{"effect_allele": "G"}], records) == set()
+
+
+def test_apply_keeps_row_order_and_keys_on_alleles(tmp_path: Path) -> None:
+    """Two rows at one position, only the one whose alleles are in the table flips; order is kept."""
+    from just_prs.prs import _normalize_scoring_columns
+
+    scoring = _scoring([
+        {"effect_allele": "T", "other_allele": "C", "effect_weight": 1.0},
+        {"effect_allele": "g", "other_allele": "a", "effect_weight": 2.0},
+        {"chr_name": "1", "chr_position": 5, "effect_allele": "A", "effect_weight": 3.0},
+    ])
+    flips = _flips(tmp_path, scoring, PANEL_CT)
+    out = apply_strand_flips(_normalize_scoring_columns(scoring), flips).collect()
+    assert out["_srow"].to_list() == [0, 1, 2]
+    assert out.select("effect_allele", "other_allele", "strand_flipped").rows() == [
+        ("T", "C", False), ("C", "T", True), ("A", None, False),
+    ]
+    assert out["effect_is_snv"].to_list() == [True, True, True]

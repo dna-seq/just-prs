@@ -38,6 +38,7 @@ from just_prs.karyotype import (
     resolve_karyotype,
 )
 from just_prs.models import PRSResult
+from just_prs.strand import StrandFlips, apply_strand_flips, flips_for_score
 from just_prs.scoring import (
     DEFAULT_CACHE_DIR,
     ensure_scoring_file,
@@ -1001,6 +1002,14 @@ def _assert_sample_build_matches(
         )
 
 
+def _count_rows_and_flips(scoring_norm: pl.LazyFrame) -> tuple[int, int]:
+    """Scoring rows and strand-flipped rows (``strand.apply_strand_flips``), in one pass."""
+    counts = scoring_norm.select(
+        pl.len().alias("n"), pl.col("strand_flipped").cast(pl.Int64).sum().alias("flipped")
+    ).collect()
+    return int(counts["n"][0]), int(counts["flipped"][0] or 0)
+
+
 def compute_prs(
     vcf_path: Path | str,
     scoring_file: Path | pl.LazyFrame | str,
@@ -1017,6 +1026,7 @@ def compute_prs(
     sample_build: str | None = None,
     sample_karyotype: Karyotype | KaryotypeCall | str | None = None,
     x_coding: XChromosomeCoding | str = XChromosomeCoding.COPIES,
+    strand_flips: StrandFlips | None = None,
 ) -> PRSResult:
     """Compute a polygenic risk score for a single VCF against a scoring file.
 
@@ -1053,6 +1063,10 @@ def compute_prs(
             (``just_prs.karyotype``); ``unknown`` scores every GT as written.
         x_coding: ``copies`` (default: a man's X allele counts once) or
             ``dosage_compensation`` (0..2, PLINK2 ``--xchr-model 2`` parity).
+        strand_flips: The strand-flip table (``just_prs.strand``; a DataFrame,
+            LazyFrame or parquet path of ``strand_flips[_<build>].parquet``). Rows of
+            this ``pgs_id`` listed there are complemented before restoration and
+            matching. ``None`` (default) flips nothing; nothing is fetched here.
 
     Returns:
         PRSResult with computed score, match statistics, and optionally
@@ -1072,10 +1086,12 @@ def compute_prs(
             genotypes_lf = _normalize_genotype_columns(genotypes_lf)
         scoring_lf = _resolve_scoring(scoring_file, genome_build, cache_dir)
         model_flags = _model_flags(scoring_file, scoring_lf, genome_build, cache_dir, pgs_id)
-        scoring_norm = _normalize_scoring_columns(scoring_lf)
+        scoring_norm = apply_strand_flips(
+            _normalize_scoring_columns(scoring_lf), flips_for_score(strand_flips, pgs_id)
+        )
 
         schema_names = scoring_norm.collect_schema().names()
-        variants_total = scoring_norm.select(pl.len()).collect().item()
+        variants_total, variants_strand_flipped = _count_rows_and_flips(scoring_norm)
         resolved_mode = _resolve_genotype_input_mode(genotype_input_mode, genotypes_lf)
 
         # Reference-allele resolution only affects the variant-only absent-locus
@@ -1275,6 +1291,7 @@ def compute_prs(
             variants_maf_filled=variants_maf_filled,
             variants_ref_resolved_panel=variants_ref_resolved_panel,
             variants_ref_resolved_fasta=variants_ref_resolved_fasta,
+            variants_strand_flipped=variants_strand_flipped,
             weight_mass_matched=weight_mass_matched,
             weight_mass_total=weight_mass_total,
             weight_mass_coverage=weight_mass_coverage,
@@ -1686,6 +1703,7 @@ def compute_prs_duckdb(
     sample_build: str | None = None,
     sample_karyotype: Karyotype | KaryotypeCall | str | None = None,
     x_coding: XChromosomeCoding | str = XChromosomeCoding.COPIES,
+    strand_flips: StrandFlips | None = None,
 ) -> PRSResult:
     """Compute a polygenic risk score using DuckDB for the join and aggregation.
 
@@ -1728,6 +1746,7 @@ def compute_prs_duckdb(
         sample_karyotype: As in :func:`compute_prs`; inferred (cached per
             parquet) when ``None``.
         x_coding: As in :func:`compute_prs`.
+        strand_flips: As in :func:`compute_prs`.
 
     Returns:
         PRSResult with computed score, match statistics, and optionally
@@ -1742,7 +1761,9 @@ def compute_prs_duckdb(
     ):
         scoring_lf = _resolve_scoring(scoring_file, genome_build, cache_dir)
         model_flags = _model_flags(scoring_file, scoring_lf, genome_build, cache_dir, pgs_id)
-        scoring_norm = _normalize_scoring_columns(scoring_lf)
+        scoring_norm = apply_strand_flips(
+            _normalize_scoring_columns(scoring_lf), flips_for_score(strand_flips, pgs_id)
+        )
 
         # Resolve the genotype input mode up front (cheap — schema + 1-row probe)
         # so reference restoration can be gated on variant_only before the scoring
@@ -1801,7 +1822,7 @@ def compute_prs_duckdb(
         from just_prs.memory import check_memory_pressure, scoring_join_chunk_size
 
         schema_names = scoring_norm.collect_schema().names()
-        variants_total = int(scoring_norm.select(pl.len()).collect().item())
+        variants_total, variants_strand_flipped = _count_rows_and_flips(scoring_norm)
         check_memory_pressure(pgs_id)
 
         dosage_weight = DOSAGE_WEIGHT_COLUMNS[0] in schema_names
@@ -1989,6 +2010,7 @@ def compute_prs_duckdb(
             variants_maf_filled=variants_maf_filled,
             variants_ref_resolved_panel=variants_ref_resolved_panel,
             variants_ref_resolved_fasta=variants_ref_resolved_fasta,
+            variants_strand_flipped=variants_strand_flipped,
             weight_mass_matched=weight_mass_matched,
             weight_mass_total=weight_mass_total,
             weight_mass_coverage=weight_mass_coverage,
@@ -2055,6 +2077,7 @@ def compute_prs_batch(
     sample_build: str | None = None,
     sample_karyotype: Karyotype | KaryotypeCall | str | None = None,
     x_coding: XChromosomeCoding | str = XChromosomeCoding.COPIES,
+    strand_flips: StrandFlips | None = None,
 ) -> "PRSBatchResult":
     """Compute multiple PRS scores for a single VCF file.
 
@@ -2080,6 +2103,7 @@ def compute_prs_batch(
         memory_limit: DuckDB per-connection memory limit (e.g. "4GB").
             Only used when engine is DUCKDB. Defaults to env var or
             75% of RAM.
+        strand_flips: The strand-flip table, applied per score (see :func:`compute_prs`).
 
     Returns:
         PRSBatchResult with successful results and per-ID outcome tracking.
@@ -2170,6 +2194,7 @@ def compute_prs_batch(
                                 reference_universe=reference_universe,
                                 sample_karyotype=karyotype,
                                 x_coding=x_coding,
+                                strand_flips=strand_flips,
                             )
                         else:
                             result = compute_prs(
@@ -2186,6 +2211,7 @@ def compute_prs_batch(
                                 reference_universe=reference_universe,
                                 sample_karyotype=karyotype,
                                 x_coding=x_coding,
+                                strand_flips=strand_flips,
                             )
 
                         results.append(result)
@@ -2226,6 +2252,7 @@ def compute_prs_batch(
                                             reference_universe=reference_universe,
                                             sample_karyotype=karyotype,
                                             x_coding=x_coding,
+                                            strand_flips=strand_flips,
                                         )
                                     else:
                                         result = compute_prs(
@@ -2242,6 +2269,7 @@ def compute_prs_batch(
                                             reference_universe=reference_universe,
                                             sample_karyotype=karyotype,
                                             x_coding=x_coding,
+                                            strand_flips=strand_flips,
                                         )
                                     results.append(result)
                                     outcomes.append(PRSBatchOutcome(

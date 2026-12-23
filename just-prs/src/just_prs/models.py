@@ -283,6 +283,13 @@ class PRSResult(BaseModel):
         default=0,
         description="Absent loci whose missing reference allele was resolved from the reference FASTA faidx (subset of variants_assumed_hom_ref)",
     )
+    variants_strand_flipped: int = Field(
+        default=0,
+        description=(
+            "Scoring rows given on the reverse strand that were complemented before matching "
+            "(just_prs.strand, #16): the panel's SNV site held the complement of the effect allele"
+        ),
+    )
     weight_mass_matched: float | None = Field(
         default=None,
         description="Sum of |effect_weight| over matched scoring variants (per-dosage formats use max|dosage_k_weight|)",

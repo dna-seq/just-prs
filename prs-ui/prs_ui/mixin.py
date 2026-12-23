@@ -5241,6 +5241,7 @@ class PRSComputeStateMixin(rx.State, mixin=True):
             reference_restoration=bool(self.reference_restoration),
             top_n=top_n,
             output=output,
+            strand_flips=_catalog.resolve_strand_flips(None, self.genome_build),  # type: ignore[attr-defined]
         )
 
     def _extract_selected_contributions(self) -> Path | None:

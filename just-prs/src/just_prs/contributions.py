@@ -46,6 +46,7 @@ from just_prs.prs import (
     _resolve_scoring,
     _sql_literal_path,
 )
+from just_prs.strand import StrandFlips, apply_strand_flips, flips_for_score
 from just_prs.scoring import DEFAULT_CACHE_DIR
 from just_prs.vcf import read_genotypes
 
@@ -260,6 +261,7 @@ def _contribution_select_sql(
             s.resolved_dosage AS dosage,
             ({weighted_sql}) AS contribution,
             s.max_contribution,
+            s.strand_flipped,
             {status_sql} AS status
         FROM resolved s
     """
@@ -296,6 +298,7 @@ def _empty_contributions_frame(*, dosage_weight: bool) -> pl.DataFrame:
         "dosage": pl.Float64,
         "contribution": pl.Float64,
         "max_contribution": pl.Float64,
+        "strand_flipped": pl.Boolean,
         "status": pl.Utf8,
         "contribution_share": pl.Float64,
     }
@@ -430,6 +433,7 @@ def extract_prs_contributions(
     sample_build: str | None = None,
     sample_karyotype: Karyotype | KaryotypeCall | str | None = None,
     x_coding: XChromosomeCoding | str = XChromosomeCoding.COPIES,
+    strand_flips: StrandFlips | None = None,
 ) -> PRSContributionResult:
     """Join a scoring file to a genome and keep one row per scoring variant.
 
@@ -445,6 +449,10 @@ def extract_prs_contributions(
 
     ``sample_karyotype`` / ``x_coding`` as in ``compute_prs``; a GT the
     karyotype rules out gets status ``ploidy_conflict``.
+
+    ``strand_flips`` is the strand-flip table, as in ``compute_prs``: a listed
+    row is complemented before restoration and matching, and its output row
+    carries ``strand_flipped`` True with the alleles that were scored.
     """
     with start_action(
         action_type="prs:extract_contributions",
@@ -456,7 +464,9 @@ def extract_prs_contributions(
     ):
         _assert_sample_build_matches(sample_build, genome_build, pgs_id)
         scoring_raw = _resolve_scoring(scoring_file, genome_build, cache_dir)
-        scoring_norm = _normalize_scoring_columns(scoring_raw)
+        scoring_norm = apply_strand_flips(
+            _normalize_scoring_columns(scoring_raw), flips_for_score(strand_flips, pgs_id)
+        )
         schema_names = scoring_norm.collect_schema().names()
         dosage_weight = DOSAGE_WEIGHT_COLUMNS[0] in schema_names
 

@@ -278,3 +278,38 @@ class TestPublishedTable:
         assert catalog.strand_flips_path("GRCh38") is None
         assert catalog.resolve_strand_flips(None, "GRCh38") is None
         assert calls == ["GRCh38"]
+
+
+def test_contributions_carry_the_flipped_row(tmp_path: Path) -> None:
+    """``extract_prs_contributions`` scores the same flipped row as ``compute_prs_duckdb``."""
+    from just_prs.contributions import contributions_match_compute, extract_prs_contributions
+
+    scoring = _scoring([SPECIMEN_ROW, {"chr_name": "1", "chr_position": 1000, "effect_allele": "G", "effect_weight": 0.5}])
+    flips = _flips(tmp_path, scoring, PANEL_CT)
+    geno = _genotypes([(SITE[0], SITE[1], "C", "T", "0/1"), ("1", 1000, "A", "G", "0/1")])
+    parquet = tmp_path / "genotypes.parquet"
+    geno.write_parquet(parquet)
+
+    def _extract(table: pl.DataFrame | None, name: str) -> tuple[float, dict[int, dict[str, object]]]:
+        result = extract_prs_contributions(
+            vcf_path="__unused__", scoring_file=scoring, pgs_id=PGS, cache_dir=tmp_path,
+            genotypes_parquet=parquet, genotype_input_mode="variant_only",
+            output=tmp_path / f"{name}.parquet", strand_flips=table,
+        )
+        computed = compute_prs_duckdb(
+            vcf_path="__unused__", scoring_file=scoring, pgs_id=PGS, cache_dir=tmp_path,
+            genotypes_parquet=parquet, genotype_input_mode="variant_only", strand_flips=table,
+        )
+        assert contributions_match_compute(result, computed)
+        rows = {int(r["pos"]): r for r in result.contributions.collect().iter_rows(named=True)}
+        return result.score, rows
+
+    score, rows = _extract(None, "without")
+    assert score == 0.5
+    assert (rows[SITE[1]]["effect_allele"], rows[SITE[1]]["dosage"], rows[SITE[1]]["strand_flipped"]) == ("G", 0.0, False)
+
+    score, rows = _extract(flips, "with")
+    assert score == 1.5
+    assert (rows[SITE[1]]["effect_allele"], rows[SITE[1]]["dosage"], rows[SITE[1]]["strand_flipped"]) == ("C", 1.0, True)
+    assert rows[1000]["strand_flipped"] is False
+

@@ -1078,6 +1078,10 @@ def contributions_cmd(
         top_n=top_n,
         output=output,
         sample_build=sample_build,
+        strand_flips=(
+            None if scoring_file is not None
+            else PRSCatalog(cache_dir=resolve_cache_dir()).strand_flips_path(build)
+        ),
     )
     cutoff = result.cutoff
     console.print(f"[bold]Score[/bold] (sum of kept contributions): {result.score}")

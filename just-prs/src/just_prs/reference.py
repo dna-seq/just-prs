@@ -165,6 +165,7 @@ class ScoringOutcome(BaseModel):
     variants_total: int | None = None
     variants_matched: int | None = None
     match_rate: float | None = None
+    variants_strand_flipped: int | None = None
     n_samples: int | None = None
     score_mean: float | None = None
     score_std: float | None = None
@@ -178,6 +179,7 @@ QUALITY_DF_SCHEMA: dict[str, pl.DataType] = {
     "variants_total": pl.Int64,
     "variants_matched": pl.Int64,
     "match_rate": pl.Float64,
+    "variants_strand_flipped": pl.Int64,
     "n_samples": pl.Int64,
     "score_mean": pl.Float64,
     "score_std": pl.Float64,
@@ -1136,8 +1138,10 @@ def match_scoring_to_pvar(
 
     Returns:
         DataFrame with columns from both inputs plus ``effect_is_alt`` and ``counts_row``
-        (True on one record per scoring row, see ``_count_rows_once``). ``"id"`` mode
-        scores every matching ID, as PLINK2 does, and has no ``counts_row``.
+        (True on one record per scoring row, see ``_count_rows_once``). In position mode
+        a strand-flipped row (#16, ``just_prs.strand``) is complemented first, decided from
+        ``pvar_df``'s sites, and carries ``strand_flipped`` True. ``"id"`` mode scores
+        every matching ID, as PLINK2 does, flips nothing and has no ``counts_row``.
     """
     if match_mode == "id":
         if "ID" not in pvar_df.columns:
@@ -1152,6 +1156,10 @@ def match_scoring_to_pvar(
 
     if "_srow" not in scoring_df.columns:
         scoring_df = scoring_df.with_row_index("_srow")
+    from just_prs.strand import apply_strand_flips, decide_strand_flips, normalized_rows_for_flips
+
+    flips = decide_strand_flips(normalized_rows_for_flips(scoring_df.lazy(), "_"), pvar_df)
+    scoring_df = apply_strand_flips(scoring_df.lazy(), flips).collect()
     joined = pvar_df.join(
         scoring_df,
         left_on=["chrom", "POS"],
@@ -1287,6 +1295,8 @@ def read_pgen_genotypes(
 # raw contig left every PAR row unmatched; ``chrom`` itself keeps PAR1/PAR2, which is
 # how the scorer tells PAR (two copies in either sex) from non-PAR X.
 _PANEL_CHROM_AS_SCORING_SQL = "(CASE WHEN p.chrom IN ('PAR1', 'PAR2') THEN 'X' ELSE p.chrom END)"
+# Temp table of the panel records at one scoring chunk's positions (``match_scoring``).
+_PANEL_RECORDS = "_panel_records"
 
 # Region codes for the reference scorer's per-row copy number.
 _REGION_DIPLOID, _REGION_X, _REGION_Y, _REGION_MT = 0, 1, 2, 3
@@ -1493,12 +1503,13 @@ class _ResolvedRefPanel:
                         s.effect_allele,
                         {weight_cols_sql},
                         s.other_allele,
+                        s.strand_flipped,
                         CASE
                             WHEN s.effect_allele = p."ALT" AND s.other_allele = p."REF" THEN true
                             WHEN s.effect_allele = p."REF" AND s.other_allele = p."ALT" THEN false
                             ELSE NULL
                         END AS effect_is_alt
-                    FROM '{pvar}' p
+                    FROM {_PANEL_RECORDS} p
                     INNER JOIN scoring s
                         ON {_PANEL_CHROM_AS_SCORING_SQL} = s.chr_name_norm AND p."POS" = s.chr_pos_norm
                     WHERE
@@ -1516,12 +1527,13 @@ class _ResolvedRefPanel:
                         s._srow,
                         s.effect_allele,
                         {weight_cols_sql},
+                        s.strand_flipped,
                         CASE
                             WHEN s.effect_allele = p."ALT" THEN true
                             WHEN s.effect_allele = p."REF" THEN false
                             ELSE NULL
                         END AS effect_is_alt
-                    FROM '{pvar}' p
+                    FROM {_PANEL_RECORDS} p
                     INNER JOIN scoring s
                         ON {_PANEL_CHROM_AS_SCORING_SQL} = s.chr_name_norm AND p."POS" = s.chr_pos_norm
                     WHERE s.effect_allele = p."ALT" OR s.effect_allele = p."REF"
@@ -1534,7 +1546,7 @@ class _ResolvedRefPanel:
         con.execute("SET arrow_large_buffer_size = true")
         try:
             if not chunked:
-                return self._join_scoring_chunk(con, scoring_lf.collect(), match_mode, query)
+                return self._join_scoring_chunk(con, scoring_lf.collect(), match_mode, query, pgs_id)
 
             log_message(
                 message_type="reference:match_scoring_chunked",
@@ -1549,7 +1561,7 @@ class _ResolvedRefPanel:
                 check_memory_pressure(label)
                 take = min(chunk_size, variants_total - offset)
                 chunk = scoring_lf.slice(offset, take).collect()
-                parts.append(self._join_scoring_chunk(con, chunk, match_mode, query))
+                parts.append(self._join_scoring_chunk(con, chunk, match_mode, query, pgs_id))
                 del chunk
                 gc.collect()
                 offset += take
@@ -1563,22 +1575,62 @@ class _ResolvedRefPanel:
         chunk: pl.DataFrame,
         match_mode: MatchMode,
         query: str,
+        pgs_id: str = "",
     ) -> pl.DataFrame:
         """Register one scoring chunk, run the pvar join, and unregister it.
 
         Unregistering is what lets the chunk's Arrow buffer be released before the
         next slice is collected; leaving it bound would accumulate every chunk on
         the connection and defeat the chunking.
+
+        In position mode the panel records at the chunk's positions are read once
+        into a temp table; strand flips (#16, ``just_prs.strand``) are decided
+        from those records and applied to the chunk before the allele join, so
+        the reference matches the rows the sample engines match with the
+        published flip table. ``"id"`` mode keeps PLINK2's behaviour: no flips.
         """
-        relation = "scoring_ids" if match_mode == "id" else "scoring"
-        payload = _prepare_id_match_scoring_df(chunk) if match_mode == "id" else chunk
-        con.register(relation, payload.to_arrow())
+        if match_mode == "id":
+            con.register("scoring_ids", _prepare_id_match_scoring_df(chunk).to_arrow())
+            try:
+                matched = con.sql(query).pl()
+            finally:
+                con.unregister("scoring_ids")
+            # PLINK2 parity mode scores every matching ID, as PLINK2 does.
+            return matched.with_columns(pl.lit(True).alias("counts_row"))
+
+        from just_prs.strand import (
+            apply_strand_flips,
+            decide_strand_flips_on,
+            normalized_rows_for_flips,
+            register_macros,
+        )
+
+        pvar = str(self.pvar_parquet_path)
+        con.register("scoring", chunk.select("chr_name_norm", "chr_pos_norm").to_arrow())
+        try:
+            con.execute(f"""
+                CREATE OR REPLACE TEMP TABLE {_PANEL_RECORDS} AS
+                SELECT p.variant_idx, p.chrom, p."POS", p."REF", p."ALT"
+                FROM '{pvar}' p
+                SEMI JOIN (SELECT DISTINCT chr_name_norm, chr_pos_norm FROM scoring) k
+                    ON {_PANEL_CHROM_AS_SCORING_SQL} = k.chr_name_norm AND p."POS" = k.chr_pos_norm
+            """)
+        finally:
+            con.unregister("scoring")
+        register_macros(con)
+        con.register("flip_rows_in", normalized_rows_for_flips(chunk.lazy(), pgs_id or "_").collect().to_arrow())
+        try:
+            flips = decide_strand_flips_on(con, "flip_rows_in", _PANEL_RECORDS)
+        finally:
+            con.unregister("flip_rows_in")
+        chunk = apply_strand_flips(chunk.lazy(), flips).collect()
+        con.register("scoring", chunk.to_arrow())
         try:
             matched = con.sql(query).pl()
         finally:
-            con.unregister(relation)
-        # PLINK2 parity mode scores every matching ID, as PLINK2 does.
-        return matched.with_columns(pl.lit(True).alias("counts_row")) if match_mode == "id" else _count_rows_once(matched, chunk)
+            con.unregister("scoring")
+            con.execute(f"DROP TABLE IF EXISTS {_PANEL_RECORDS}")
+        return _count_rows_once(matched, chunk)
 
 
 _DEFAULT_MEMORY_SAFETY_PERCENT = 10
@@ -1767,12 +1819,18 @@ def compute_reference_prs_polars(
         matched = panel.match_scoring(scoring_norm, match_mode=match_mode, pgs_id=pgs_id)
         n_records = matched.height
         variants_matched = int(matched["counts_row"].sum())
+        variants_strand_flipped = (
+            int((matched["counts_row"] & matched["strand_flipped"]).sum())
+            if "strand_flipped" in matched.columns
+            else 0
+        )
         t_pvar = time.monotonic() - t0
         log_message(
             message_type="reference:phase_duckdb_match",
             pgs_id=pgs_id,
             elapsed_sec=round(t_pvar, 3),
             variants_matched=variants_matched,
+            variants_strand_flipped=variants_strand_flipped,
         )
 
         from just_prs.prs import DOSAGE_WEIGHT_COLUMNS, is_dosage_weight_format
@@ -1956,6 +2014,7 @@ def compute_reference_prs_polars(
                 pl.lit(variants_total).alias("variants_total"),
                 pl.lit(variants_matched).alias("variants_matched"),
                 pl.lit(variants_matched / variants_total if variants_total > 0 else None).alias("match_rate"),
+                pl.lit(variants_strand_flipped).alias("variants_strand_flipped"),
                 pl.lit(variants_matched_one_copy).alias("variants_matched_one_copy"),
                 pl.lit(variants_matched_sex_linked).alias("variants_matched_sex_linked"),
                 pl.lit(variants_matched_par).alias("variants_matched_par"),
@@ -2048,7 +2107,9 @@ def aggregate_sex_aware_distributions(scores: pl.DataFrame | pl.LazyFrame) -> pl
 # stale, not corrupt. 1: sex-aware columns and PAR matching (0.10.4). 2: genotype
 # chunks summed in float64, so a score no longer depends on where the chunks end. 3: a
 # scoring row counts once over the records of a split or two-way indel site (issue #13).
-REFERENCE_SCORES_VERSION = 3
+# 4: a strand-flipped SNV row is complemented before matching and counted in
+# ``variants_strand_flipped`` (issue #16).
+REFERENCE_SCORES_VERSION = 4
 
 
 def _cached_scores_current(parquet_path: Path) -> bool:
@@ -2073,10 +2134,10 @@ class _CorruptParquet(Exception):
 
 def _first_score_match_fields(
     df: pl.DataFrame,
-) -> tuple[int | None, int | None, float | None]:
+) -> tuple[int | None, int | None, float | None, int | None]:
     """Read match metadata from a scored reference frame before it is discarded."""
     if df.height == 0:
-        return None, None, None
+        return None, None, None, None
 
     def _scalar(column: str, cast: type) -> int | float | None:
         if column not in df.columns:
@@ -2090,6 +2151,7 @@ def _first_score_match_fields(
         _scalar("variants_total", int),
         _scalar("variants_matched", int),
         _scalar("match_rate", float),
+        _scalar("variants_strand_flipped", int),
     )
 
 
@@ -2147,6 +2209,11 @@ def _aggregate_single_pgs(parquet_path: Path, pgs_id: str) -> _SinglePgsAgg | No
                 pl.lit(None, dtype=pl.Int64).alias("variants_matched"),
                 pl.lit(None, dtype=pl.Float64).alias("match_rate"),
             ])
+        stat_exprs.append(
+            pl.col("variants_strand_flipped").first().cast(pl.Int64).alias("variants_strand_flipped")
+            if "variants_strand_flipped" in schema_names
+            else pl.lit(None, dtype=pl.Int64).alias("variants_strand_flipped")
+        )
         stats_lf = lf.select(stat_exprs)
         dist, stats = pl.collect_all([agg_lf, stats_lf])
         by_sex = (
@@ -2171,6 +2238,11 @@ def _aggregate_single_pgs(parquet_path: Path, pgs_id: str) -> _SinglePgsAgg | No
             variants_total=int(stats["variants_total"][0]) if stats["variants_total"][0] is not None else None,
             variants_matched=int(stats["variants_matched"][0]) if stats["variants_matched"][0] is not None else None,
             match_rate=float(stats["match_rate"][0]) if stats["match_rate"][0] is not None else None,
+            variants_strand_flipped=(
+                int(stats["variants_strand_flipped"][0])
+                if stats["variants_strand_flipped"][0] is not None
+                else None
+            ),
             n_samples=int(stats["n"][0]),
             score_mean=float(stats["mean"][0]) if stats["mean"][0] is not None else None,
             score_std=score_std,
@@ -2183,8 +2255,13 @@ def _write_match_metadata_to_score_parquet(
     variants_total: int,
     variants_matched: int,
     match_rate: float,
+    variants_strand_flipped: int,
 ) -> None:
-    """Persist reference match metadata into an existing per-PGS scores parquet."""
+    """Persist reference match metadata into an existing per-PGS scores parquet.
+
+    The scores themselves are left as they are: a file older than
+    ``REFERENCE_SCORES_VERSION`` keeps its version and is rescored by the next batch.
+    """
     tmp_path = parquet_path.with_name(f"{parquet_path.stem}.match-metadata.tmp{parquet_path.suffix}")
     (
         pl.scan_parquet(parquet_path)
@@ -2192,6 +2269,7 @@ def _write_match_metadata_to_score_parquet(
             pl.lit(variants_total).alias("variants_total"),
             pl.lit(variants_matched).alias("variants_matched"),
             pl.lit(match_rate).alias("match_rate"),
+            pl.lit(variants_strand_flipped).alias("variants_strand_flipped"),
         )
         .sink_parquet(tmp_path)
     )
@@ -2203,41 +2281,47 @@ def _compute_reference_match_metadata(
     scores_cache: Path,
     genome_build: str,
     resolved: _ResolvedRefPanel,
-) -> tuple[int, int, float]:
-    """Compute scoring-file/reference-panel variant match counts without reading pgen genotypes."""
+) -> tuple[int, int, float, int]:
+    """Match counts of a scoring file against the panel without reading pgen genotypes.
+
+    The same match as scoring (``match_scoring``), strand flips included (#16).
+    """
     from just_prs.prs import _normalize_scoring_columns
     from just_prs.scoring import ensure_scoring_file, parse_scoring_file
 
     scoring_file = ensure_scoring_file(pgs_id, scores_cache, genome_build)
     scoring_norm = _normalize_scoring_columns(parse_scoring_file(scoring_file))
     variants_total = int(scoring_norm.select(pl.len()).collect().item())
-    variants_matched = int(resolved.match_scoring(scoring_norm, pgs_id=pgs_id)["counts_row"].sum())
+    matched = resolved.match_scoring(scoring_norm, pgs_id=pgs_id)
+    variants_matched = int(matched["counts_row"].sum())
+    variants_strand_flipped = int((matched["counts_row"] & matched["strand_flipped"]).sum())
     match_rate = variants_matched / variants_total if variants_total > 0 else 0.0
-    return variants_total, variants_matched, match_rate
+    return variants_total, variants_matched, match_rate, variants_strand_flipped
 
 
-def _read_cached_match_metadata(parquet_path: Path) -> tuple[int, int, float] | None:
-    """Read match metadata from the first row of a current per-PGS score parquet."""
+def _read_cached_match_metadata(parquet_path: Path) -> tuple[int, int, float, int] | None:
+    """Match metadata from the first row of a per-PGS score parquet, if counted with flips.
+
+    A file without ``variants_strand_flipped`` was matched before #16, so its counts
+    are not reused.
+    """
+    columns = ("variants_total", "variants_matched", "match_rate", "variants_strand_flipped")
     schema = pl.read_parquet_schema(parquet_path)
-    if not {"variants_total", "variants_matched", "match_rate"}.issubset(set(schema)):
+    if not set(columns).issubset(set(schema)):
         return None
     row = (
         pl.scan_parquet(parquet_path)
-        .select(
-            pl.col("variants_total").first().alias("variants_total"),
-            pl.col("variants_matched").first().alias("variants_matched"),
-            pl.col("match_rate").first().alias("match_rate"),
-        )
+        .select(pl.col(c).first().alias(c) for c in columns)
         .collect()
     )
-    if row.height == 0:
+    if row.height == 0 or any(row[c][0] is None for c in columns):
         return None
-    variants_total = row["variants_total"][0]
-    variants_matched = row["variants_matched"][0]
-    match_rate = row["match_rate"][0]
-    if variants_total is None or variants_matched is None or match_rate is None:
-        return None
-    return int(variants_total), int(variants_matched), float(match_rate)
+    return (
+        int(row["variants_total"][0]),
+        int(row["variants_matched"][0]),
+        float(row["match_rate"][0]),
+        int(row["variants_strand_flipped"][0]),
+    )
 
 
 def _outcome_from_distribution_rows(
@@ -2355,27 +2439,23 @@ def backfill_reference_quality_metadata(
 
             cached_match = _read_cached_match_metadata(result_parquet)
             if cached_match is not None:
-                variants_total, variants_matched, match_rate = cached_match
-                outcome.variants_total = variants_total
-                outcome.variants_matched = variants_matched
-                outcome.match_rate = match_rate
+                variants_total, variants_matched, match_rate, variants_strand_flipped = cached_match
             else:
-                variants_total, variants_matched, match_rate = _compute_reference_match_metadata(
-                    pgs_id,
-                    scores_cache,
-                    genome_build,
-                    resolved,
+                variants_total, variants_matched, match_rate, variants_strand_flipped = (
+                    _compute_reference_match_metadata(pgs_id, scores_cache, genome_build, resolved)
                 )
-                outcome.variants_total = variants_total
-                outcome.variants_matched = variants_matched
-                outcome.match_rate = match_rate
                 if rewrite_score_parquets:
                     _write_match_metadata_to_score_parquet(
                         result_parquet,
                         variants_total,
                         variants_matched,
                         match_rate,
+                        variants_strand_flipped,
                     )
+            outcome.variants_total = variants_total
+            outcome.variants_matched = variants_matched
+            outcome.match_rate = match_rate
+            outcome.variants_strand_flipped = variants_strand_flipped
 
             if outcome.status == "ok" and outcome.match_rate is not None and outcome.match_rate < match_rate_threshold:
                 outcome.status = "low_match"
@@ -2909,7 +2989,7 @@ def compute_reference_prs_batch(
             n_samples = df.height
             mean_val = df["score"].mean()
             std_val = df["score"].std()
-            variants_total, variants_matched, match_rate = _first_score_match_fields(df)
+            variants_total, variants_matched, match_rate, variants_strand_flipped = _first_score_match_fields(df)
 
             status = "ok"
             if std_val is not None and std_val < 1e-10:
@@ -2938,6 +3018,7 @@ def compute_reference_prs_batch(
                 variants_total=variants_total,
                 variants_matched=variants_matched,
                 match_rate=match_rate,
+                variants_strand_flipped=variants_strand_flipped,
                 n_samples=n_samples,
                 score_mean=mean_val,
                 score_std=std_val,

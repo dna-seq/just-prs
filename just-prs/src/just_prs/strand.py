@@ -67,16 +67,18 @@ def site_bits_sql(pvar_source: str, positions_sql: str | None = None) -> str:
     75M-row panel is scanned once and never materialized).
     """
     restrict = (
-        f" AND ({PANEL_CHROM_SQL}, POS::BIGINT) IN (SELECT chrom, pos::BIGINT FROM ({positions_sql}))"
+        f"SEMI JOIN ({positions_sql}) sf_keep ON sf_keep.chrom = sf_p.chrom AND sf_keep.pos::BIGINT = sf_p.pos"
         if positions_sql
         else ""
     )
     return f"""
-    SELECT {PANEL_CHROM_SQL} AS chrom, POS::BIGINT AS pos,
-        bit_or(sf_bit(REF) | sf_altbits(ALT))::UTINYINT AS k
-    FROM {pvar_source}
-    WHERE length(REF) = 1 AND sf_bit(REF) IS NOT NULL AND regexp_full_match(ALT, '[ACGT](,[ACGT])*'){restrict}
-    GROUP BY 1, 2
+    SELECT sf_p.chrom, sf_p.pos, bit_or(sf_bit(sf_p.REF) | sf_altbits(sf_p.ALT))::UTINYINT AS k
+    FROM (
+        SELECT {PANEL_CHROM_SQL} AS chrom, POS::BIGINT AS pos, REF, ALT
+        FROM {pvar_source}
+        WHERE length(REF) = 1 AND sf_bit(REF) IS NOT NULL AND regexp_full_match(ALT, '[ACGT](,[ACGT])*')
+    ) sf_p {restrict}
+    GROUP BY sf_p.chrom, sf_p.pos
     """
 
 
@@ -135,13 +137,15 @@ def scoring_rows_for_flips(scoring_lf: pl.LazyFrame, pgs_id: str) -> pl.LazyFram
 
 def decide_strand_flips(
     scoring_rows: pl.DataFrame | pl.LazyFrame,
-    pvar_parquet: Path,
+    pvar: Path | pl.DataFrame,
     *,
     memory_limit: str | None = None,
 ) -> pl.DataFrame:
-    """The strand-flip table for scoring rows (``scoring_rows_for_flips`` output) against a pvar parquet.
+    """The strand-flip table for scoring rows (``scoring_rows_for_flips`` output) against a panel.
 
-    DuckDB scans the pvar parquet, so the panel is never materialized in Python.
+    ``pvar`` is a parsed-pvar parquet (DuckDB scans it, so the panel is never
+    materialized in Python) or an in-memory parsed pvar frame (``chrom``, ``POS``,
+    ``REF``, ``ALT``).
     """
     rows = scoring_rows.collect() if isinstance(scoring_rows, pl.LazyFrame) else scoring_rows
     if rows.height == 0:
@@ -152,14 +156,28 @@ def decide_strand_flips(
             con.execute(f"SET memory_limit='{memory_limit}'")
         register_macros(con)
         con.register("flip_rows_in", rows.select(STRAND_FLIP_KEY).to_arrow())
-        sites = site_bits_sql(
-            f"read_parquet('{pvar_parquet}')",
-            positions_sql="SELECT DISTINCT chrom, pos FROM flip_rows_in",
-        )
-        result = con.execute(strand_flip_rows_sql("flip_rows_in", f"({sites})")).pl()
+        if isinstance(pvar, pl.DataFrame):
+            con.register("flip_pvar_in", pvar.select("chrom", "POS", "REF", "ALT").to_arrow())
+            pvar_source = "flip_pvar_in"
+        else:
+            pvar_source = f"read_parquet('{pvar}')"
+        result = decide_strand_flips_on(con, "flip_rows_in", pvar_source)
     finally:
         con.close()
-    return _typed(result).sort(["pgs_id", "chrom", "pos"])
+    return result.sort(["pgs_id", "chrom", "pos"])
+
+
+def decide_strand_flips_on(
+    con: duckdb.DuckDBPyConnection, rows_relation: str, pvar_source: str
+) -> pl.DataFrame:
+    """The flip table on an open connection with ``register_macros`` done.
+
+    ``rows_relation`` holds the flip-table keys (``pgs_id, chrom, pos, effect_allele,
+    other_allele``); ``pvar_source`` is any relation over a parsed pvar. The panel is
+    semi-joined on the rows' positions, so only those sites are read.
+    """
+    sites = site_bits_sql(pvar_source, positions_sql=f"SELECT DISTINCT chrom, pos FROM {rows_relation}")
+    return _typed(con.execute(strand_flip_rows_sql(rows_relation, f"({sites})")).pl())
 
 
 def _typed(frame: pl.DataFrame) -> pl.DataFrame:

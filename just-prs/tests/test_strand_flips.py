@@ -313,3 +313,148 @@ def test_contributions_carry_the_flipped_row(tmp_path: Path) -> None:
     assert (rows[SITE[1]]["effect_allele"], rows[SITE[1]]["dosage"], rows[SITE[1]]["strand_flipped"]) == ("C", 1.0, True)
     assert rows[1000]["strand_flipped"] is False
 
+
+class TestReferenceScorer:
+    """The reference scorer decides flips from the panel it scans and matches the flipped row.
+
+    A real (tiny) .pgen is written here, as in ``test_reference_row_counts``. Samples carry the
+    specimen site as s0 C/C, s1 C/T, s2 T/T, s3 C/C, so effect G read as C scores 2, 1, 0, 2.
+    """
+
+    SAMPLES = ["s0", "s1", "s2", "s3"]
+    RECORDS = [
+        (SITE[0], SITE[1], "C", "T", [0, 1, 2, 0]),
+        # Non-PAR X, s2 and s3 men (a haploid call is stored as 0 or 2): s0 C/T, s1 C/C, s2 T, s3 C.
+        ("X", 5_000_000, "C", "T", [1, 0, 2, 0]),
+        # A palindromic C/G site: effect G is present as written, nothing flips.
+        ("1", 500, "C", "G", [0, 1, 2, 1]),
+    ]
+
+    @pytest.fixture
+    def panel_dir(self, tmp_path: Path) -> Path:
+        import numpy as np
+
+        pgenlib = pytest.importorskip("pgenlib")
+        zstd = pytest.importorskip("zstandard")
+        directory = tmp_path / "panel"
+        directory.mkdir()
+        stem = directory / "GRCh38_tiny_ALL"
+        with pgenlib.PgenWriter(
+            str(stem.with_suffix(".pgen")).encode(), len(self.SAMPLES), variant_ct=len(self.RECORDS), nonref_flags=False,
+        ) as writer:
+            for *_, alt_counts in self.RECORDS:
+                writer.append_biallelic(np.array(alt_counts, dtype=np.int8))
+        pvar = "#CHROM\tPOS\tID\tREF\tALT\n" + "".join(
+            f"{c}\t{p}\t{c}:{p}:{r}:{a}\t{r}\t{a}\n" for c, p, r, a, _ in self.RECORDS
+        )
+        Path(f"{stem}.pvar.zst").write_bytes(zstd.ZstdCompressor().compress(pvar.encode()))
+        stem.with_suffix(".psam").write_text(
+            "#IID\tSEX\tSuperPop\tPopulation\n" + "".join(
+                f"{s}\t{sex}\tEUR\tCEU\n" for s, sex in zip(self.SAMPLES, [2, 2, 1, 1], strict=True)
+            )
+        )
+        return directory
+
+    @staticmethod
+    def _score(tmp_path: Path, panel_dir: Path, rows: list[dict[str, object]]) -> pl.DataFrame:
+        from just_prs.reference import compute_reference_prs_polars
+
+        path = tmp_path / "PGS999998.parquet"
+        pl.DataFrame(rows).with_columns(
+            pl.col("hm_chr").cast(pl.Utf8), pl.col("hm_pos").cast(pl.Int64)
+        ).write_parquet(path)
+        out = tmp_path / "out"
+        out.mkdir(exist_ok=True)
+        return compute_reference_prs_polars(
+            pgs_id="PGS999998", scoring_file=path, ref_dir=panel_dir, out_dir=out, genome_build="GRCh38",
+        ).sort("iid")
+
+    def test_flipped_row_is_matched_and_scored_as_its_complement(self, tmp_path: Path, panel_dir: Path) -> None:
+        rows = [
+            {"hm_chr": SITE[0], "hm_pos": SITE[1], "effect_allele": "G", "effect_weight": 1.0},
+            {"hm_chr": "1", "hm_pos": 500, "effect_allele": "G", "effect_weight": 10.0},
+        ]
+        scores = self._score(tmp_path, panel_dir, rows)
+        # C copies at the specimen (2, 1, 0, 2) + 10 x G copies at the C/G site (0, 1, 2, 1).
+        assert scores["score"].to_list() == pytest.approx([2, 11, 20, 12])
+        assert scores["variants_matched"].unique().to_list() == [2]
+        assert scores["variants_strand_flipped"].unique().to_list() == [1]
+        assert scores["scores_version"].unique().to_list() == [4]
+
+    def test_flipped_row_with_author_other_allele(self, tmp_path: Path, panel_dir: Path) -> None:
+        rows = [{"hm_chr": SITE[0], "hm_pos": SITE[1], "effect_allele": "G", "other_allele": "A", "effect_weight": 1.0}]
+        scores = self._score(tmp_path, panel_dir, rows)
+        assert scores["score"].to_list() == pytest.approx([2, 1, 0, 2])
+        assert scores["variants_strand_flipped"].unique().to_list() == [1]
+
+    def test_one_copy_deltas_follow_the_flipped_allele(self, tmp_path: Path, panel_dir: Path) -> None:
+        """Effect G read as C on a man's X: s0 C/T, s1 C/C, s2 T, s3 C."""
+        rows = [{"hm_chr": "X", "hm_pos": 5_000_000, "effect_allele": "G", "effect_weight": 1.0}]
+        scores = self._score(tmp_path, panel_dir, rows)
+        assert scores["score_copies"].to_list() == pytest.approx([1, 2, 0, 1])
+        assert scores["score_dosage_compensation"].to_list() == pytest.approx([1, 2, 0, 2])
+        assert scores["variants_strand_flipped"].unique().to_list() == [1]
+
+    @pytest.mark.parametrize("chunk", ["1", "1000"])
+    def test_duckdb_and_polars_matchers_flip_the_same_rows(
+        self, tmp_path: Path, panel_dir: Path, monkeypatch: pytest.MonkeyPatch, chunk: str,
+    ) -> None:
+        from just_prs.prs import _normalize_scoring_columns
+        from just_prs.reference import _ResolvedRefPanel, match_scoring_to_pvar, parse_pvar
+
+        monkeypatch.setenv("PRS_SCORING_JOIN_CHUNK_SIZE", chunk)
+        rows = [
+            {"hm_chr": SITE[0], "hm_pos": SITE[1], "effect_allele": "G", "effect_weight": 1.0},
+            {"hm_chr": "1", "hm_pos": 500, "effect_allele": "G", "effect_weight": 1.0},
+            {"hm_chr": "X", "hm_pos": 5_000_000, "effect_allele": "T", "effect_weight": 1.0},
+        ]
+        path = tmp_path / "rows.parquet"
+        pl.DataFrame(rows).write_parquet(path)
+        scoring = _normalize_scoring_columns(pl.scan_parquet(path))
+        panel = _ResolvedRefPanel(panel_dir)
+        columns = ["variant_idx", "effect_allele", "effect_is_alt", "counts_row", "strand_flipped"]
+        duck = panel.match_scoring(scoring, pgs_id="PGS999998").select(columns).sort(columns)
+        plain = match_scoring_to_pvar(parse_pvar(panel.pvar_zst_path), scoring.collect()).select(columns).sort(columns)
+        assert duck.equals(plain)
+        assert duck.filter("strand_flipped")["effect_allele"].to_list() == ["C"]
+        assert duck["counts_row"].sum() == 3
+
+    def test_id_mode_keeps_plink2_behaviour(self, tmp_path: Path, panel_dir: Path) -> None:
+        from just_prs.prs import _normalize_scoring_columns
+        from just_prs.reference import _ResolvedRefPanel
+
+        path = tmp_path / "rows.parquet"
+        pl.DataFrame([{"hm_chr": SITE[0], "hm_pos": SITE[1], "effect_allele": "G", "other_allele": "A", "effect_weight": 1.0}]).write_parquet(path)
+        matched = _ResolvedRefPanel(panel_dir).match_scoring(
+            _normalize_scoring_columns(pl.scan_parquet(path)), match_mode="id", pgs_id="PGS999998",
+        )
+        assert matched.height == 0
+
+    def test_backfill_recounts_a_pre_flip_cache_with_flips(self, tmp_path: Path, panel_dir: Path) -> None:
+        """``backfill_reference_quality_metadata`` never reuses match counts made before #16."""
+        from just_prs.reference import backfill_reference_quality_metadata
+        from just_prs.scoring import scoring_parquet_path
+
+        pgs_id = "PGS999998"
+        rows = [{"hm_chr": SITE[0], "hm_pos": SITE[1], "effect_allele": "G", "effect_weight": 1.0}]
+        scores = self._score(tmp_path, panel_dir, rows)
+        cache = tmp_path / "cache"
+        scoring_path = scoring_parquet_path(pgs_id, cache / "scores", "GRCh38")
+        scoring_path.parent.mkdir(parents=True)
+        pl.DataFrame(rows).with_columns(pl.col("hm_pos").cast(pl.Int64)).write_parquet(scoring_path)
+        cached = cache / "reference_scores" / "1000g" / pgs_id / "scores.parquet"
+        cached.parent.mkdir(parents=True)
+        # A version-3 file: matched without flips (0 rows), no variants_strand_flipped column.
+        scores.drop("variants_strand_flipped").with_columns(
+            pl.lit(0).alias("variants_matched"), pl.lit(0.0).alias("match_rate"),
+            pl.lit(3, dtype=pl.Int32).alias("scores_version"),
+        ).write_parquet(cached)
+
+        result = backfill_reference_quality_metadata([pgs_id], panel_dir, cache, output_subdir="trial")
+        outcome = result.outcomes[0]
+        assert (outcome.variants_matched, outcome.match_rate, outcome.variants_strand_flipped) == (1, 1.0, 1)
+        assert result.quality_df["variants_strand_flipped"].to_list() == [1]
+        rewritten = pl.read_parquet(cached)
+        assert rewritten["variants_strand_flipped"].unique().to_list() == [1]
+        # The scores were not recomputed, so the file stays stale for the next batch.
+        assert rewritten["scores_version"].unique().to_list() == [3]

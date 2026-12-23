@@ -19,6 +19,7 @@ from just_prs.liftover import lift_frame
 from just_prs.models import ArrayPRSResult, classify_coverage_tier
 from just_prs.prs import RestorationScope, compute_prs, compute_prs_duckdb, PRSEngine
 from just_prs.scoring import resolve_cache_dir
+from just_prs.strand import StrandFlips
 
 
 def _resolve_array_restoration(
@@ -66,6 +67,24 @@ def _resolve_array_restoration(
     if not candidate.exists():
         return False, None
     return chip, candidate
+
+
+def _resolve_array_strand_flips(genome_build: str, cache_dir: Path) -> Path | None:
+    """The published strand-flip table (#16) for the scoring build, pulled on a miss.
+
+    Same lazy pull as the reference-allele universe: offline or unpublished degrades to
+    None, and then nothing flips.
+    """
+    from just_prs.hf import needs_pull, pull_strand_flips, strand_flips_filename
+
+    ref_dir = cache_dir / "reference"
+    candidate = ref_dir / strand_flips_filename(genome_build)
+    if needs_pull(candidate):
+        try:
+            pull_strand_flips(ref_dir, genome_build=genome_build)
+        except Exception as exc:  # offline / not published — nothing flips
+            log_message(message_type="array_scoring:no_strand_flips", reason=str(exc))
+    return candidate if candidate.exists() else None
 
 
 def _lift_array_genotypes(
@@ -202,6 +221,7 @@ def compute_array_prs(
     array_format: str | None = None,
     engine: str | PRSEngine = PRSEngine.DUCKDB,
     normalized_path: Path | None = None,
+    strand_flips: StrandFlips | None = None,
 ) -> ArrayPRSResult:
     """Compute a PRS from a consumer genotyping array file.
 
@@ -230,6 +250,8 @@ def compute_array_prs(
         array_format: ``"23andme"`` or ``"ancestrydna"``; auto-detected if None.
         engine: PRS computation engine (``"DUCKDB"`` or ``"POLARS"``).
         normalized_path: Pre-normalized parquet path. If provided, skip normalization.
+        strand_flips: Strand-flip table (#16) for the scored build; None pulls the
+            published one (absent: nothing flips).
 
     Returns:
         ArrayPRSResult with coverage tiers, proxy stats, and the computed score.
@@ -338,6 +360,11 @@ def compute_array_prs(
                 resolved_chip, effective_build, resolved_cache
             )
 
+        # Strand-flipped scoring rows (#16) in the build actually scored; an explicit
+        # table wins, else the published one.
+        if strand_flips is None:
+            strand_flips = _resolve_array_strand_flips(effective_build, resolved_cache)
+
         if engine == PRSEngine.DUCKDB or engine == "DUCKDB":
             base_result = compute_prs_duckdb(
                 vcf_path=str(array_path),
@@ -351,6 +378,7 @@ def compute_array_prs(
                 maf_fill=maf_fill,
                 reference_restoration=reference_restoration,
                 reference_universe_path=reference_universe_path,
+                strand_flips=strand_flips,
             )
         else:
             base_result = compute_prs(
@@ -364,6 +392,7 @@ def compute_array_prs(
                 maf_fill=maf_fill,
                 reference_restoration=reference_restoration,
                 reference_universe_path=reference_universe_path,
+                strand_flips=strand_flips,
             )
 
         typed = base_result.variants_matched - base_result.variants_maf_filled - n_proxied

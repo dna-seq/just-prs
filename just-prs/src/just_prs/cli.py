@@ -122,6 +122,26 @@ def _restoration_cache_token(scope: RestorationScope) -> str:
     return str(scope)
 
 
+def _cli_strand_flips(catalog: PRSCatalog, genome_build: str) -> tuple[Path | None, str]:
+    """The published strand-flip table (#16) for a build, and its result-cache token.
+
+    The token is empty while no table is published, so historical cache keys still
+    match; once a table is present it names the file's size and mtime, so a cached
+    score computed without it (or with an older one) is recomputed.
+    """
+    path = catalog.strand_flips_path(genome_build)
+    if path is None:
+        return None, ""
+    stat = path.stat()
+    return path, f"flips-{stat.st_size}-{stat.st_mtime_ns}"
+
+
+def _scoring_cache_token(scope: RestorationScope, flips_token: str) -> str:
+    """Result-cache token: the restoration scope plus the strand-flip table, if any."""
+    token = _restoration_cache_token(scope)
+    return f"{token}+{flips_token}" if flips_token else token
+
+
 def _cli_prepare_universe(
     catalog: PRSCatalog,
     genome_build: str,
@@ -3323,7 +3343,8 @@ def _compute_trait_results(
     """
     catalog = PRSCatalog(cache_dir=cache)
     scope, universe = _cli_prepare_universe(catalog, build, reference_restoration)
-    restore_token = _restoration_cache_token(scope)
+    flips_path, flips_token = _cli_strand_flips(catalog, build)
+    restore_token = _scoring_cache_token(scope, flips_token)
 
     all_scores = catalog.scores(genome_build=build, include_harmonized=True)
 
@@ -3498,6 +3519,7 @@ def _compute_trait_results(
                 trait_reported=trait_name,
                 reference_restoration=scope,
                 reference_universe=universe,
+                strand_flips=flips_path,
             )
             pctl_result = catalog.percentile_full(
                 r.score, r.pgs_id, ancestry=ancestry,
@@ -3709,7 +3731,8 @@ def plot_bell_curve_cmd(
             sample_name = label
             sample_build = _resolve_sample_build(vcf_path, build)
             scope, universe = _cli_prepare_universe(catalog, sample_build, requested_scope)
-            restore_token = _restoration_cache_token(scope)
+            flips_path, flips_token = _cli_strand_flips(catalog, sample_build)
+            restore_token = _scoring_cache_token(scope, flips_token)
             hit = None if no_cache else _get_cached_result(
                 vcf_path, pgs_id, sample_build, ancestry, cache, restoration=restore_token
             )
@@ -3727,6 +3750,7 @@ def plot_bell_curve_cmd(
                     pgs_id=pgs_id,
                     reference_restoration=scope,
                     reference_universe=universe,
+                    strand_flips=flips_path,
                 )
                 pctl_result = catalog.percentile_full(
                     result.score, result.pgs_id, ancestry=ancestry,
@@ -3769,7 +3793,8 @@ def plot_bell_curve_cmd(
                 vcf_path = _resolve_vcf(vcf_str, cache_dir)
                 sample_build = _resolve_sample_build(vcf_path, build)
                 scope, universe = _cli_prepare_universe(catalog, sample_build, requested_scope)
-                restore_token = _restoration_cache_token(scope)
+                flips_path, flips_token = _cli_strand_flips(catalog, sample_build)
+                restore_token = _scoring_cache_token(scope, flips_token)
                 hit = None if no_cache else _get_cached_result(
                     vcf_path, pgs_id, sample_build, ancestry, cache, restoration=restore_token
                 )
@@ -3787,6 +3812,7 @@ def plot_bell_curve_cmd(
                         pgs_id=pgs_id,
                         reference_restoration=scope,
                         reference_universe=universe,
+                        strand_flips=flips_path,
                     )
                     pctl_result = catalog.percentile_full(
                         result.score, result.pgs_id, ancestry=ancestry,
@@ -3898,7 +3924,8 @@ def plot_multi_ancestry_cmd(
         scope, universe = _cli_prepare_universe(
             catalog, sample_build, _parse_restoration_scope(reference_restoration)
         )
-        restore_token = _restoration_cache_token(scope)
+        flips_path, flips_token = _cli_strand_flips(catalog, sample_build)
+        restore_token = _scoring_cache_token(scope, flips_token)
         hit = None if no_cache else _get_cached_result(
             vcf_path, pgs_id, sample_build, "EUR", cache, restoration=restore_token
         )
@@ -3915,6 +3942,7 @@ def plot_multi_ancestry_cmd(
                 pgs_id=pgs_id,
                 reference_restoration=scope,
                 reference_universe=universe,
+                strand_flips=flips_path,
             )
             score = result.score
             _put_cached_result(vcf_path, pgs_id, sample_build, "EUR", {

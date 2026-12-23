@@ -676,3 +676,40 @@ def test_runtime_rows_carry_the_flip_count_and_old_parts_still_load(tmp_path: Pa
     assert (new.variants_strand_flipped, old.variants_strand_flipped) == (1, None)
     assert new.to_prs_result().variants_strand_flipped == 1
     assert old.to_prs_result().variants_strand_flipped == 0
+
+
+class TestRemainingCallers:
+    """The array path and the plot result cache follow the same table (#16)."""
+
+    def test_array_scoring_applies_an_explicit_table(self, tmp_path: Path) -> None:
+        from just_prs.array_scoring import compute_array_prs
+
+        # A 23andMe C/T het at the site; the file gives the row as G on the other strand.
+        src = tmp_path / "genome.txt"
+        src.write_text(
+            "# rsid\tchromosome\tposition\tgenotype\n"
+            f"rs1\t{SITE[0]}\t{SITE[1]}\tCT\n"
+            "rs2\t1\t1000\tAG\n"
+        )
+        scoring = _scoring([SPECIMEN_ROW])
+        flips = _flips(tmp_path, scoring, PANEL_CT)
+        common = dict(
+            array_path=src, scoring_file=scoring, genome_build="GRCh38", cache_dir=tmp_path,
+            pgs_id=PGS, ld_proxy=False, maf_fill=False, chip="unknown",
+        )
+        without = compute_array_prs(**common, strand_flips=flips.head(0))
+        with_flips = compute_array_prs(**common, strand_flips=flips)
+        assert without.score == 0.0
+        assert with_flips.score == 1.0
+        assert with_flips.variants_strand_flipped == 1
+
+    def test_plot_cache_key_changes_only_when_a_table_is_present(self, tmp_path: Path) -> None:
+        from just_prs.cli import _result_cache_key, _scoring_cache_token
+
+        vcf = tmp_path / "s.vcf"
+        vcf.write_text("##fileformat=VCFv4.2\n")
+        historical = _result_cache_key(vcf, PGS, "GRCh38", "EUR", "off")
+        assert _result_cache_key(vcf, PGS, "GRCh38", "EUR", _scoring_cache_token(False, "")) == historical
+        flipped = _result_cache_key(vcf, PGS, "GRCh38", "EUR", _scoring_cache_token(False, "flips-10-1"))
+        assert flipped != historical
+        assert flipped != _result_cache_key(vcf, PGS, "GRCh38", "EUR", _scoring_cache_token(False, "flips-10-2"))

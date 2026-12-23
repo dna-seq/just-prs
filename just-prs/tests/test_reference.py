@@ -292,13 +292,15 @@ class TestAggregateDistributions:
             "variants_total": [100, 100],
             "variants_matched": [80, 80],
             "match_rate": [0.8, 0.8],
+            "variants_strand_flipped": [3, 3],
         })
-        variants_total, variants_matched, match_rate = _first_score_match_fields(df)
+        variants_total, variants_matched, match_rate, variants_strand_flipped = _first_score_match_fields(df)
         del df
         assert variants_total == 100
         assert variants_matched == 80
         assert match_rate == pytest.approx(0.8)
-        assert _first_score_match_fields(pl.DataFrame({"score": [1.0]})) == (None, None, None)
+        assert variants_strand_flipped == 3
+        assert _first_score_match_fields(pl.DataFrame({"score": [1.0]})) == (None, None, None, None)
 
 
 class TestDistributionQualityIssues:

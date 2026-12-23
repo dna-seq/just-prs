@@ -614,3 +614,49 @@ def test_builder_streams_scoring_parquets_into_one_table(tmp_path: Path) -> None
     assert (stats.n_flips, stats.n_scores_with_flips) == (4, 3)
     assert any("4/5 scoring files" in line for line in lines)
     assert not (out.parent / "_strand_flips_work_GRCh38").exists()
+
+
+def test_runtime_rows_carry_the_flip_count_and_old_parts_still_load(tmp_path: Path) -> None:
+    """A part written before #16 has no ``variants_strand_flipped``; it compacts and hydrates as 0."""
+    from just_prs.sample_scores.checkpoints import CheckpointMeta, compact_runtime_parts, write_runtime_part
+    from just_prs.sample_scores.models import SCORE_PROFILES, UNRESTORED_PROFILE_ID, SampleRecord
+    from just_prs.sample_scores.publish import runtime_row_from_result
+    from just_prs.sample_scores.store import lookup_runtime_row
+
+    scoring = _scoring([SPECIMEN_ROW])
+    geno = _genotypes([(SITE[0], SITE[1], "C", "T", "0/1")])
+    result = compute_prs(
+        vcf_path="__unused__", scoring_file=scoring, pgs_id=PGS, cache_dir=tmp_path, genotypes_lf=geno.lazy(),
+        genotype_input_mode="variant_only", strand_flips=_flips(tmp_path, scoring, PANEL_CT),
+    )
+    profile = SCORE_PROFILES[UNRESTORED_PROFILE_ID]
+    record = SampleRecord(
+        sample_id="anton", aliases=[], display_name="anton", license="CC0", publication_allowed=True,
+        consent_basis="test", source_sha256="a" * 64, genotype_sha256_v1="b" * 64,
+    )
+
+    def _part(pgs_id: str, drop_column: bool) -> None:
+        row = runtime_row_from_result(
+            result.model_copy(update={"pgs_id": pgs_id}), sample=record, profile=profile,
+            scoring_fingerprint_value="f" * 64, reference_universe_fp=None,
+            just_prs_version="0.0.0", computed_at="2026-12-23T00:00:00+00:00",
+        )
+        frame = pl.DataFrame([row.model_dump()])
+        if drop_column:
+            frame = frame.drop("variants_strand_flipped")
+        meta = CheckpointMeta(
+            checkpoint_key=f"key-{pgs_id}", score_profile_id=UNRESTORED_PROFILE_ID, pgs_ids=[pgs_id],
+            scoring_set_fingerprint="s" * 64, sample_set_genotype_fingerprint="g" * 64, n_rows=1, n_ok=1,
+        )
+        write_runtime_part(frame, tmp_path, meta)
+
+    _part("PGS_NEW", drop_column=False)
+    _part("PGS_OLD", drop_column=True)
+    compact_runtime_parts(tmp_path)
+    keys = {"sample_id": "anton", "scoring_build": "GRCh38", "score_profile_id": UNRESTORED_PROFILE_ID, "cache_dir": tmp_path}
+    new = lookup_runtime_row(pgs_id="PGS_NEW", **keys)
+    old = lookup_runtime_row(pgs_id="PGS_OLD", **keys)
+    assert new is not None and old is not None
+    assert (new.variants_strand_flipped, old.variants_strand_flipped) == (1, None)
+    assert new.to_prs_result().variants_strand_flipped == 1
+    assert old.to_prs_result().variants_strand_flipped == 0

@@ -168,6 +168,8 @@ class RuntimeResultRow(BaseModel):
     variants_maf_filled: int = 0
     variants_ref_resolved_panel: int = 0
     variants_ref_resolved_fasta: int = 0
+    # Null in parts written before #16 (compaction unifies them with diagonal_relaxed).
+    variants_strand_flipped: int | None = None
     weight_mass_matched: float | None = None
     weight_mass_total: float | None = None
     weight_mass_coverage: float | None = None
@@ -207,6 +209,7 @@ class RuntimeResultRow(BaseModel):
             variants_maf_filled=self.variants_maf_filled,
             variants_ref_resolved_panel=self.variants_ref_resolved_panel,
             variants_ref_resolved_fasta=self.variants_ref_resolved_fasta,
+            variants_strand_flipped=self.variants_strand_flipped or 0,
             weight_mass_matched=self.weight_mass_matched,
             weight_mass_total=self.weight_mass_total,
             weight_mass_coverage=self.weight_mass_coverage,

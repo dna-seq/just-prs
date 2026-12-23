@@ -295,6 +295,7 @@ def runtime_row_from_result(
         variants_maf_filled=result.variants_maf_filled,
         variants_ref_resolved_panel=result.variants_ref_resolved_panel,
         variants_ref_resolved_fasta=result.variants_ref_resolved_fasta,
+        variants_strand_flipped=result.variants_strand_flipped,
         weight_mass_matched=result.weight_mass_matched,
         weight_mass_total=result.weight_mass_total,
         weight_mass_coverage=result.weight_mass_coverage,

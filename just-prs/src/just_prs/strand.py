@@ -350,7 +350,9 @@ def build_strand_flip_table(
     if work.exists():
         shutil.rmtree(work)
     (work / "spill").mkdir(parents=True)
-    sites_path = work / "sites.parquet"
+    sites_dir = work / "sites"
+    sites_dir.mkdir()
+    sites_path = sites_dir / "*.parquet"
     parts: list[Path] = []
     every = max(progress_every, 1)
 
@@ -361,13 +363,23 @@ def build_strand_flip_table(
         con.execute(f"SET temp_directory = '{work / 'spill'}'")
         con.execute("SET preserve_insertion_order = false")
         register_macros(con)
-        emit(f"Strand flips {genome_build}: reading panel site alleles from {pvar_parquet.name}")
-        con.execute(f"""
-            COPY (
-                SELECT * FROM ({site_bits_sql(f"read_parquet('{pvar_parquet}')")})
-                WHERE bit_count(k) <= 2 AND (k & 9) <> 9 AND (k & 6) <> 6
-            ) TO '{sites_path}' (FORMAT PARQUET)
-        """)
+        # One GROUP BY per chromosome, as the reference-allele universe build learned: a
+        # single aggregate over the whole 75M-row panel is the shape that runs out of memory.
+        chroms = [
+            str(row[0]) for row in con.execute(
+                f"SELECT DISTINCT {PANEL_CHROM_SQL} FROM read_parquet('{pvar_parquet}') ORDER BY 1"
+            ).fetchall()
+        ]
+        for chrom_index, chrom in enumerate(chroms, start=1):
+            literal = chrom.replace("'", "''")
+            source = f"(SELECT * FROM read_parquet('{pvar_parquet}') WHERE {PANEL_CHROM_SQL} = '{literal}')"
+            con.execute(f"""
+                COPY (
+                    SELECT * FROM ({site_bits_sql(source)})
+                    WHERE bit_count(k) <= 2 AND (k & 9) <> 9 AND (k & 6) <> 6
+                ) TO '{sites_dir / f"chrom_{chrom_index:03d}.parquet"}' (FORMAT PARQUET)
+            """)
+            emit(f"Strand flips {genome_build}: panel sites {chrom_index}/{len(chroms)} chromosomes (chr{chrom})")
         n_sites = con.execute(f"SELECT count(*) FROM read_parquet('{sites_path}')").fetchone()
         emit(f"Strand flips {genome_build}: {n_sites[0] if n_sites else 0} panel sites where a row can flip")
 

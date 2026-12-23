@@ -395,6 +395,22 @@ class TestReferenceScorer:
         assert scores["score_dosage_compensation"].to_list() == pytest.approx([1, 2, 0, 2])
         assert scores["variants_strand_flipped"].unique().to_list() == [1]
 
+    @pytest.mark.xfail(
+        strict=True,
+        reason=(
+            "Known gap, not #16's: when a file has an other_allele column, the reference matcher "
+            "requires it on every row, so a row with a null other_allele (flipped or not) stays "
+            "unmatched while the sample engines match it by record shape."
+        ),
+    )
+    def test_flipped_row_with_null_other_in_a_file_with_the_column(self, tmp_path: Path, panel_dir: Path) -> None:
+        rows = [
+            {"hm_chr": SITE[0], "hm_pos": SITE[1], "effect_allele": "G", "other_allele": None, "effect_weight": 1.0},
+            {"hm_chr": "1", "hm_pos": 500, "effect_allele": "G", "other_allele": "C", "effect_weight": 10.0},
+        ]
+        scores = self._score(tmp_path, panel_dir, rows)
+        assert scores["score"].to_list() == pytest.approx([2, 11, 20, 12])
+
     @pytest.mark.parametrize("chunk", ["1", "1000"])
     def test_duckdb_and_polars_matchers_flip_the_same_rows(
         self, tmp_path: Path, panel_dir: Path, monkeypatch: pytest.MonkeyPatch, chunk: str,

@@ -592,6 +592,73 @@ def check_ld_proxy_table_valid(
 
 
 @asset_check(
+    asset="strand_flips",
+    blocking=True,
+    description=(
+        "Validate the strand-flip table (#16) before it is published: one row per "
+        "(pgs_id, chrom, pos, effect_allele, other_allele) key, null-safe; every allele a "
+        "single A/C/G/T; the flipped alleles are the complements; no palindromic pair "
+        "(an other_allele that is the effect allele's complement) is flipped."
+    ),
+)
+def check_strand_flips_valid(
+    cache_dir_resource: CacheDirResource,
+) -> AssetCheckResult:
+    from just_prs.hf import strand_flips_filename
+    from just_prs.strand import STRAND_FLIP_COLUMNS, STRAND_FLIP_KEY, complement_expr
+
+    build = os.environ.get("PRS_PIPELINE_GENOME_BUILD", "GRCh38").strip() or "GRCh38"
+    path = cache_dir_resource.get_path() / "percentiles" / strand_flips_filename(build)
+    if not path.exists():
+        return AssetCheckResult(
+            passed=False,
+            severity=AssetCheckSeverity.ERROR,
+            metadata={"error": f"missing {path}"},
+        )
+    df = pl.read_parquet(path)
+    issues: list[str] = []
+    if tuple(df.columns) != STRAND_FLIP_COLUMNS:
+        issues.append(f"columns {df.columns} != {list(STRAND_FLIP_COLUMNS)}")
+    else:
+        n_dupes = df.height - df.select(STRAND_FLIP_KEY).unique().height  # unique() treats nulls as equal
+        if n_dupes:
+            issues.append(f"{n_dupes} duplicate keys")
+        bases = ["A", "C", "G", "T"]
+        n_bad_effect = df.filter(
+            ~pl.col("effect_allele").is_in(bases) | ~pl.col("flipped_effect_allele").is_in(bases)
+        ).height
+        if n_bad_effect:
+            issues.append(f"{n_bad_effect} rows with an effect allele that is not one A/C/G/T base")
+        n_bad_other = df.filter(
+            pl.col("other_allele").is_not_null() & ~pl.col("other_allele").is_in(bases)
+        ).height
+        if n_bad_other:
+            issues.append(f"{n_bad_other} rows with a multi-base or non-ACGT other_allele")
+        n_not_complement = df.filter(
+            (pl.col("flipped_effect_allele") != complement_expr("effect_allele"))
+            | (pl.col("other_allele").is_null() != pl.col("flipped_other_allele").is_null())
+            | (pl.col("flipped_other_allele") != complement_expr("other_allele")).fill_null(False)
+        ).height
+        if n_not_complement:
+            issues.append(f"{n_not_complement} rows whose flipped alleles are not the complements")
+        n_palindromic = df.filter(
+            (pl.col("other_allele") == complement_expr("effect_allele")).fill_null(False)
+        ).height
+        if n_palindromic:
+            issues.append(f"{n_palindromic} palindromic (A/T or C/G) rows flipped")
+    return AssetCheckResult(
+        passed=not issues,
+        severity=AssetCheckSeverity.ERROR,
+        metadata={
+            "genome_build": build,
+            "n_rows": df.height,
+            "n_scores": df["pgs_id"].n_unique() if df.height else 0,
+            "issues": str(issues) if issues else "none",
+        },
+    )
+
+
+@asset_check(
     asset="reference_allele_universe",
     description=(
         "Validate the reference-allele universe: resolved REF bases are clean "
@@ -998,6 +1065,7 @@ ALL_ASSET_CHECKS = [
     check_chip_coverage_valid,
     check_ld_proxy_table_valid,
     check_reference_allele_universe_valid,
+    check_strand_flips_valid,
     check_sample_score_evidence_valid,
     check_public_sample_runtime_complete,
     check_sample_score_integration_valid,

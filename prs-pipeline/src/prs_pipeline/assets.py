@@ -974,6 +974,142 @@ def hf_reference_allele_universe(
     return Output(url)
 
 
+@asset(
+    group_name="compute",
+    deps=[AssetDep("scoring_files_parquet"), AssetDep("reference_panel")],
+    description=(
+        "Decides, once per scoring row, which SNV rows are given on the reverse strand "
+        "(issue #16): the 1000G panel's SNV site holds the complement of the effect "
+        "allele and not the allele itself, the site is neither palindromic nor "
+        "multi-allelic, and a one-base author other_allele agrees (just_prs.strand). "
+        "Streams every cached scoring parquet of the build against the panel's site "
+        "alleles and writes percentiles/strand_flips[_<build>].parquet, the table every "
+        "matcher applies before matching."
+    ),
+)
+def strand_flips(
+    context: AssetExecutionContext,
+    cache_dir_resource: CacheDirResource,
+) -> Output[Path]:
+    """Build the catalog-wide strand-flip table for the pipeline's genome build."""
+    from just_prs.hf import strand_flips_filename
+    from just_prs.reference import _pvar_parquet_cache_path, _resolve_duckdb_memory_limit, parse_pvar
+    from just_prs.strand import build_strand_flip_table
+
+    cache_dir = cache_dir_resource.get_path()
+    build = _pipeline_genome_build()
+    scores_dir = cache_dir / "scores"
+    out_path = cache_dir / "percentiles" / strand_flips_filename(build)
+    panel = os.environ.get("PRS_PIPELINE_PANEL", DEFAULT_PANEL)
+    pvar_zst = _find_reference_panel_file(reference_panel_dir(cache_dir, panel=panel), build, ".pvar.zst")
+    pvar_parquet = _pvar_parquet_cache_path(pvar_zst)
+    if not pvar_parquet.exists():
+        parse_pvar(pvar_zst)
+    progress_every_raw = os.environ.get("PRS_PIPELINE_PROGRESS_EVERY", "10").strip()
+    progress_every = max(int(progress_every_raw), 1) if progress_every_raw else 10
+
+    # Completeness: the table covers only the scoring parquets on disk (guarantee #4).
+    min_coverage = float(os.environ.get("PRS_PIPELINE_MIN_COVERAGE", "0.90"))
+    n_present = n_catalog = n_missing = 0
+    scoring_coverage = 1.0
+    try:
+        n_present, n_catalog, scoring_coverage, missing = _scoring_parquet_coverage(
+            scores_dir, build, list_all_pgs_ids()
+        )
+        n_missing = len(missing)
+        if scoring_coverage < min_coverage:
+            context.log.warning(
+                f"Scoring-parquet coverage {scoring_coverage:.4f} ({n_present}/{n_catalog}) is below "
+                f"the {min_coverage} floor for {build}; {n_missing} scores missing (e.g. {missing[:10]}). "
+                "Their rows are not in the strand-flip table."
+            )
+    except Exception as exc:  # offline catalog-list fetch must not block the build
+        context.log.warning(f"Could not compute scoring-parquet coverage: {exc}")
+
+    with resource_tracker("strand_flips", context=context):
+        stats = build_strand_flip_table(
+            scores_dir,
+            pvar_parquet,
+            out_path,
+            build,
+            memory_limit=_resolve_duckdb_memory_limit(),
+            progress_every=progress_every,
+            log=context.log.info,
+        )
+
+    n_total = stats.n_files
+    context.add_output_metadata({
+        "genome_build": build,
+        "panel": panel,
+        "n_total": n_total,
+        "n_ok": stats.n_ok,
+        "n_failed": stats.n_failed,
+        "n_skipped": stats.n_skipped,
+        "n_cached": 0,
+        "coverage_ratio": round(stats.n_ok / n_total, 4) if n_total else 0.0,
+        "n_rows_checked": stats.n_rows_checked,
+        "n_flips": stats.n_flips,
+        "n_scores_with_flips": stats.n_scores_with_flips,
+        "failed_ids": str(stats.failed_ids[:50]),
+        "n_scoring_files": n_present,
+        "n_catalog_total": n_catalog,
+        "scoring_coverage_ratio": round(scoring_coverage, 4),
+        "n_scoring_missing": n_missing,
+        "strand_flips_path": str(out_path),
+    })
+    return Output(out_path)
+
+
+@asset(
+    group_name="upload",
+    deps=[AssetDep("strand_flips")],
+    description=(
+        "Uploads strand_flips[_<build>].parquet to the HuggingFace dataset "
+        "just-dna-seq/pgs-catalog (data/reference/), where PRSCatalog pulls it so the "
+        "sample engines flip the same rows the reference scorer flips. Named after the "
+        "destination per lineage convention. Reads the parquet from cache."
+    ),
+)
+def hf_strand_flips(
+    context: AssetExecutionContext,
+    cache_dir_resource: CacheDirResource,
+    hf_resource: HuggingFaceResource,
+) -> Output[str]:
+    """Publish the strand-flip table to HuggingFace."""
+    from just_prs.hf import push_strand_flips, strand_flips_filename
+
+    repo_id = hf_resource.catalog_repo
+    token = hf_resource.get_token()
+    build = _pipeline_genome_build()
+    filename = strand_flips_filename(build)
+    parquet_path = cache_dir_resource.get_path() / "percentiles" / filename
+    if not parquet_path.exists():
+        raise FileNotFoundError(f"{filename} missing at {parquet_path}. Materialize strand_flips first.")
+    summary = pl.scan_parquet(parquet_path).select(
+        pl.len().alias("n_rows"), pl.col("pgs_id").n_unique().alias("n_scores")
+    ).collect()
+    n_rows, n_scores = int(summary["n_rows"][0]), int(summary["n_scores"][0])
+
+    if os.environ.get("PRS_PIPELINE_TEST_IDS", "").strip():
+        context.log.info(f"TEST MODE: skipping HuggingFace push of {filename}.")
+        context.add_output_metadata({
+            "test_mode": True, "hf_push_skipped": True, "genome_build": build,
+            "strand_flips_path": str(parquet_path), "n_rows": n_rows, "n_scores": n_scores,
+        })
+        return Output(str(parquet_path))
+
+    with resource_tracker("hf_strand_flips", context=context):
+        push_strand_flips(parquet_path=parquet_path, repo_id=repo_id, token=token, genome_build=build)
+
+    url = f"https://huggingface.co/datasets/{repo_id}"
+    context.log.info(f"Pushed {filename} ({n_rows} rows, {n_scores} scores) to {url}")
+    context.add_output_metadata({
+        "repo_id": repo_id, "url": url, "genome_build": build,
+        "strand_flips_path": str(parquet_path), "n_rows": n_rows, "n_scores": n_scores,
+    })
+    return Output(url)
+
+
 # ---------------------------------------------------------------------------
 # Download asset — fetch reference panel into local cache
 # ---------------------------------------------------------------------------

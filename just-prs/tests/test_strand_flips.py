@@ -564,3 +564,53 @@ class TestSampleScoreFingerprints:
         assert row["score"] == pytest.approx(1.0)
         assert row["scoring_fingerprint"] == scoring_file_fingerprint(path, flips_for_score(flips, PGS))
 
+
+def test_builder_streams_scoring_parquets_into_one_table(tmp_path: Path) -> None:
+    """``build_strand_flip_table`` over a tiny cache equals the per-score decision, file by file."""
+    from just_prs.strand import build_strand_flip_table
+
+    scores = tmp_path / "scores"
+    scores.mkdir()
+    records = [
+        *PANEL_CT,
+        ("1", 500, "C", "G"),            # palindromic: never flips
+        ("2", 700, "A", "C"),            # biallelic A/C
+        ("3", 900, "C", "T"), ("3", 900, "C", "G"),  # multi-allelic
+        ("PAR2", 155_700_000, "A", "G"),  # named X by the matcher
+    ]
+    pvar = _pvar_parquet(tmp_path / "panel.pvar.parquet", records)
+
+    def _file(pgs_id: str, rows: list[tuple[str, int, str, str | None]]) -> pl.LazyFrame:
+        frame = pl.DataFrame(
+            rows, schema={"hm_chr": pl.Utf8, "hm_pos": pl.Int64, "effect_allele": pl.Utf8, "other_allele": pl.Utf8},
+            orient="row",
+        ).with_columns(pl.lit(1.0).alias("effect_weight"))
+        frame.write_parquet(scores / f"{pgs_id}_hmPOS_GRCh38.parquet")
+        return frame.lazy()
+
+    a = _file("PGS000001", [(SITE[0], SITE[1], "G", None), ("1", 500, "G", None), ("2", 700, "T", "G")])
+    b = _file("PGS000002", [("3", 900, "A", None), ("X", 155_700_000, "T", "C"), ("2", 700, "A", "C")])
+    c = _file("PGS000003", [("2", 700, "G", "T"), ("chr2", 700, "G", "TT")])
+    (scores / "PGS000004_hmPOS_GRCh38.parquet").write_bytes(b"not a parquet")
+    _file("PGS000005", [])  # a score with no rows
+    out = tmp_path / "percentiles" / "strand_flips.parquet"
+
+    lines: list[str] = []
+    stats = build_strand_flip_table(scores, pvar, out, "GRCh38", batch_rows=2, progress_every=2, log=lines.append)
+    table = pl.read_parquet(out)
+    expected = pl.concat([
+        decide_strand_flips(scoring_rows_for_flips(lf, pgs_id), pvar)
+        for lf, pgs_id in ((a, "PGS000001"), (b, "PGS000002"), (c, "PGS000003"))
+    ])
+    key = ["pgs_id", "chrom", "pos", "effect_allele"]
+    assert table.sort(key).equals(expected.sort(key))
+    assert set(table.select("pgs_id", "effect_allele", "flipped_effect_allele", "flipped_other_allele").rows()) == {
+        ("PGS000001", "G", "C", None),     # the specimen
+        ("PGS000001", "T", "A", "C"),      # A/C site, effect T other G
+        ("PGS000002", "T", "A", "G"),      # PAR2 as X
+        ("PGS000003", "G", "C", "A"),      # A/C site, effect G other T
+    }
+    assert (stats.n_files, stats.n_ok, stats.n_failed, stats.failed_ids) == (5, 4, 1, ["PGS000004"])
+    assert (stats.n_flips, stats.n_scores_with_flips) == (4, 3)
+    assert any("4/5 scoring files" in line for line in lines)
+    assert not (out.parent / "_strand_flips_work_GRCh38").exists()

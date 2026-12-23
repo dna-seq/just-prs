@@ -22,10 +22,12 @@ The table's grain is one distinct ``(pgs_id, chrom, pos, effect_allele, other_al
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from pathlib import Path
 
 import duckdb
 import polars as pl
+from pydantic import BaseModel, Field
 
 STRAND_FLIP_KEY: tuple[str, ...] = ("pgs_id", "chrom", "pos", "effect_allele", "other_allele")
 STRAND_FLIP_COLUMNS: tuple[str, ...] = (*STRAND_FLIP_KEY, "flipped_effect_allele", "flipped_other_allele")
@@ -290,3 +292,165 @@ def apply_strand_flips(normalized_lf: pl.LazyFrame, flips: pl.DataFrame | None) 
     return joined.with_columns(updates).drop(
         ["_sf_effect", "_sf_other", "_sf_flipped_effect", "_sf_flipped_other"]
     )
+
+
+class StrandFlipBuildStats(BaseModel):
+    """What ``build_strand_flip_table`` did, for the pipeline's output metadata."""
+
+    genome_build: str
+    out_path: str
+    n_files: int = 0
+    n_ok: int = 0
+    n_failed: int = 0
+    n_skipped: int = 0
+    n_rows_checked: int = 0
+    n_flips: int = 0
+    n_scores_with_flips: int = 0
+    failed_ids: list[str] = Field(default_factory=list)
+
+
+def _scoring_pgs_id(path: Path) -> str:
+    return path.name.split("_hmPOS_")[0]
+
+
+def build_strand_flip_table(
+    scores_dir: Path,
+    pvar_parquet: Path,
+    out_path: Path,
+    genome_build: str = "GRCh38",
+    *,
+    pgs_ids: list[str] | None = None,
+    memory_limit: str | None = None,
+    batch_rows: int = 5_000_000,
+    progress_every: int = 10,
+    log: Callable[[str], None] | None = None,
+) -> StrandFlipBuildStats:
+    """Build ``strand_flips[_<build>].parquet`` from every cached scoring parquet of a build.
+
+    Streams ``<scores_dir>/*_hmPOS_<build>.parquet`` (the ``chip_coverage`` and
+    reference-allele-universe pattern), keeps each file's one-base-effect keys
+    (``scoring_rows_for_flips``) and decides flips in DuckDB. The panel's site bit
+    sets are written once to a parquet beside ``out_path`` (only sites where a
+    row can flip: SNV-only, at most two alleles, not palindromic), so the 75M-row
+    pvar is scanned once, not once per score; scoring rows are joined to it in
+    batches of about ``batch_rows`` rows. A file that cannot be read is counted in
+    ``n_failed`` and skipped. The table is written to a temp file and renamed, so
+    a failed build never replaces a good one. ``progress_every`` files per log line.
+    """
+    import shutil
+
+    emit = log or (lambda _msg: None)
+    files = sorted(scores_dir.glob(f"*_hmPOS_{genome_build}.parquet"))
+    if pgs_ids is not None:
+        wanted = set(pgs_ids)
+        files = [p for p in files if _scoring_pgs_id(p) in wanted]
+    stats = StrandFlipBuildStats(genome_build=genome_build, out_path=str(out_path), n_files=len(files))
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    work = out_path.parent / f"_strand_flips_work_{genome_build}"
+    if work.exists():
+        shutil.rmtree(work)
+    (work / "spill").mkdir(parents=True)
+    sites_path = work / "sites.parquet"
+    parts: list[Path] = []
+    every = max(progress_every, 1)
+
+    con = duckdb.connect()
+    try:
+        if memory_limit:
+            con.execute(f"SET memory_limit='{memory_limit}'")
+        con.execute(f"SET temp_directory = '{work / 'spill'}'")
+        con.execute("SET preserve_insertion_order = false")
+        register_macros(con)
+        emit(f"Strand flips {genome_build}: reading panel site alleles from {pvar_parquet.name}")
+        con.execute(f"""
+            COPY (
+                SELECT * FROM ({site_bits_sql(f"read_parquet('{pvar_parquet}')")})
+                WHERE bit_count(k) <= 2 AND (k & 9) <> 9 AND (k & 6) <> 6
+            ) TO '{sites_path}' (FORMAT PARQUET)
+        """)
+        n_sites = con.execute(f"SELECT count(*) FROM read_parquet('{sites_path}')").fetchone()
+        emit(f"Strand flips {genome_build}: {n_sites[0] if n_sites else 0} panel sites where a row can flip")
+
+        pending: list[pl.DataFrame] = []
+        pending_rows = 0
+
+        def _flush() -> None:
+            nonlocal pending, pending_rows
+            if not pending:
+                return
+            rows = pl.concat(pending)
+            con.register("flip_rows_in", rows.to_arrow())
+            try:
+                part = work / f"part_{len(parts):05d}.parquet"
+                sites = (
+                    f"(SELECT s.* FROM read_parquet('{sites_path}') s "
+                    "SEMI JOIN (SELECT DISTINCT chrom, pos FROM flip_rows_in) k "
+                    "ON k.chrom = s.chrom AND k.pos = s.pos)"
+                )
+                con.execute(f"COPY ({strand_flip_rows_sql('flip_rows_in', sites)}) TO '{part}' (FORMAT PARQUET)")
+                parts.append(part)
+            finally:
+                con.unregister("flip_rows_in")
+            stats.n_rows_checked += rows.height
+            pending, pending_rows = [], 0
+
+        def _read(path: Path) -> pl.DataFrame | None:
+            """One file's flip keys; None when it has no position or effect column."""
+            names = pl.scan_parquet(path).collect_schema().names()
+            has_position = ({"hm_chr", "hm_pos"} <= set(names)) or ({"chr_name", "chr_position"} <= set(names))
+            if not has_position or "effect_allele" not in names:
+                return None
+            return scoring_rows_for_flips(pl.scan_parquet(path), _scoring_pgs_id(path)).collect()
+
+        for index, path in enumerate(files, start=1):
+            pgs_id = _scoring_pgs_id(path)
+            try:
+                rows = _read(path)
+            except Exception as exc:
+                rows = None
+                stats.n_failed += 1
+                stats.failed_ids.append(pgs_id)
+                emit(f"Strand flips {genome_build}: {pgs_id} unreadable ({type(exc).__name__}: {exc}); skipped")
+            else:
+                if rows is None:
+                    stats.n_skipped += 1
+                else:
+                    stats.n_ok += 1
+                    if rows.height:
+                        pending.append(rows)
+                        pending_rows += rows.height
+                    if pending_rows >= batch_rows:
+                        _flush()
+            if index % every == 0 or index == len(files):
+                emit(
+                    f"Strand flips {genome_build}: {index}/{len(files)} scoring files "
+                    f"({index / len(files):.1%}), last {pgs_id}, {stats.n_ok} ok / {stats.n_failed} failed, "
+                    f"{stats.n_rows_checked + pending_rows} rows read"
+                )
+        _flush()
+
+        tmp_out = out_path.with_name(f".{out_path.name}.tmp")
+        if parts:
+            part_glob = ", ".join(f"'{p}'" for p in parts)
+            con.execute(f"""
+                COPY (
+                    SELECT DISTINCT * FROM read_parquet([{part_glob}])
+                    ORDER BY pgs_id, chrom, pos, effect_allele, other_allele
+                ) TO '{tmp_out}' (FORMAT PARQUET, COMPRESSION ZSTD)
+            """)
+            table = _typed(pl.read_parquet(tmp_out))
+        else:
+            table = empty_strand_flips()
+        table.write_parquet(tmp_out)
+        tmp_out.replace(out_path)
+    finally:
+        con.close()
+        shutil.rmtree(work, ignore_errors=True)
+
+    stats.n_flips = table.height
+    stats.n_scores_with_flips = table["pgs_id"].n_unique() if table.height else 0
+    emit(
+        f"Strand flips {genome_build}: {stats.n_flips} flipped rows in {stats.n_scores_with_flips} scores "
+        f"({stats.n_ok}/{stats.n_files} files read, {stats.n_failed} failed, {stats.n_skipped} skipped) -> {out_path}"
+    )
+    return stats

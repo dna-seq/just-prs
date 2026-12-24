@@ -3206,6 +3206,8 @@ def build_results_grid(
                 "colorMap": {
                     "1000G ref": "#2e7d32",
                     "theoretical": "#1565c0",
+                    "published mean/SD": "#1565c0",
+                    "published quantiles": "#1565c0",
                     "No calibration": "#e65100",
                     "Insufficient coverage": "#c62828",
                     "unavailable": "#757575",
@@ -3213,6 +3215,8 @@ def build_results_grid(
                 "bgColorMap": {
                     "1000G ref": "#e8f5e9",
                     "theoretical": "#e3f2fd",
+                    "published mean/SD": "#e3f2fd",
+                    "published quantiles": "#e3f2fd",
                     "No calibration": "#fff3e0",
                     "Insufficient coverage": "#ffebee",
                     "unavailable": "#f5f5f5",

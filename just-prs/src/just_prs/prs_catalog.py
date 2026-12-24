@@ -2231,10 +2231,12 @@ class PRSCatalog:
         x_coding: str | None = None,
         statistics_basis: str = PercentileMethod.PUBLISHED_STATISTICS,
     ) -> tuple[float | None, str]:
-        """Estimate population percentile for a given PRS score (3-tier fallback).
+        """Estimate population percentile for a given PRS score.
 
         Thin back-compat wrapper around :meth:`percentile_full` returning only
-        ``(percentile | None, method_label)``. See :meth:`percentile_full` for the
+        ``(percentile | None, method_label)``: a passed ``mean`` / ``std``, else the
+        reference panel, else none. Published quantiles give a bracket, not a
+        point, so they go through :meth:`percentile_full` alone. See :meth:`percentile_full` for the
         true z-score / reference mean-std and the coverage-aware reliability verdict.
         """
         res = self.percentile_full(

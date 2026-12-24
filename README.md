@@ -452,7 +452,8 @@ for result in score_module(module, "anton_normalized.parquet", ancestry="EUR"):
 ```
 
 From the command line (a BED of callable regions, or a `chrom,pos` table, is the
-only way to say an absent locus was callable; without it only present calls count):
+only way to say an absent locus was callable; without it only present calls count;
+a call that failed its FILTER is missing, never reference):
 
 ```bash
 prs module score path/to/compiled/hirisplex --vcf sample.vcf.gz \

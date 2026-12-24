@@ -36,20 +36,69 @@ console = Console()
 SCORING_BUILD = "GRCh38"
 
 
-def normalized_genome(source: Path, cache_dir: Path) -> Path:
-    """A normalized genotypes parquet for ``source``: itself when it is one, else a cached normalization."""
+PASS_FILTERS = ["PASS", "."]
+"""A call whose FILTER is anything else is not good enough to score (the UI keeps the same set)."""
+
+
+def _pass_copy(all_calls: Path, out: Path) -> Path:
+    """``all_calls`` with only PASS records, its provenance metadata kept."""
+    import pyarrow as pa
+    import pyarrow.compute as pc
+    import pyarrow.parquet as pq
+
+    from just_prs.normalize import _expand_pass_filters
+
+    if out.is_file() and out.stat().st_mtime_ns >= all_calls.stat().st_mtime_ns:
+        return out
+    table = pq.read_table(all_calls)
+    allowed = _expand_pass_filters(PASS_FILTERS)
+    keep = pc.or_(pc.is_in(table["filter"], value_set=pa.array(allowed)), pc.is_null(table["filter"]))
+    tmp = out.with_suffix(".tmp")
+    pq.write_table(table.filter(keep), tmp)
+    tmp.replace(out)
+    return out
+
+
+def failed_filter_positions(all_calls: Path) -> "pl.DataFrame":
+    """Positions holding a record whose FILTER is not PASS: never callable as reference."""
+    import polars as pl
+
+    from just_prs.normalize import _expand_pass_filters
+
+    lf = pl.scan_parquet(all_calls)
+    if "filter" not in lf.collect_schema().names():
+        return pl.DataFrame(schema={"chrom": pl.Utf8, "pos": pl.Int64})
+    return (
+        lf.filter(pl.col("filter").is_not_null() & ~pl.col("filter").is_in(_expand_pass_filters(PASS_FILTERS)))
+        .select(pl.col("chrom").cast(pl.Utf8), pl.col("pos").cast(pl.Int64))
+        .unique()
+        .collect()
+    )
+
+
+def normalized_genome(source: Path, cache_dir: Path) -> tuple[Path, Path]:
+    """``(scoring parquet, all-calls parquet)`` for ``source``.
+
+    A VCF is normalized once with no FILTER applied (cached in ``<cache>/normalized/modules/``
+    while current); the scoring parquet is its PASS records. A normalized parquet is read as
+    is, its PASS records copied out when it holds any other. The all-calls parquet tells which
+    positions a failed call occupies, so they are never read as callable reference.
+    """
     from just_prs.normalize import normalize_vcf, normalized_cache_is_current
 
-    if source.suffix == ".parquet":
-        return source
     tag = hashlib.sha256(str(source.resolve()).encode()).hexdigest()[:12]
-    stem = source.name.removesuffix(".gz").removesuffix(".vcf")
+    stem = source.name.removesuffix(".gz").removesuffix(".vcf").removesuffix(".parquet")
     out_dir = cache_dir / "normalized" / "modules"
     out_dir.mkdir(parents=True, exist_ok=True)
-    out = out_dir / f"{stem}-{tag}.parquet"
-    if normalized_cache_is_current(out, source):
-        return out
-    return normalize_vcf(source, out)
+    if source.suffix == ".parquet":
+        all_calls = source
+    else:
+        all_calls = out_dir / f"{stem}-{tag}-all.parquet"
+        if not normalized_cache_is_current(all_calls, source):
+            normalize_vcf(source, all_calls)
+    if failed_filter_positions(all_calls).height == 0:
+        return all_calls, all_calls
+    return _pass_copy(all_calls, out_dir / f"{stem}-{tag}-pass.parquet"), all_calls
 
 
 def _norm_chrom(col: str) -> "pl.Expr":
@@ -74,14 +123,7 @@ def callable_positions(path: Path, module: Module) -> "pl.DataFrame":
     )
     name = path.name.lower()
     if name.endswith((".bed", ".bed.gz")):
-        raw = pl.read_csv(path, separator="\t", has_header=False, comment_prefix="#", infer_schema=False)
-        regions = raw.select(
-            raw.columns[0], pl.col(raw.columns[1]).cast(pl.Int64), pl.col(raw.columns[2]).cast(pl.Int64)
-        ).rename(dict(zip(raw.columns[:3], ["chrom", "start", "end"]))).with_columns(_norm_chrom("chrom"))
-        hits = placed.join(regions, on="chrom", how="inner").filter(
-            (pl.col("pos") > pl.col("start")) & (pl.col("pos") <= pl.col("end"))
-        )
-        return hits.select("chrom", "pos").unique().sort("chrom", "pos")
+        return _bed_hits(path, placed)
     if name.endswith(".parquet"):
         table = pl.read_parquet(path, columns=["chrom", "pos"])
     else:
@@ -91,6 +133,47 @@ def callable_positions(path: Path, module: Module) -> "pl.DataFrame":
         )
     table = table.select(_norm_chrom("chrom").alias("chrom"), pl.col("pos").cast(pl.Int64))
     return placed.join(table, on=["chrom", "pos"], how="semi").sort("chrom", "pos")
+
+
+def _bed_hits(path: Path, placed: "pl.DataFrame") -> "pl.DataFrame":
+    """Placed positions inside a BED's regions, by a DuckDB range join over the file.
+
+    A callable-regions BED (GIAB, DRAGEN, mosdepth) runs to millions of lines, so the
+    file is streamed by DuckDB, never loaded into polars and crossed with the positions.
+    Lines whose start or end is not an integer (``track``, ``browser``, ``#`` headers)
+    are skipped; overlapping regions are fine.
+    """
+    import duckdb
+    import polars as pl
+
+    con = duckdb.connect()
+    try:
+        con.register("placed", placed.to_arrow())
+        hits = con.execute(
+            """
+            WITH raw AS (
+                SELECT string_split(line, chr(9)) AS f
+                FROM read_csv(?, delim = chr(1), header = false, quote = '', escape = '',
+                              columns = {'line': 'VARCHAR'}, auto_detect = false)
+            ),
+            parsed AS (
+                SELECT f[1] AS chrom, TRY_CAST(f[2] AS BIGINT) AS bed_start, TRY_CAST(f[3] AS BIGINT) AS bed_end
+                FROM raw WHERE len(f) >= 3
+            ),
+            regions AS (
+                SELECT regexp_replace(chrom, '^(?i)chr', '') AS chrom, bed_start, bed_end
+                FROM parsed WHERE bed_start IS NOT NULL AND bed_end IS NOT NULL
+            )
+            SELECT DISTINCT p.chrom, p.pos
+            FROM placed p JOIN regions r
+              ON p.chrom = r.chrom AND p.pos > r.bed_start AND p.pos <= r.bed_end
+            ORDER BY p.chrom, p.pos
+            """,
+            [str(path)],
+        ).pl()
+    finally:
+        con.close()
+    return hits.select(pl.col("chrom").cast(pl.Utf8), pl.col("pos").cast(pl.Int64))
 
 
 def _universe(cache_dir: Path):
@@ -228,12 +311,15 @@ def score(
             f"[red]{source} is {build}; modules are scored on {SCORING_BUILD}. Lift the sample first.[/red]"
         )
         raise typer.Exit(code=1)
-    genotypes = normalized_genome(source, root)
+    genotypes, all_calls = normalized_genome(source, root)
+    failed = failed_filter_positions(all_calls)
+    if failed.height:
+        console.print(f"{failed.height} position(s) hold a call that failed its FILTER: missing, never reference.")
 
     positions = None
     universe = None
     if callable_file is not None:
-        positions = callable_positions(callable_file, module)
+        positions = callable_positions(callable_file, module).join(failed, on=["chrom", "pos"], how="anti")
         console.print(f"Callable: {positions.height} of the module's placed positions ({callable_file}).")
         if reference_universe:
             universe = _universe(root)

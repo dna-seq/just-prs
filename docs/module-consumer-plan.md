@@ -125,11 +125,14 @@ metaprs_cad; the compiler's local build output, so no test reads them).
   A module path in, results out.
 - **CLI (after A5, 2026-12-24): `prs module score MODULE_DIR --vcf VCF`.** Built: `just_prs.module_cli`, tested in `test_module_reader.py` (`TestModuleCli`). The command owns what `score_module` leaves
   to its caller; the reader stays network-free.
-  - The genome: a VCF (or alias) is normalized into `<cache>/normalized/` and reused while current; a normalized
-    parquet is read as is. A header that names another build than GRCh38 is refused (lift the sample first), since
+  - The genome: a VCF (or alias) is normalized into `<cache>/normalized/modules/` with no FILTER applied and reused
+    while current; its PASS records are scored, and a position holding a call that failed its FILTER is taken out of
+    the callable set, so its term is missing (dropping the call and then reading the empty position as reference would
+    invent a genotype). A normalized parquet is read the same way. A header that names another build than GRCh38 is refused (lift the sample first), since
     `score_module` passes no sample build and would match almost nothing.
   - Callability: only `--callable-positions PATH`, a BED of callable regions (0-based, half-open, as GIAB, DRAGEN and
-    mosdepth write it; `.bed` or `.bed.gz`) or a table with `chrom` and `pos` (parquet, CSV, TSV). It is intersected
+    mosdepth write it; `.bed` or `.bed.gz`, any column count, `track`/`browser`/`#` lines skipped; read by a DuckDB
+    range join, 0.7 s and 0.3 GB for 3M regions) or a table with `chrom` and `pos` (parquet, CSV, TSV). It is intersected
     with the module's placed positions. Never a default and never a `wgs` shortcut: without the flag only present
     calls count.
   - The reference-allele universe is pulled only with a callable set (it changes nothing outside one); the published

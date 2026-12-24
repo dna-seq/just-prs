@@ -663,18 +663,28 @@ def _run_cli(*args: str):
 
 class TestModuleCli:
     def test_the_json_is_the_readers_result_keyed_by_the_result_id(self, compiled: dict[str, Path], tmp_path: Path) -> None:
-        genome = _genome(tmp_path, "mc1r", ["16\t89919342\t.\tC\tCA\t50\tPASS\t.\tGT\t0/1"])
+        """Through a VCF: a call that failed its FILTER is dropped and its position is not callable,
+        so its term is missing, never read as reference inside the BED."""
         module = read_module(compiled["hirisplex"])
         hair = module.models["hirisplex_hair"]
+        failed = next(t for t in hair.terms if (t.chrom, t.pos) != MC1R_INSERTION[:2] and len(t.ref or "") == 1
+                      and len(t.effect_allele) == 1)
+        alt = failed.effect_allele if failed.effect_allele != failed.ref else failed.other_alleles[0]
+        rows = ["16\t89919342\t.\tC\tCA\t50\tPASS\t.\tGT\t0/1",
+                f"{failed.chrom}\t{failed.pos}\t.\t{failed.ref}\t{alt}\t3\tLowQual\t.\tGT\t0/1"]
+        rows.sort(key=lambda r: (int(r.split("\t")[0]), int(r.split("\t")[1])))
+        pass_genome = _genome(tmp_path / "direct", "s", rows)  # normalized with PASS, as the CLI scores
+        vcf = tmp_path / "direct" / "s.vcf"
         bed = tmp_path / "callable.bed"
         # One base per hair position, as a BED writes it: [pos - 1, pos).
         bed.write_text("".join(f"chr{c}\t{p - 1}\t{p}\n" for c, p in sorted({(t.chrom, t.pos) for t in hair.terms})))
         out = tmp_path / "out.json"
-        run = _run_cli(str(compiled["hirisplex"]), "--vcf", str(genome), "--callable-positions", str(bed),
-                       "--model", "HIRISPLEX_Hair", "--no-strand-flips", "-o", str(out), "--cache-dir", str(tmp_path))
+        run = _run_cli(str(compiled["hirisplex"]), "--vcf", str(vcf), "--callable-positions", str(bed),
+                       "--model", "HIRISPLEX_Hair", "--no-strand-flips", "-o", str(out), "--cache-dir", str(tmp_path / "c"))
         assert run.exit_code == 0, run.output
-        [direct] = score_module(module, genome, callable_positions=_positions(hair), models=["hirisplex_hair"])
-        assert direct.status is ModuleScoreStatus.COMPLETE
+        callable_set = _positions(hair).filter(~((pl.col("chrom") == failed.chrom) & (pl.col("pos") == failed.pos)))
+        [direct] = score_module(module, pass_genome, callable_positions=callable_set, models=["hirisplex_hair"])
+        assert direct.status is ModuleScoreStatus.INCOMPLETE and direct.missing_terms == [failed.term_key]
         assert json.loads(out.read_text()) == {direct.result_id: direct.model_dump(mode="json")}
 
     def test_a_bed_region_is_zero_based_and_half_open(self, compiled: dict[str, Path], tmp_path: Path) -> None:
@@ -692,6 +702,17 @@ class TestModuleCli:
             bed.write_text("# callable\n" + line)
             got = callable_positions(bed, module)
             assert list(zip(got["chrom"], got["pos"])) == expected, line
+        # What real callable BEDs carry: track/browser/comment lines, extra columns (mosdepth's
+        # CALLABLE), overlapping regions, gzip.
+        import gzip
+
+        real = (f"track name=callable\nbrowser position chr{chrom}:1-2\n#c\n"
+                f"chr{chrom}\t{pos - 50}\t{pos + 50}\tCALLABLE\t9\nchr{chrom}\t{pos - 5}\t{pos + 5}\tCALLABLE\n")
+        (tmp_path / "real.bed").write_text(real)
+        (tmp_path / "real.bed.gz").write_bytes(gzip.compress(real.encode()))
+        for name in ("real.bed", "real.bed.gz"):
+            got = callable_positions(tmp_path / name, module)
+            assert list(zip(got["chrom"], got["pos"])) == [(chrom, pos)], name
         table = tmp_path / "positions.tsv"
         table.write_text(f"chrom\tpos\nchr{chrom}\t{pos}\n1\t1\n")
         got = callable_positions(table, module)

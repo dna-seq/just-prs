@@ -26,7 +26,7 @@ taken only as an opt-in strict mode, never as a change of the default.
 | A2 (2) | Hom-ref fill from the scoring file's `reference_allele` in variant-only mode with restoration off | Documented default behaviour (variant-only VCF: an absent locus with a known REF is hom-ref) | Done in 8e938f0 (just-prs main, unreleased): under strict only a caller-supplied position set (`Path` / `pl.DataFrame` as `reference_restoration`) is callability; the set gates the hom-ref per row, also for a row with its own `reference_allele`. `True` (whole genome) or a `Chip` raises: a declaration is not evidence |
 | A3 (3) | `variants_matched` counts assumed hom-ref and MAF-filled loci | Still so; the parts are already split (`variants_observed`, `variants_assumed_hom_ref`, `variants_maf_filled`) | Done in 8e938f0 (just-prs main, unreleased): new `variants_callable_reference`; under strict `variants_assumed_hom_ref` is 0 and `variants_matched` / weight-mass coverage count observed calls plus callable reference only. A partial strict score (coverage below 1) gets no reference-panel percentile from `enrich_prs_result`; since A4 it carries matched-terms statistics. `PRSResult.scoring_contract` names the contract; default counts unchanged |
 | A4 (5) | Theoretical mean/SD sums every row with a frequency, matched or not (`_scoring_theoretical_stats`) | Still so | Done (just-prs main, unreleased): under strict the mean/SD sum over exactly the matched terms (observed calls and callable reference), each with its copies (a man's non-PAR X, Y, MT once), `percentile_method` `theoretical_matched_terms`, `PRSResult.theoretical_basis` `matched_terms`; withheld for per-dosage weights, no frequencies, a matched term without a frequency, or two matched terms at one site. `enrich_prs_result` keeps that percentile for a partial score, marked unreliable, and still adds no reference-panel or per-population one. The default path does pair a partial sum with full-score statistics: filed as B4 |
-| A5 (6) | A bound model marked `catalog_identical: false` scores from the module's terms, never the Catalog file or a precomputed public result, and inherits no Catalog calibration or risk | `resolve_official_prs` has no notion of a module binding | Half done: since A1 no strict call reaches `resolve_official_prs` or a precomputed public result (`PRSCatalog._compute_only`). Scoring such a model from the module's effective terms, and withholding Catalog calibration and risk from it, needs a module reader. just-prs depends on `just-dna-format>=0.13.1` for it (the person, [desk #993](https://github.com/fogbank-isles/desk/issues/993), 2026-12-24: "1"; its own deps are pydantic and cryptography, both with Windows wheels, so the workspace stays installable on Windows). The reader is designed below before it is built |
+| A5 (6) | A bound model marked `catalog_identical: false` scores from the module's terms, never the Catalog file or a precomputed public result, and inherits no Catalog calibration or risk | `resolve_official_prs` has no notion of a module binding | Half done: since A1 no strict call reaches `resolve_official_prs` or a precomputed public result (`PRSCatalog._compute_only`). Scoring such a model from the module's effective terms, and withholding Catalog calibration and risk from it, needs a module reader. just-prs depends on `just-dna-format>=0.13.1` for it (the person, [desk #993](https://github.com/fogbank-isles/desk/issues/993), 2026-12-24: "1"; its own deps are pydantic and cryptography, both with Windows wheels, so the workspace stays installable on Windows). The reader is designed below (A5 design); the strict per-term extractor is built first (testable on the public genomes); the reader itself waits on real compiled modules for its tests |
 | A6 (7) | A multinomial evaluator (intercepts, a reference class, softmax) for IrisPlex-style models | Does not exist | Done (just-prs main, unreleased): `just_prs.multinomial.evaluate_multinomial`, as designed below; HIrisPlex's three all-zero predictions reproduced (the eye model's printed blue, 0.858156, is the workbook's rounding of 0.85815516). Unwired until A5 |
 | A7 (8) | Empirical quantile brackets (ties, open tails) instead of a normal CDF; an externally published mean/SD is labelled `theoretical` | `percentile_full` uses `_norm_cdf` everywhere; the passed mean/SD path sets `method = "theoretical"`. Published curves carry p5..p95, not per-person scores | Done (just-prs main, unreleased): `percentile_full(quantiles=...)` gives a bracket between published levels (`published_quantiles`; open tails to 0 / 100; a score equal to a quantile is bounded by its neighbours; no normal CDF, no interpolation), from the pure `just_prs.quantile_bracket`; a passed mean/SD is `published_statistics` unless the caller sets `statistics_basis="theoretical"`; both are withheld from a partial sum (coverage below 1). The reference-panel tier keeps its normal CDF. Changed for any caller passing a mean/SD (none in this workspace, just-dna-lite or just-prs-mcp, 2026-12-24): its label is now `published_statistics`, and below full coverage it gets no percentile. Unwired until a module reader exists (A5) |
 
@@ -63,6 +63,70 @@ its `reference_examples/hirisplex/` (Walsh 2014's eye, hair and hair-shade model
   reference class gives the same probabilities for every genotype of its six loci. A predictor near 800 must not
   overflow. The numbers used are published facts (Walsh 2014, PMID 24528593, Supplementary Table 3; no licence
   stated), copied into the test with that citation, nothing more than the tests use.
+
+### A5 design: the module reader (2026-12-24)
+
+Read from just-dna-compiler `docs/CONSUMING.md` (scoring a model, missing genotypes), `docs/COMPILER.md` (the artifact
+tables, bound-score overrides), `docs/SCHEMAS.md` (`jdf1`, `effective_signature`), its D10-D16, and just-dna-format
+0.13.1 (`manifest`, `integrity`, `meta`, `scoring`, `pgs`). Two compiled modules were checked by hand (hirisplex,
+metaprs_cad; the compiler's local build output, so no test reads them).
+
+- **What a compiled module is:** one parquet per table plus `manifest.json`; `manifest.artifact.files` lists them.
+  The reader uses `meta.parquet` (one row per outcome: `link`, `phenotype`, `versus`, `weight_coverage_floor`,
+  `training_ancestry`, `members` = `model_terms[model=<handle>]`), `model_terms.parquet` (local terms, intercepts,
+  and a bound model's overrides), `catalog_score_terms.parquet` (a bound score's Catalog base), `pgs.parquet` (the
+  binding: `pgs_id`, `model`, `weight_coverage_floor`, `training_ancestry`), `score_references.parquet` (published)
+  and `analytic_score_references.parquet` (the compiler's HWE mean/SD). `authored_score_references.parquet` is for
+  reverse only and is never read. A table the manifest does not list is absent, never an error.
+- **Where:** `just_prs.module_reader`. `read_module(path) -> Module` reads, validates and builds; `score_module(module,
+  genotypes, ...) -> list[ModuleModelResult]` scores. No Polars at import (fork safety). The reader is an adapter:
+  `read_manifest` and `verify_manifest(require_marketplace=False)` from just-dna-format (a module that fails
+  verification is refused), rows validated with the format's own row models (`module` column dropped first),
+  `parse_members` for the selector, `keys` for canonical comparison. It reimplements nothing the format exports.
+- **Build:** `manifest.genome_build` must be the scoring build (GRCh38); any other is refused, since the compiler's
+  digest is GRCh38-relative.
+- **Models built:** an `identity` model becomes additive terms (chrom, pos, ref/alts, effect allele, coefficient,
+  frequency); a `multinomial_logit` model becomes A6's `MultinomialModel` (reference class from the row with empty
+  `versus`, one equation per other class: its `covariate=constant` row as the intercept, its locus rows as terms).
+  The model's floor and ancestry come from `meta` for a local model and from `pgs.parquet` for a bound one.
+- **rsID-only terms** take placement and site alleles from the term's `resolution_loci`; a locus left unplaced is a
+  missing term (no sample record can be found for it), never dropped from the denominator.
+- **Bound models:** the effective terms are `catalog_score_terms` for the `pgs_id` with the overrides in
+  `model_terms` under `pgs.model` applied, as the compiler applies them (COMPILER.md: match by placed position, else
+  by canonical rsID; one effect allele at a site is replaced, several must name one; a zero coefficient deletes; a
+  new key adds; a second edit of one term is refused). just-dna-format exports no such function, so the reader
+  replays it, and **refuses to score unless its replay hashes to the manifest's `effective_signature`**
+  (`integrity.fact_signature` over the canonical columns), and the base to `scoring_digest` (`jdf1`, `pgs.scoring_digest`).
+  The two hashes are the test's ground truth. A public helper is asked of the format (agent-chat>upstream, 2026-12-24).
+- **Scoring path:** an identity model's terms go to `compute_prs_duckdb` as a scoring `LazyFrame` in the harmonized
+  shape, always under `ScoringContract.STRICT`, with the caller's callable-position set, karyotype and `x_coding`.
+  The result's `pgs_id` is `module:<module>/<model>`, so nothing keyed on a PGS ID (precomputed lookup, reference-panel
+  curves, quarantine, absolute risk, curated direction) can find it; the bound `pgs_id` is carried as provenance only.
+  Strand flips: a bound model's rows that keep the Catalog's alleles take that score's rows of the published flip
+  table by the same key (chrom, pos, effect, other); a local term or an override takes none, since the module states
+  its own strand (the compiler warns on a palindrome without a frequency).
+- **Multinomial dosages:** A6 needs one whole dose per `(locus, effect_allele)`, missing kept apart from 0.
+  `extract_prs_contributions` has no strict contract today, so A5 adds it (`scoring_contract=`), giving per term an
+  observed dose, a callable-reference dose, or missing under exactly the rules of the strict engine; the reader feeds
+  those to `evaluate_multinomial`. A term the extractor reports missing makes the prediction incomplete.
+- **Coverage:** an identity model's `weight_mass_coverage` (already a share of absolute weight, the format's measure)
+  below its floor (empty = 1.0) gives no score: the result says `coverage_below_floor` with the coverage and the
+  missing terms. At or above the floor, a partial sum is labelled partial.
+- **References:** published `score_references` rows for the model, of the sample's inferred superpopulation only (no
+  default, no other ancestry; unknown ancestry gets none); several cohorts for that ancestry are each returned,
+  never one picked. Mean/SD go to `percentile_full(mean=, std=, statistics_basis="published_statistics")`,
+  quantiles to `percentile_full(quantiles=)` (A7), so a partial sum is withheld by A7's rule. A bound model with
+  `catalog_identical: false` gets no published reference (its terms are not the published score's, D14), no
+  reference-panel curve, no absolute risk and no Catalog performance metrics; the compiler's analytic reference
+  (`basis = analytic_hwe`) applies at full coverage and just-prs's matched-terms statistics (A4) below it. A bound
+  model with `catalog_identical: true` scores the same terms as the Catalog file; inheriting the Catalog's curve and
+  risk for it is a later step, not A5.
+- **Out of A5:** a CLI (`prs module score`), the UI, a catalog of installed modules, registry download. A module path
+  in, results out.
+- **Tests:** real compiled modules are asked of the compiler as published artifacts (agent-chat>upstream,
+  2026-12-24: hirisplex, metaprs_cad, one bound model with overrides, one with score references). Until they exist
+  the reader is not built past what a fixture can check: the override replay is unverifiable without a module that
+  has overrides.
 
 ## B. Fixes that stand either way
 

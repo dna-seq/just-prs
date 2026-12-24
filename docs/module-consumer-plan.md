@@ -1,18 +1,21 @@
 # Module consumer plan: just-dna-format's model modules in just-prs
 
 **Status:** triaged 2026-12-24 by the lead seat (winternewt's side), from twelve items just-dna-format's seats sent
-on 2026-12-14/15, read against `main` at 7e2446c. Nothing here is built yet.
+on 2026-12-14/15, read against `main` at 7e2446c. **Decided 2026-12-24 by winternewt: just-prs becomes the module
+consumer** ("A: 1"), through an opt-in strict mode; the default scoring stays as it is. Items A1 to A7 are taken and
+built in order, A1 first. Anton's side has not weighed in yet.
 
 just-dna-format 0.12 (developed in [just-dna-compiler](https://github.com/dna-seq/just-dna-compiler)) adds modules that
 carry polygenic and multi-SNP models: one row per coefficient, outcome rows, published reference statistics per
 cohort, and a binding of a PGS Catalog score to a local model with authored overrides. just-prs reads no module today,
 so nothing breaks; the items say where a module consumer would not meet the format's contract.
 
-**Open with the owners:** whether just-prs becomes that consumer at all (a second, strict scoring path beside the
-engines) or exposes only the counts and fingerprints the format's own scorer needs. Items A1 to A7 wait on that
-answer. Items B1 to B3 are fixes or clarifications that stand either way.
+**Why one library:** just-prs already holds every matching rule a module scorer needs (allele-aware matching, strand
+flips, karyotype, restoration scopes). A second scorer in another project would re-learn them and drift. The strict
+mode is a second *mode* inside just-prs, beside the default engines, not a second project; just-dna-lite keeps
+depending on just-prs and gets it from there.
 
-## A. The strict module path (waits on the owners' answer)
+## A. The strict module path (decided 2026-12-24: built, A1 first)
 
 The engines' default stays as `CLAUDE.md` documents it ("Regular VCF vs gVCF scoring semantics"). Each item below is
 taken only as an opt-in strict mode, never as a change of the default.

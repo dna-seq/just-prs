@@ -1,0 +1,36 @@
+# Module consumer plan: just-dna-format's model modules in just-prs
+
+**Status:** triaged 2026-12-24 by the lead seat (winternewt's side), from twelve items just-dna-format's seats sent
+on 2026-12-14/15, read against `main` at 7e2446c. Nothing here is built yet.
+
+just-dna-format 0.12 (developed in [just-dna-compiler](https://github.com/dna-seq/just-dna-compiler)) adds modules that
+carry polygenic and multi-SNP models: one row per coefficient, outcome rows, published reference statistics per
+cohort, and a binding of a PGS Catalog score to a local model with authored overrides. just-prs reads no module today,
+so nothing breaks; the items say where a module consumer would not meet the format's contract.
+
+**Open with the owners:** whether just-prs becomes that consumer at all (a second, strict scoring path beside the
+engines) or exposes only the counts and fingerprints the format's own scorer needs. Items A1 to A7 wait on that
+answer. Items B1 to B3 are fixes or clarifications that stand either way.
+
+## A. The strict module path (waits on the owners' answer)
+
+The engines' default stays as `CLAUDE.md` documents it ("Regular VCF vs gVCF scoring semantics"). Each item below is
+taken only as an opt-in strict mode, never as a change of the default.
+
+| # | Item | Where it stands on `main` | Verdict |
+|---|---|---|---|
+| A1 (1) | Present-only scoring; no MAF fill, no LD proxy; a no-call or allele mismatch stays missing | `compute_array_prs(ld_proxy=True, maf_fill=True)` by default; engines default `maf_fill=False` | Take, as the strict mode's base |
+| A2 (2) | Hom-ref fill from the scoring file's `reference_allele` in variant-only mode with restoration off | Documented default behaviour (variant-only VCF: an absent locus with a known REF is hom-ref) | Take only inside the strict mode: hom-ref only under a restoration scope or caller-supplied callability |
+| A3 (3) | `variants_matched` counts assumed hom-ref and MAF-filled loci | Still so; the parts are already split (`variants_observed`, `variants_assumed_hom_ref`, `variants_maf_filled`) | Take: the strict mode reports an observed-only matched count; default count unchanged |
+| A4 (5) | Theoretical mean/SD sums every row with a frequency, matched or not (`_scoring_theoretical_stats`) | Still so | Take for the strict mode (matched terms only). Also check whether the default path ever pairs a partial score with full-score theoretical stats; if it does, that is a defect of its own |
+| A5 (6) | A bound model marked `catalog_identical: false` scores from the module's terms, never the Catalog file or a precomputed public result, and inherits no Catalog calibration or risk | `resolve_official_prs` has no notion of a module binding | Take: the strict mode never calls `resolve_official_prs` for such a model |
+| A6 (7) | A multinomial evaluator (intercepts, a reference class, softmax) for IrisPlex-style models | Does not exist | Take as a new evaluator; design after A1 |
+| A7 (8) | Empirical quantile brackets (ties, open tails) instead of a normal CDF; an externally published mean/SD is labelled `theoretical` | `percentile_full` uses `_norm_cdf` everywhere; the passed mean/SD path sets `method = "theoretical"`. Published curves carry p5..p95, not per-person scores | Take: a distinct method name for published statistics; brackets from the quantiles a module publishes |
+
+## B. Fixes that stand either way
+
+| # | Item | Where it stands on `main` | Verdict and state |
+|---|---|---|---|
+| B1 (4) | No EUR default; no `sorted(avail)[0]` fallback; withhold a percentile on unknown or mismatched ancestry | Ancestry is autodetected; the EUR fallback is documented and warns; #11 withholds uncalibrated percentiles. `sorted(avail)[0]` remains only in `assess_ancestry_coherence`, which names the alphabetically first panel (AFR) as the fallback population while setting `panel_mismatch` | Take the coherence fix: name the population the percentile actually used. Withholding on unknown ancestry belongs to the strict mode (A). `unattended` |
+| B2 (9) | `quality.py` says restored hom-ref loci add no matched weight; the engines count them | Confirmed: both engines add a locus's weight to `weight_mass_matched` whenever `resolved_dosage` is not null, which includes restored hom-ref and MAF-filled loci; `test_grch37_wgs_restoration` pins that restoration raises `weight_mass_coverage` | Two parts. MAF-filled loci are no genotype: excluding them from C_wt is a defect fix (`unattended`). Whether restored hom-ref counts as covered changes what quality tiers mean for the restored profile: `blocked` on the owners (desk) |
+| B3 (10-12) | The checkpoint column `scoring_fingerprint` holds `scoring_file_fingerprint` (file bytes plus the score's strand-flip rows since #16); the logical `scoring_fingerprint()` has no producer; the format pins its own logical digest `jdf1:<hex>` | Confirmed (`sample_scores/checkpoints.py` `RUNTIME_KEY`, `engine.py`, `lookup.py`) | Take: keep the bytes key for planning, give the column a name that says what it holds, and publish a logical digest beside it once a shared test vector with just-dna-format fixes the algorithm. The rename changes the published `runtime_results.parquet` schema, so it lands with the next runtime publish and consumers are told. `unattended`, after the v4 reference republish (#16/#17) |

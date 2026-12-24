@@ -121,13 +121,17 @@ def synthetic_quality_score(
 _HARMONIZED_AUROC_PENALTY = 0.05
 
 #: Coverage thresholds for quality, expressed on **weight-mass coverage (C_wt)** —
-#: the fraction of the score's effect-weight mass actually carried by observed
-#: genotypes.  C_wt is used instead of the count match_rate because WGS
-#: reference-restoration fills absent loci as hom-ref, inflating count match_rate
-#: to ~100% for every model (destroying its discriminative power) while leaving
-#: C_wt honest (restored hom-ref carries zero dosage, so zero matched weight).
-#: For chips — where coverage genuinely varies — C_wt still tracks real coverage,
-#: so it stays a valid, discriminative signal there.  0.20 mirrors
+#: the fraction of the score's effect-weight mass carried by loci with a
+#: genotype.  A locus counts when its dosage is known: an observed call, or an
+#: absent locus scored as hom-ref (in variant-only mode, with or without WGS
+#: reference restoration).  Restored hom-ref loci therefore count as covered,
+#: so with restoration on a whole-genome sample C_wt is ~1.0 for nearly every
+#: score and the coverage part of quality stops separating scores; quality then
+#: rests on the published accuracy.  The unrestored result shows the
+#: observed-only coverage (desk #979, option 1: kept on purpose, since on a
+#: whole-genome VCF an absent locus is a reference call).  Frequency-filled
+#: array loci carry no genotype and never count.  For chips — where coverage
+#: genuinely varies — C_wt tracks real coverage.  0.20 mirrors
 #: ``prs_catalog.MIN_RELIABLE_WEIGHT_MASS_COVERAGE`` (below it the percentile is
 #: already flagged unreliable); 0.50 = "well covered" (half the weight mass).
 _MIN_RELIABLE_COVERAGE = 0.20

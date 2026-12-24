@@ -96,6 +96,14 @@ Intelligence (Anton / Livia / o-family, 2026-08-18):
 Restored ≠ better. It answers a different question: “score the catalog as if
 this WGS was callable everywhere the universe has a REF.”
 
+Quality labels see the same fill. A score's weight coverage counts every locus
+with a known dosage, restored hom-ref loci included, so on restored WGS nearly
+every score reads as fully covered and the coverage part of its quality label
+no longer separates scores: the label then rests on the score's published
+accuracy (AUROC). That is kept on purpose, since on a whole-genome VCF an absent
+locus is a reference call. For the observed-only coverage, read the unrestored
+result. Frequency-filled loci on arrays carry no genotype and never count.
+
 ## Why two HTML reports can disagree
 
 Compare reports by **(samples × PGS IDs × restoration × model scope)**, not by

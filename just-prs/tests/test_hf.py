@@ -157,3 +157,90 @@ def test_needs_pull_validates_json_sidecars(tmp_path):
     bad.write_text("{not json")
     assert needs_pull(bad) is True
     assert not bad.exists()
+
+
+def _failing_downloader(exc: Exception):
+    """Stand-in for hf_hub_download that fails as the real one does.
+
+    ``huggingface_hub`` creates the nested parent of ``local_dir/<repo path>``
+    before it asks the Hub, so a file that is not published (or a dropped
+    connection) leaves an empty ``data/...`` folder behind.
+    """
+    def _dl(
+        repo_id,
+        filename,
+        repo_type="dataset",
+        local_dir=None,
+        token=None,
+        revision=None,
+    ):
+        (Path(local_dir) / filename).parent.mkdir(parents=True, exist_ok=True)
+        raise exc
+
+    return _dl
+
+
+def test_pull_flat_prunes_the_nested_folder_when_the_download_raises(tmp_path, monkeypatch):
+    """A failed pull leaves nothing under local_dir: no empty data/ for the audit to flag."""
+    import just_prs.hf as hf_mod
+    from just_prs.hf import _pull_flat
+
+    local = tmp_path / "reference"
+    local.mkdir()
+    (local / "kept.parquet").write_bytes(b"x")
+    monkeypatch.setattr(hf_mod, "_hf_download_with_retry", _failing_downloader(OSError("reset")))
+
+    with pytest.raises(OSError, match="reset"):
+        _pull_flat("repo/id", "data/reference/strand_flips.parquet", local, None)
+
+    assert sorted(p.name for p in local.iterdir()) == ["kept.parquet"]
+
+
+@pytest.mark.parametrize(
+    ("module_name", "pull_name", "file_name"),
+    [
+        ("just_prs.prevalence", "pull_prevalence_from_hf", "trait_prevalence.parquet"),
+        ("just_prs.heritability", "pull_heritability_from_hf", "trait_heritability.parquet"),
+    ],
+)
+def test_risk_metadata_pulls_land_one_flat_copy(tmp_path, monkeypatch, module_name, pull_name, file_name):
+    """The prevalence and heritability pulls used to copy out of the nested mirror and keep it."""
+    import importlib
+
+    import just_prs.hf as hf_mod
+
+    pull = getattr(importlib.import_module(module_name), pull_name)
+    local = tmp_path / "metadata"
+    monkeypatch.setattr(hf_mod, "_hf_download_with_retry", _nested_parquet_downloader())
+
+    target = pull(local, token="unused")
+
+    assert target == local / file_name
+    assert [p for p in local.rglob("*") if p.is_file()] == [target]
+    assert not (local / "data").exists()
+
+
+@pytest.mark.parametrize(
+    ("module_name", "pull_name"),
+    [
+        ("just_prs.prevalence", "pull_prevalence_from_hf"),
+        ("just_prs.heritability", "pull_heritability_from_hf"),
+    ],
+)
+def test_risk_metadata_pull_of_an_unpublished_file_returns_none_and_leaves_nothing(
+    tmp_path, monkeypatch, module_name, pull_name
+):
+    import importlib
+
+    from huggingface_hub.errors import EntryNotFoundError
+
+    import just_prs.hf as hf_mod
+
+    pull = getattr(importlib.import_module(module_name), pull_name)
+    local = tmp_path / "metadata"
+    monkeypatch.setattr(
+        hf_mod, "_hf_download_with_retry", _failing_downloader(EntryNotFoundError("404"))
+    )
+
+    assert pull(local, token="unused") is None
+    assert list(local.iterdir()) == []

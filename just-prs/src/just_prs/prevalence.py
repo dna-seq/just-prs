@@ -20,6 +20,7 @@ from just_prs.hf import (
     DEFAULT_HF_CATALOG_REPO,
     HF_DATA_PREFIX,
     _configure_hf_timeouts,
+    _pull_flat,
     _resolve_token,
 )
 from just_prs.ontology import (
@@ -297,9 +298,6 @@ def pull_prevalence_from_hf(
     Returns:
         Path to the downloaded file, or None if not available.
     """
-    import shutil
-
-    from huggingface_hub import hf_hub_download
     from huggingface_hub.errors import EntryNotFoundError, RepositoryNotFoundError
 
     resolved_token = _resolve_token(token)
@@ -308,22 +306,10 @@ def pull_prevalence_from_hf(
     with start_action(action_type="prevalence:pull_from_hf", repo_id=repo_id):
         local_dir.mkdir(parents=True, exist_ok=True)
         try:
-            path = hf_hub_download(
-                repo_id=repo_id,
-                filename=hf_path,
-                repo_type="dataset",
-                local_dir=local_dir,
-                token=resolved_token,
-            )
+            return _pull_flat(repo_id, hf_path, local_dir, resolved_token)
         except (EntryNotFoundError, RepositoryNotFoundError):
             logger.debug("trait_prevalence.parquet not found on HF (%s)", repo_id)
             return None
-
-        target = local_dir / "trait_prevalence.parquet"
-        hf_cached = Path(path)
-        if hf_cached != target:
-            shutil.copy2(hf_cached, target)
-        return target
 
 
 def push_prevalence_to_hf(

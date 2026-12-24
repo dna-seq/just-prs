@@ -244,21 +244,28 @@ def _pull_flat(
     The artifact is validated **before** being published under its final name,
     so a corrupt download can never occupy the path the rest of the system
     trusts.  On failure the nested file is removed so HF re-fetches rather than
-    serving a bad cache hit.
+    serving a bad cache hit.  A download that raises (a file not on the Hub, a
+    dropped connection) also prunes the empty nested folders HF made for it.
 
     Raises:
         RuntimeError: if the downloaded artifact fails validation.
     """
-    downloaded = Path(
-        _hf_download_with_retry(
-            repo_id=repo_id,
-            filename=hf_path,
-            repo_type="dataset",
-            local_dir=local_dir,
-            token=token,
-            revision=revision,
+    try:
+        downloaded = Path(
+            _hf_download_with_retry(
+                repo_id=repo_id,
+                filename=hf_path,
+                repo_type="dataset",
+                local_dir=local_dir,
+                token=token,
+                revision=revision,
+            )
         )
-    )
+    except Exception:
+        # hf_hub_download makes the nested parent before it asks the Hub, so a
+        # missing file or a dropped connection leaves an empty data/... behind.
+        _prune_empty_parents((local_dir / hf_path).parent, local_dir)
+        raise
     target = local_dir / (target_name or Path(hf_path).name)
     if downloaded == target:
         return target

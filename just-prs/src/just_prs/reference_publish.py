@@ -36,8 +36,13 @@ class MatchedRowsError(RuntimeError):
 
 
 def matched_rows_repo_path(panel: str, pgs_id: str) -> str:
-    """Where a score's manifest lives in the percentiles repo."""
-    return f"data/matched_rows/{panel}/{pgs_id}.parquet"
+    """Where a score's manifest lives in the percentiles repo.
+
+    One folder per thousand IDs (``PGS000``: PGS000000 to PGS000999): HF advises under
+    10,000 files a folder, the catalog holds 7,000 scores and grows, and the path is
+    written into the published index, so splitting later would mean uploading it all again.
+    """
+    return f"data/matched_rows/{panel}/{pgs_id[:6]}/{pgs_id}.parquet"
 
 
 def matched_rows_index_filename(panel: str) -> str:
@@ -112,6 +117,28 @@ def collect_matched_rows(
     return pl.DataFrame(rows, schema=schema).sort("pgs_id")
 
 
+def provenance_coverage(quality_df: pl.DataFrame, pgs_ids: Iterable[str]) -> dict[str, int]:
+    """How many published scores a reader cannot trace to a scoring file or a commit.
+
+    ``no_source_sha256``: no download was recorded (a parquet from a mirror or parsed before
+    #17), so ``scoring_source_sha256`` is null; ``no_commit``: null ``just_prs_commit`` (a wheel);
+    ``dirty_commit``: computed from a checkout with uncommitted changes.
+    """
+    wanted = quality_df.filter(pl.col("pgs_id").is_in(sorted(set(pgs_ids)))).unique("pgs_id", keep="last")
+
+    def count(expr: pl.Expr) -> int:
+        return wanted.filter(expr).height
+
+    commit = pl.col("just_prs_commit") if "just_prs_commit" in wanted.columns else pl.lit(None, dtype=pl.Utf8)
+    source = pl.col("scoring_source_sha256") if "scoring_source_sha256" in wanted.columns else pl.lit(None, dtype=pl.Utf8)
+    return {
+        "n_published": wanted.height,
+        "no_source_sha256": count(source.is_null()),
+        "no_commit": count(commit.is_null()),
+        "dirty_commit": count(commit.str.ends_with("-dirty").fill_null(False)),
+    }
+
+
 def published_matched_rows_index(index: pl.DataFrame) -> pl.DataFrame:
     """The index as published: no local paths."""
     return index.select(list(MATCHED_ROWS_INDEX_COLUMNS))
@@ -155,7 +182,7 @@ names the same versions.
 | `data/{{panel}}_quality.parquet` | One row per score: match counts, status, and where the curve came from (below) |
 | `data/{{panel}}_distribution_quality_issues.parquet`, `data/{{panel}}_distribution_audit_summary.json` | Audit of the curves; a score with an `ERROR` issue is withheld |
 | `data/{{panel}}_matched_rows_index.parquet` | One row per published score: `path_in_repo`, `sha256`, `bytes`, `n_rows` of its manifest |
-| `data/matched_rows/{{panel}}/{{pgs_id}}.parquet` | The matched-row manifest of one score ({total_bytes / 1e9:.1f} GB for `{panel}` in all) |
+| `data/matched_rows/{{panel}}/{{pgs_id[:6]}}/{{pgs_id}}.parquet` | The matched-row manifest of one score (`PGS003429` under `PGS003/`) ({total_bytes / 1e9:.1f} GB for `{panel}` in all) |
 
 ## Where a curve came from
 

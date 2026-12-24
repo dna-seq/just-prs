@@ -88,7 +88,7 @@ from just_prs.reference import (
     reference_panel_dir,
 )
 from just_prs.reference_allele import resolve_reference_alleles
-from just_prs.reference_publish import collect_matched_rows
+from just_prs.reference_publish import collect_matched_rows, provenance_coverage
 from prs_pipeline.fingerprint import fingerprint_http_resource
 from prs_pipeline.resources import CacheDirResource, HuggingFaceResource
 from prs_pipeline.runtime import resource_tracker
@@ -2401,6 +2401,18 @@ def hf_prs_percentiles(
             f"scores, {manifest_bytes / 1e9:.2f} GB, {int(matched_rows_index['n_rows'].sum()):,} rows."
         )
 
+        provenance = provenance_coverage(quality_df, published_pgs_ids_set)
+        context.log.info(
+            f"Provenance of {provenance['n_published']} published curves: {provenance['no_source_sha256']} without "
+            f"a recorded scoring-file download, {provenance['no_commit']} without a just-prs commit, "
+            f"{provenance['dirty_commit']} from uncommitted code."
+        )
+        if provenance["no_source_sha256"] or provenance["dirty_commit"]:
+            context.log.warning(
+                "Some published curves cannot be traced to a downloaded scoring file or to committed code; "
+                "a reader cannot check those (#17)."
+            )
+
         if is_test:
             context.log.info(
                 f"TEST MODE: skipping HuggingFace push. "
@@ -2480,6 +2492,7 @@ def hf_prs_percentiles(
         "hf_revision": hf_revision or "not published",
         "n_matched_row_manifests": matched_rows_index.height,
         "matched_row_manifest_bytes": manifest_bytes,
+        **{f"provenance_{key}": value for key, value in provenance.items()},
     })
     return Output(url)
 

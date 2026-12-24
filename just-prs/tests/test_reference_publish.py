@@ -17,6 +17,7 @@ from just_prs.reference_publish import (
     MatchedRowsError,
     collect_matched_rows,
     matched_rows_repo_path,
+    provenance_coverage,
     reference_commit_message,
 )
 from tests.test_reference_row_counts import _row, panel_dir  # noqa: F401  (fixture)
@@ -35,7 +36,8 @@ def _score_into_cache(cache: Path, panel: Path, pgs_id: str, rows: list[dict[str
 
 
 def _quality(*scores: pl.DataFrame) -> pl.DataFrame:
-    return pl.concat([s.select("pgs_id", "matched_rows_version", "matched_rows_sha256").head(1) for s in scores])
+    columns = ["pgs_id", "matched_rows_version", "matched_rows_sha256", "scoring_source_sha256", "just_prs_commit"]
+    return pl.concat([s.select(columns).head(1) for s in scores])
 
 
 @pytest.fixture
@@ -126,3 +128,25 @@ def test_commit_message_names_both_versions(cache: tuple[Path, pl.DataFrame]) ->
     assert f"REFERENCE_SCORES_VERSION {REFERENCE_SCORES_VERSION}" in message
     assert f"matched-row manifests version {MATCHED_ROWS_VERSION} (2 scores)" in message
     assert "just-prs 9.9.9 commit abc123" in message
+
+
+def test_provenance_coverage_counts_what_a_reader_cannot_check(cache: tuple[Path, pl.DataFrame]) -> None:
+    from just_prs.reference import generator_identity
+
+    _, quality = cache
+    # Neither scoring file came from a download, so neither has a source checksum.
+    quality = quality.with_columns(
+        pl.when(pl.col("pgs_id") == "PGS900002").then(pl.lit("f" * 64)).otherwise(pl.col("scoring_source_sha256"))
+        .alias("scoring_source_sha256"),
+        pl.when(pl.col("pgs_id") == "PGS900002").then(pl.lit("abc-dirty")).otherwise(pl.lit(None, dtype=pl.Utf8))
+        .alias("just_prs_commit"),
+    )
+    assert provenance_coverage(quality, ["PGS900001", "PGS900002", "PGS900009"]) == {
+        "n_published": 2, "no_source_sha256": 1, "no_commit": 1, "dirty_commit": 1,
+    }
+    assert generator_identity()[1] is not None  # tests run from a checkout, which names its commit
+
+
+def test_manifests_sit_a_thousand_ids_to_a_folder() -> None:
+    assert matched_rows_repo_path(PANEL, "PGS003429") == "data/matched_rows/1000g/PGS003/PGS003429.parquet"
+    assert matched_rows_repo_path(PANEL, "PGS019939") == "data/matched_rows/1000g/PGS019/PGS019939.parquet"

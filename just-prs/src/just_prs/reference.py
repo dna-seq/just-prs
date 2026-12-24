@@ -1771,8 +1771,8 @@ def _check_memory_pressure(pgs_id: str) -> None:
 
 
 #: Version of the per-score matched-row manifest layout (#17). A cached score whose
-#: manifest is older, missing or unreadable is rescored.
-MATCHED_ROWS_VERSION = 1
+#: manifest is older, missing or unreadable is rescored. 2: ``panel_id`` null where canonical.
+MATCHED_ROWS_VERSION = 2
 MATCHED_ROWS_FILENAME = "matched_rows.parquet"
 
 #: Provenance a per-PGS ``scores.parquet`` carries, one value per file, through to

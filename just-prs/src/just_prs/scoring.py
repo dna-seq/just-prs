@@ -459,6 +459,8 @@ def parse_scoring_file(path: Path) -> pl.LazyFrame:
         effect_allele (str), effect_weight (float), and positional columns.
     """
     if str(path).endswith(".parquet"):
+        if not Path(path).exists():
+            raise FileNotFoundError(f"Scoring file not found: {path}")
         try:
             lf = pl.scan_parquet(path)
             lf.collect_schema()

@@ -366,3 +366,22 @@ def test_parse_scoring_file_never_deletes_a_user_supplied_file(tmp_path: Path) -
 
     assert lf.collect().height == 2
     assert gz_path.exists(), "parse_scoring_file must never delete its input"
+
+
+def test_a_missing_parquet_is_reported_missing_not_corrupt(tmp_path: Path) -> None:
+    """A path that does not exist is not a corrupt cache: nothing was deleted, and the message says so."""
+    from just_prs.scoring import parse_scoring_file
+
+    missing = tmp_path / "PGS000001_hmPOS_GRCh38.parquet"
+    with pytest.raises(FileNotFoundError, match="Scoring file not found"):
+        parse_scoring_file(missing)
+
+
+def test_an_unreadable_parquet_is_still_treated_as_corrupt(tmp_path: Path) -> None:
+    from just_prs.scoring import parse_scoring_file
+
+    broken = tmp_path / "PGS000001_hmPOS_GRCh38.parquet"
+    broken.write_bytes(b"not a parquet")
+    with pytest.raises(ValueError, match="Corrupt parquet cache deleted"):
+        parse_scoring_file(broken)
+    assert not broken.exists()

@@ -102,6 +102,18 @@ def _unplaced_metaprs(dst: Path) -> Path:
     return dst
 
 
+MIXED_CASE_HANDLE = "METAPRS_CAD_Catalog"
+
+
+def _mixed_case_metaprs(dst: Path) -> Path:
+    """metaprs_cad with one override whose model handle is spelled in another case than pgs.csv's:
+    the format compares handles by ``key_text`` (case folded), and so does the compiler."""
+    shutil.copytree(MODULES / "metaprs_cad", dst)
+    with (dst / "model_terms.csv").open("a", newline="") as f:
+        csv.writer(f).writerow([MIXED_CASE_HANDLE, "", "rs17035646", "1", "10736490", "", "", "", "A", "", "-0.05", ""])
+    return dst
+
+
 @pytest.fixture(scope="session")
 def compiled(tmp_path_factory: pytest.TempPathFactory) -> dict[str, Path]:
     from just_dna_compiler.compiler.pipeline import compile_module
@@ -112,6 +124,7 @@ def compiled(tmp_path_factory: pytest.TempPathFactory) -> dict[str, Path]:
         "metaprs_cad": MODULES / "metaprs_cad",
         "metaprs_edited": _edited_metaprs(root / "src" / "metaprs_edited"),
         "metaprs_unplaced": _unplaced_metaprs(root / "src" / "metaprs_unplaced"),
+        "metaprs_mixed_case": _mixed_case_metaprs(root / "src" / "metaprs_mixed_case"),
     }
     out: dict[str, Path] = {}
     for name, spec in sources.items():
@@ -224,6 +237,17 @@ class TestReading:
         eye = models["hirisplex_eye"].multinomial
         assert eye.reference_class == "blue"
         assert {c: e.intercept for c, e in eye.equations.items()} == {"intermediate": -2.3640093, "brown": -2.6415884}
+
+    def test_a_handle_in_another_case_names_the_same_model(self, compiled: dict[str, Path]) -> None:
+        """The compiler groups the override under the bound model; the replay must too, or the
+        hash gate refuses the module."""
+        module = read_module(compiled["metaprs_mixed_case"])
+        assert set(module.models) == {"metaprs_cad_catalog", "metaprs_cad_supplement"}
+        model = module.models["metaprs_cad_catalog"]
+        catalog = {(r["chrom"], r["start"], r["effect_allele"], r["coefficient"]) for r in _catalog_rows().iter_rows(named=True)}
+        expected = (catalog - {("1", 10736490, "A", -0.0113)}) | {("1", 10736490, "A", -0.05)}
+        assert _terms(model) == expected
+        assert model.bound is not None and model.bound.catalog_identical is False
 
     def test_the_mc1r_insertion_is_placed_as_vcf_writes_it(self, compiled: dict[str, Path]) -> None:
         hair = read_module(compiled["hirisplex"]).models["hirisplex_hair"]

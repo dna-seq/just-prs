@@ -145,9 +145,10 @@ metaprs_cad; the compiler's local build output, so no test reads them).
   hand and by the strict engine on a pre-complemented file; the complement maps the dose back to its term; an
   overridden term and the module's own supplement take no flip); a heterozygous carrier of the MC1R insertion (C>CA,
   dose 1, against `evaluate_multinomial` on hand doses); an unplaced term (an rsID `resolution.csv` lacks, compiled
-  offline: always missing, its weight in the denominator). Each case was shown to fail with its path broken. Still
-  untested: a mixed-case model handle (the compiler compares handles case-folded, the reader exactly: the hash gate
-  then refuses, it does not mis-score).
+  offline: always missing, its weight in the denominator). Each case was shown to fail with its path broken. A model
+  handle spelled in another case in one table (an override row's `METAPRS_CAD_Catalog` beside `pgs.csv`'s
+  `metaprs_cad_catalog`) is the same model: the compiler groups rows by the format's `key_text` (case folded) and the
+  reader now does too; before, the hash gate refused such a module.
 - **Open: an SNV record with neither of a row's alleles, under strict.** The engines score an SNV row from any SNV
   record at its position and count the effect base (`vcf.allele_compatible_expr`), so with no flip row an A/G row
   against a C>T call is observed with dose 0 under both contracts. The reference scorer and the PGS Catalog

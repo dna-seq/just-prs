@@ -254,6 +254,7 @@ def read_module(path: Path | str) -> Module:
     without one). A table the manifest does not list is absent, never an error.
     """
     from just_dna_format.integrity import IntegrityError, verify_manifest
+    from just_dna_format.keys import key_text
     from just_dna_format.manifest import read_manifest
     from just_dna_format.meta import MetaRow, MetaSelectorError, parse_members
     from just_dna_format.pgs import CatalogScoreTermRow, PgsRow
@@ -280,9 +281,16 @@ def read_module(path: Path | str) -> Module:
     references = _rows(ScoreReferenceRow, _table(path, listed, "score_references"))
     analytic = _table(path, listed, "analytic_score_references")
 
-    by_model: dict[str, list[tuple[Any, dict[str, Any]]]] = defaultdict(list)
-    for row, raw in zip(terms, raw_terms, strict=True):
-        by_model[row.model].append((row, raw))
+    # A model handle is free text the format compares by ``key_text`` (whitespace collapsed,
+    # case folded), as the compiler groups rows: ``Foo`` in one table and ``foo`` in another
+    # are one model. Every table is keyed by it; the model keeps the spelling its binding or
+    # meta row writes, else its first term's.
+    spelling: dict[str, str] = {}
+
+    def handle_key(raw_handle: str) -> str:
+        key = key_text(raw_handle)
+        spelling.setdefault(key, raw_handle)
+        return key
 
     outcomes: dict[str, list[Any]] = defaultdict(list)
     for row in meta:
@@ -296,36 +304,43 @@ def read_module(path: Path | str) -> Module:
                    for column, value in member.conditions if column == "model"]
         if len(handles) != 1:
             raise ModuleError(f"{path}: meta row {row.members!r} must name one model")
-        outcomes[handles[0]].append(row)
+        outcomes[handle_key(handles[0])].append(row)
 
-    bound_models = manifest.scoring.bound_models if manifest.scoring is not None else {}
-    bound_by_model = {row.model: row for row in bindings if row.model is not None}
+    bound_models = {
+        key_text(handle): entry
+        for handle, entry in (manifest.scoring.bound_models if manifest.scoring is not None else {}).items()
+    }
+    bound_by_model = {handle_key(row.model): row for row in bindings if row.model is not None}
+    by_model: dict[str, list[tuple[Any, dict[str, Any]]]] = defaultdict(list)
+    for row, raw in zip(terms, raw_terms, strict=True):
+        by_model[handle_key(row.model)].append((row, raw))
     base_by_pgs: dict[str, list[Any]] = defaultdict(list)
     for row in catalog:
         base_by_pgs[row.pgs_id].append(row)
 
     models: dict[str, ModuleModel] = {}
-    for handle in sorted(set(outcomes) | set(bound_by_model)):
-        rows = outcomes.get(handle, [])
+    for key in sorted(set(outcomes) | set(bound_by_model)):
+        handle = spelling[key]
+        rows = outcomes.get(key, [])
         links = {row.link for row in rows} or {ModelLink.IDENTITY.value}
         if len(links) != 1:
             raise ModuleError(f"{path}: model {handle!r} has outcome rows with links {sorted(links)}")
         link = ModelLink(links.pop())
-        refs = _published_references([r for r in references if r.model == handle])
+        refs = _published_references([r for r in references if key_text(r.model) == key])
         hwe = [
             AnalyticReference(ancestry=r["ancestry"], basis=r["basis"], mean=r["mean"], sd=r["sd"])
-            for r in analytic if r["model"] == handle
+            for r in analytic if key_text(r["model"]) == key
         ]
-        binding = bound_by_model.get(handle)
+        binding = bound_by_model.get(key)
         if binding is not None:
             models[handle] = _bound_model(
                 path, name, handle, binding, base_by_pgs.get(binding.pgs_id, []),
-                by_model.get(handle, []), bound_models.get(handle), refs, hwe, rows,
+                by_model.get(key, []), bound_models.get(key), refs, hwe, rows,
             )
         elif link is ModelLink.IDENTITY:
-            models[handle] = _identity_model(path, name, handle, rows, by_model.get(handle, []), refs, hwe)
+            models[handle] = _identity_model(path, name, handle, rows, by_model.get(key, []), refs, hwe)
         else:
-            models[handle] = _multinomial_model(path, name, handle, rows, by_model.get(handle, []))
+            models[handle] = _multinomial_model(path, name, handle, rows, by_model.get(key, []))
     return Module(name=name, path=path, genome_build=manifest.genome_build, models=models)
 
 

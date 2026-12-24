@@ -25,15 +25,21 @@ from just_prs.prs import (
     PreparedGenotypeTables,
     ReferenceUniverse,
     RestorationScope,
+    ScoringContract,
+    _DUCKDB_CALLABLE_SCOPE,
     _DUCKDB_NO_CALL_SQL,
     _DUCKDB_REFERENCE_KNOWN_SQL,
     _DUCKDB_RESOLVED_DOSAGE_PRESENT_ONLY,
     _DUCKDB_RESOLVED_DOSAGE_VARIANT_ONLY,
     _DUCKDB_RESOLVED_DOSAGE_VARIANT_ONLY_MAF,
+    _DUCKDB_RESOLVED_DOSAGE_VARIANT_ONLY_STRICT,
+    _DUCKDB_STRICT_CALLABLE_REFERENCE_SQL,
     _DUCKDB_WEIGHTED_DOSAGE_ADDITIVE,
     _DUCKDB_WEIGHTED_DOSAGE_GENOBOOST,
     _assert_sample_build_matches,
     _add_ploidy_columns,
+    _callable_positions,
+    _duckdb_callable_sql,
     _duckdb_matched_sql,
     _duckdb_scoring_relation,
     _duckdb_universe_sql,
@@ -45,6 +51,7 @@ from just_prs.prs import (
     _resolve_reference_universe,
     _resolve_scoring,
     _sql_literal_path,
+    check_scoring_contract,
 )
 from just_prs.strand import StrandFlips, apply_strand_flips, flips_for_score
 from just_prs.scoring import DEFAULT_CACHE_DIR
@@ -95,6 +102,10 @@ class PRSContributionResult(BaseModel):
         description="Lazy scan of the contribution parquet (never fully collected here)",
     )
     output_path: Path = Field(description="Parquet written by DuckDB COPY")
+    scoring_contract: str = Field(
+        default=ScoringContract.DEFAULT.value,
+        description="The contract the rows were resolved under (`default` / `strict`), as `PRSResult`",
+    )
 
 
 def max_possible_contribution_expr(*, dosage_weight: bool) -> pl.Expr:
@@ -195,9 +206,26 @@ def _attach_identity_columns(raw: pl.LazyFrame, norm: pl.LazyFrame) -> pl.DataFr
     return out
 
 
-def _status_sql(*, maf_fill: bool) -> str:
+def _status_sql(*, maf_fill: bool, strict: bool = False, variant_only: bool = True) -> str:
     no_call = _DUCKDB_NO_CALL_SQL
     ref_known = _DUCKDB_REFERENCE_KNOWN_SQL
+    if strict:
+        # A row absent from a variant-only file is a callable reference only inside the
+        # caller's callable set; every other absent row is missing (``unscorable``). An
+        # all-sites input never doses an absent row, so it has no callable reference.
+        callable_branch = (
+            f"    WHEN {_DUCKDB_STRICT_CALLABLE_REFERENCE_SQL} THEN 'callable_reference'\n"
+            if variant_only
+            else ""
+        )
+        return f"""
+CASE
+    WHEN s.GT IS NOT NULL AND NOT ({no_call}) THEN 'observed'
+    WHEN s.GT IS NOT NULL AND s.ploidy_conflict THEN 'ploidy_conflict'
+    WHEN s.GT IS NOT NULL THEN 'no_call'
+    WHEN s.allele_mismatch AND s.resolved_dosage IS NULL THEN 'allele_mismatch'
+{callable_branch}    ELSE 'unscorable'
+END"""
     if maf_fill:
         maf = (
             "(s.allelefrequency_effect IS NOT NULL AND s.allelefrequency_effect > 0.0 "
@@ -365,6 +393,7 @@ def _write_joined_contributions(
     universe_sql: str | None,
     pgs_id: str,
     raw_path: Path,
+    callable_sql: str | None = None,
 ) -> None:
     """Join scoring rows in the same chunk size as ``compute_prs_duckdb``."""
     variants_total = scoring_df.height
@@ -373,7 +402,7 @@ def _write_joined_contributions(
     if not chunked:
         check_memory_pressure(pgs_id)
         conn.register("scoring", scoring_df.to_arrow())
-        _duckdb_scoring_relation(conn, universe_sql=universe_sql)
+        _duckdb_scoring_relation(conn, universe_sql=universe_sql, callable_sql=callable_sql)
         _copy_sql_to_parquet(conn, select_sql, raw_path)
         conn.unregister("scoring")
         return
@@ -395,7 +424,7 @@ def _write_joined_contributions(
         take = min(chunk_size, variants_total - offset)
         chunk_df = scoring_df.slice(offset, take)
         conn.register("scoring", chunk_df.to_arrow())
-        _duckdb_scoring_relation(conn, universe_sql=universe_sql)
+        _duckdb_scoring_relation(conn, universe_sql=universe_sql, callable_sql=callable_sql)
         _copy_sql_to_parquet(conn, select_sql, parts_dir / f"part_{part_i:05d}.parquet")
         conn.unregister("scoring")
         del chunk_df
@@ -434,6 +463,7 @@ def extract_prs_contributions(
     sample_karyotype: Karyotype | KaryotypeCall | str | None = None,
     x_coding: XChromosomeCoding | str = XChromosomeCoding.COPIES,
     strand_flips: StrandFlips | None = None,
+    scoring_contract: ScoringContract | str = ScoringContract.DEFAULT,
 ) -> PRSContributionResult:
     """Join a scoring file to a genome and keep one row per scoring variant.
 
@@ -453,7 +483,18 @@ def extract_prs_contributions(
     ``strand_flips`` is the strand-flip table, as in ``compute_prs``: a listed
     row is complemented before restoration and matching, and its output row
     carries ``strand_flipped`` True with the alleles that were scored.
+
+    ``scoring_contract`` as in ``compute_prs_duckdb``: under ``STRICT`` a row absent
+    from a variant-only file gets a dose only inside the caller's callable set
+    (``reference_restoration`` a ``Path`` or ``pl.DataFrame``; status
+    ``callable_reference``), every other absent row is ``unscorable`` with a null
+    dosage, and ``maf_fill``, ``True`` and a ``Chip`` are refused. The kept rows then
+    sum to ``compute_prs_duckdb(..., scoring_contract=STRICT).score``.
     """
+    contract = check_scoring_contract(
+        scoring_contract, maf_fill=maf_fill, reference_restoration=reference_restoration
+    )
+    strict = contract is ScoringContract.STRICT
     with start_action(
         action_type="prs:extract_contributions",
         vcf_path=str(vcf_path),
@@ -542,14 +583,22 @@ def extract_prs_contributions(
                 conn.register("genotypes_tbl", geno_mode_lf.collect().to_arrow())
                 geno_from = "genotypes_tbl"
 
+        registered_callable = False
         try:
+            callable_sql = (
+                _duckdb_callable_sql(conn, _callable_positions(reference_restoration)) if strict else None
+            )
+            registered_callable = callable_sql not in (None, "FALSE")
             has_maf_col = "allelefrequency_effect" in scoring_df.columns
             do_maf_fill = maf_fill and has_maf_col and not dosage_weight
             universe_sql = (
                 _duckdb_universe_sql(conn, ref_universe) if ref_universe is not None else None
             )
 
-            if resolved_mode == GenotypeInputMode.VARIANT_ONLY:
+            if resolved_mode == GenotypeInputMode.VARIANT_ONLY and strict:
+                join_sql = _duckdb_matched_sql(geno_from, keep_absent=True)
+                resolved_dosage_sql = _DUCKDB_RESOLVED_DOSAGE_VARIANT_ONLY_STRICT
+            elif resolved_mode == GenotypeInputMode.VARIANT_ONLY:
                 join_sql = _duckdb_matched_sql(geno_from, keep_absent=True)
                 resolved_dosage_sql = (
                     _DUCKDB_RESOLVED_DOSAGE_VARIANT_ONLY_MAF
@@ -564,7 +613,11 @@ def extract_prs_contributions(
                 resolved_dosage_sql=resolved_dosage_sql,
                 weighted_sql=weighted_sql,
                 join_sql=join_sql,
-                status_sql=_status_sql(maf_fill=do_maf_fill),
+                status_sql=_status_sql(
+                    maf_fill=do_maf_fill,
+                    strict=strict,
+                    variant_only=resolved_mode == GenotypeInputMode.VARIANT_ONLY,
+                ),
                 dosage_weight=dosage_weight,
             )
 
@@ -582,6 +635,7 @@ def extract_prs_contributions(
                     universe_sql=universe_sql,
                     pgs_id=pgs_id,
                     raw_path=raw_path,
+                    callable_sql=callable_sql,
                 )
                 score, n_kept, mass_kept = _stamp_contribution_share(
                     conn, raw_path, output_path, top_n=requested_top_n
@@ -601,6 +655,8 @@ def extract_prs_contributions(
         finally:
             if own_conn:
                 conn.close()
+            elif registered_callable:
+                conn.unregister(_DUCKDB_CALLABLE_SCOPE)
 
         log_message(
             message_type="prs:extract_contributions_done",
@@ -617,6 +673,7 @@ def extract_prs_contributions(
             cutoff=cutoff,
             contributions=pl.scan_parquet(output_path),
             output_path=output_path,
+            scoring_contract=contract.value,
         )
 
 

@@ -730,3 +730,92 @@ def test_cli_strict_partial_custom_score_gets_no_percentile(
     assert default.exit_code == 0, default.output
     assert "no 1000G percentile" not in " ".join(default.output.split())
     assert len(asked) == 1
+
+
+def _extract(tmp_path: Path, genotypes: pl.DataFrame, scoring: pl.LazyFrame, **kwargs):
+    from just_prs.contributions import extract_prs_contributions
+
+    kwargs.setdefault("genotype_input_mode", "variant_only")
+    kwargs.setdefault("sample_karyotype", Karyotype.XX)
+    n = len(list(tmp_path.iterdir()))
+    parquet = tmp_path / f"g_{n}.parquet"
+    genotypes.write_parquet(parquet)
+    return extract_prs_contributions(
+        vcf_path="", scoring_file=scoring, genotypes_parquet=parquet, output=tmp_path / f"c_{n}.parquet", **kwargs
+    )
+
+
+def _by_pos(result) -> dict[int, dict]:
+    return {int(r["pos"]): r for r in result.contributions.collect().to_dicts()}
+
+
+class TestStrictContributions:
+    """The per-term extractor under STRICT (A5: the multinomial reader needs one dose per term, missing kept apart).
+
+    r0 is called het; r1 (effect = REF) and r2 (effect != REF) are absent with a known REF;
+    r3 is absent with no known REF. Only r1 is in the callable set.
+    """
+
+    def _case(self, pgs30: pl.DataFrame) -> tuple[list[dict], pl.LazyFrame, pl.DataFrame]:
+        rows = _autosomal(pgs30, 4)
+        scoring = _scoring(rows, [None, rows[1]["effect_allele"], rows[2]["other_allele"], None])
+        return rows, scoring, _genotypes([_het(rows[0])])
+
+    def test_each_term_is_observed_callable_or_missing(self, tmp_path: Path, pgs30: pl.DataFrame) -> None:
+        rows, scoring, geno = self._case(pgs30)
+        callable_set = _positions(rows[1:2])
+        extracted = _extract(tmp_path, geno, scoring, reference_restoration=callable_set, scoring_contract=STRICT)
+        computed = _score("duckdb", tmp_path, geno, scoring, reference_restoration=callable_set, scoring_contract=STRICT)
+        got = _by_pos(extracted)
+        pos = [int(r["chr_position"]) for r in rows]
+        assert [got[p]["status"] for p in pos] == ["observed", "callable_reference", "unscorable", "unscorable"]
+        assert [got[p]["dosage"] for p in pos] == [1.0, 2.0, None, None]
+        assert extracted.scoring_contract == "strict"
+        assert extracted.score == pytest.approx(computed.score)
+        assert computed.variants_matched == sum(got[p]["status"] in ("observed", "callable_reference") for p in pos)
+
+    def test_default_reads_the_same_absent_rows_as_hom_ref(self, tmp_path: Path, pgs30: pl.DataFrame) -> None:
+        rows, scoring, geno = self._case(pgs30)
+        callable_set = _positions(rows[1:2])
+        got = _by_pos(_extract(tmp_path, geno, scoring, reference_restoration=callable_set))
+        r2 = got[int(rows[2]["chr_position"])]
+        assert (r2["status"], r2["dosage"]) == ("restored_hom_ref", 0.0)  # strict: missing, not a zero dose
+
+    def test_allele_mismatch_inside_the_set_stays_missing(self, tmp_path: Path, pgs30: pl.DataFrame) -> None:
+        rows, scoring, _ = self._case(pgs30)
+        r1 = rows[1]
+        geno = _genotypes([_het(rows[0]), (str(r1["chr_name"]), int(r1["chr_position"]), r1["effect_allele"] + "T", r1["effect_allele"], "0/1")])
+        got = _by_pos(_extract(tmp_path, geno, scoring, reference_restoration=_positions(rows[:3]), scoring_contract=STRICT))
+        row = got[int(r1["chr_position"])]
+        assert (row["status"], row["dosage"]) == ("allele_mismatch", None)
+        assert got[int(rows[2]["chr_position"])]["status"] == "callable_reference"
+
+    def test_all_sites_input_has_no_callable_reference(self, tmp_path: Path, pgs30: pl.DataFrame) -> None:
+        rows, scoring, geno = self._case(pgs30)
+        got = _by_pos(_extract(
+            tmp_path, geno, scoring, genotype_input_mode="all_sites",
+            reference_restoration=_positions(rows), scoring_contract=STRICT,
+        ))
+        # All-sites joins present records only: an absent term has no row at all, and
+        # a reader takes a term with no row as missing.
+        assert set(got) == {int(rows[0]["chr_position"])}
+        assert got[int(rows[0]["chr_position"])]["status"] == "observed"
+
+    def test_chunked_matches_whole(self, tmp_path: Path, pgs30: pl.DataFrame, monkeypatch: pytest.MonkeyPatch) -> None:
+        rows, scoring, geno = self._case(pgs30)
+        callable_set = _positions(rows[1:3])
+        whole = _by_pos(_extract(tmp_path, geno, scoring, reference_restoration=callable_set, scoring_contract=STRICT))
+        monkeypatch.setenv("PRS_SCORING_JOIN_CHUNK_SIZE", "1")
+        chunked = _by_pos(_extract(tmp_path, geno, scoring, reference_restoration=callable_set, scoring_contract=STRICT))
+        assert {p: (r["status"], r["dosage"]) for p, r in chunked.items()} == {
+            p: (r["status"], r["dosage"]) for p, r in whole.items()
+        }
+
+    @pytest.mark.parametrize(
+        "kwargs",
+        [{"maf_fill": True}, {"reference_restoration": True}, {"reference_restoration": Chip.GSA_V3}],
+    )
+    def test_refuses_what_stands_in_for_a_genotype(self, kwargs: dict, tmp_path: Path, pgs30: pl.DataFrame) -> None:
+        _, scoring, geno = self._case(pgs30)
+        with pytest.raises(ValueError, match="strict scoring contract"):
+            _extract(tmp_path, geno, scoring, scoring_contract=STRICT, **kwargs)

@@ -121,6 +121,10 @@ metaprs_cad; the compiler's local build output, so no test reads them).
   (`basis = analytic_hwe`) applies at full coverage and just-prs's matched-terms statistics (A4) below it. A bound
   model with `catalog_identical: true` scores the same terms as the Catalog file; inheriting the Catalog's curve and
   risk for it is a later step, not A5.
+- **When the format ships its replay:** just-dna-format plans a public effective-terms replay for 0.15 (the compiler's
+  RM680, estimate, 2026-12-24); the reader then calls it instead of its own replay, keeping the hash gate. Its 0.13.2
+  patch adds two reference examples (a bound model with overrides, one with score_references; RM681), which can
+  replace this repository's hand-edited copies; no compiled archive is published, so the fixture keeps compiling.
 - **Out of A5:** the UI, a catalog of installed modules, registry download, callability derived from a gVCF's DP/GQ.
   A module path in, results out.
 - **CLI (after A5, 2026-12-24): `prs module score MODULE_DIR --vcf VCF`.** Built: `just_prs.module_cli`, tested in `test_module_reader.py` (`TestModuleCli`). The command owns what `score_module` leaves

@@ -65,7 +65,7 @@ def test_explicit_calibration_is_invariant_under_positive_affine_transform(
     assert original.reliable and transformed.reliable
     assert original.z_score == transformed.z_score == 1.0
     assert original.percentile == transformed.percentile == round(_norm_cdf(1.0) * 100, 2)
-    assert original.method == transformed.method == "theoretical"
+    assert original.method == transformed.method == "published_statistics"
 
 
 def _add_reference(catalog: PRSCatalog) -> None:

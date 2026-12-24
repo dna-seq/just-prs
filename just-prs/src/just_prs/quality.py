@@ -334,6 +334,8 @@ _PERCENTILE_METHOD_DESC: dict[str, str] = {
     "theoretical_matched_terms": (
         "theoretical, from allele frequencies of only the variants this genome scored"
     ),
+    "published_statistics": "from a published mean and SD of the score",
+    "published_quantiles": "between published quantiles of the score",
 }
 
 

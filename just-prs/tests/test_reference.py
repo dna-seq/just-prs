@@ -514,11 +514,15 @@ class TestPRSCatalogPercentile:
     def test_method_label_is_known_value(self, catalog: PRSCatalog) -> None:
         """Method label must be one of the documented values."""
         _, method = catalog.percentile(1.5, "PGS000001", ancestry="EUR")
-        assert method in {"reference_panel", "theoretical", "auroc_approx", "unavailable"}
+        assert method in {"reference_panel", "auroc_approx", "unavailable"}
 
-    def test_explicit_std_uses_theoretical(self, catalog: PRSCatalog) -> None:
-        """When std is provided explicitly, method must be 'theoretical'."""
-        pct, method = catalog.percentile(1.5, "PGS000001", ancestry="EUR", mean=1.0, std=0.5)
+    def test_explicit_std_is_labelled_by_its_basis(self, catalog: PRSCatalog) -> None:
+        """A passed mean/std is published by default, theoretical only when the caller says so."""
+        _, published = catalog.percentile(1.5, "PGS000001", ancestry="EUR", mean=1.0, std=0.5)
+        assert published == "published_statistics"
+        pct, method = catalog.percentile(
+            1.5, "PGS000001", ancestry="EUR", mean=1.0, std=0.5, statistics_basis="theoretical",
+        )
         assert method == "theoretical"
         assert pct is not None
         # 1 SD above mean → ~84th percentile (rational approx has ~1% error)

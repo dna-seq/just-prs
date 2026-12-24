@@ -14,7 +14,7 @@ import math
 import os
 import shutil
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from concurrent.futures import Future
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -51,6 +51,7 @@ from just_prs.models import (
     AncestryConsensus, AncestryInference, SampleAncestry,
     AbsoluteRisk,
     AbsoluteRiskBundle,
+    PercentileMethod,
     PercentileResult,
     PerformanceInfo,
     PRSResult,
@@ -72,7 +73,9 @@ from just_prs.prs import (
     check_scoring_contract,
     compute_prs,
     prepare_reference_universe,
+    strict_coverage_is_full,
 )
+from just_prs.quantile_bracket import QuantileBracket, quantile_bracket
 from just_prs.strand import StrandFlips
 from just_prs.sample_scores import (
     PrecomputedPolicy,
@@ -2226,6 +2229,7 @@ class PRSCatalog:
         panel: str = "1000g",
         karyotype: str | None = None,
         x_coding: str | None = None,
+        statistics_basis: str = PercentileMethod.PUBLISHED_STATISTICS,
     ) -> tuple[float | None, str]:
         """Estimate population percentile for a given PRS score (3-tier fallback).
 
@@ -2235,7 +2239,7 @@ class PRSCatalog:
         """
         res = self.percentile_full(
             prs_score, pgs_id, ancestry=ancestry, mean=mean, std=std, panel=panel,
-            karyotype=karyotype, x_coding=x_coding,
+            karyotype=karyotype, x_coding=x_coding, statistics_basis=statistics_basis,
         )
         return res.percentile, res.method
 
@@ -2265,16 +2269,30 @@ class PRSCatalog:
         user_match_rate: float | None = None,
         karyotype: str | None = None,
         x_coding: str | None = None,
+        statistics_basis: str = PercentileMethod.PUBLISHED_STATISTICS,
+        quantiles: Sequence[tuple[float, float]] | None = None,
     ) -> PercentileResult:
         """Estimate population percentile and expose the statistics behind it.
 
         Three-tier fallback (same as :meth:`percentile`):
 
-        Tier 1 — Reference panel (best): look up (pgs_id, ancestry) in the pre-computed
+        Tier 0 — Published quantiles (``quantiles``): an empirical bracket between the
+            published levels (``published_quantiles``; :mod:`just_prs.quantile_bracket`),
+            never a normal CDF. ``percentile`` stays None; ``percentile_lower`` /
+            ``percentile_upper`` hold the bracket.
+        Tier 1 — A mean/std passed explicitly (``std`` > 0): normal CDF over them,
+            labelled by ``statistics_basis``: ``published_statistics`` (default, a
+            publication's mean and SD) or ``theoretical`` (derived from allele
+            frequencies by the caller).
+        Tier 2 — Reference panel: look up (pgs_id, ancestry) in the pre-computed
             reference distributions pulled from just-dna-seq/prs-percentiles.
-        Tier 2 — Theoretical (partial): allele-frequency mean/std passed explicitly.
         Tier 3 — AUROC only: report the unsupported fallback without a percentile.
             Discrimination alone does not identify raw-score population mean/SD.
+
+        A published reference (statistics or quantiles) describes the **full** score:
+        when ``weight_mass_coverage`` is given and below 1 (one part in 10⁹ tolerated)
+        it is withheld, not approximated (just-dna-format D12/D14), and the result
+        carries no percentile, bracket or z-score.
 
         Unlike :meth:`percentile`, this returns the **true** ``z_score`` and the
         ``reference_mean`` / ``reference_std`` used — so callers no longer re-derive z
@@ -2305,6 +2323,12 @@ class PRSCatalog:
                 when the score has no curve there at all.
             x_coding: The coding the score was computed under
                 (``PRSResult.x_coding``); default ``copies``.
+            statistics_basis: What a passed ``mean`` / ``std`` are:
+                ``published_statistics`` (default) or ``theoretical``.
+            quantiles: Published ``(level, value)`` pairs, ``level`` a probability in
+                [0, 1] (just-dna-format ``score_references`` rows with
+                ``statistic = quantile``). A passed mean/std then still gives the
+                z-score; the percentile is the bracket.
 
         Returns:
             A :class:`PercentileResult`.
@@ -2319,10 +2343,22 @@ class PRSCatalog:
         reference_sex: str | None = None
         reference_x_coding: str | None = None
 
-        if std is not None and std > 0:
+        bracket: QuantileBracket | None = None
+        basis = PercentileMethod(statistics_basis)
+        if basis not in (PercentileMethod.PUBLISHED_STATISTICS, PercentileMethod.THEORETICAL):
+            raise ValueError(
+                f"statistics_basis must be 'published_statistics' or 'theoretical', not {basis!r}"
+            )
+        if quantiles is not None:
+            bracket = quantile_bracket(prs_score, quantiles)
+            method = PercentileMethod.PUBLISHED_QUANTILES
+            if std is not None and std > 0:
+                z = (prs_score - mean) / std
+                ref_mean, ref_std = mean, std
+        elif std is not None and std > 0:
             z = (prs_score - mean) / std
             pct = round(_norm_cdf(z) * 100.0, 2)
-            method = "theoretical"
+            method = basis
             ref_mean, ref_std = mean, std
         else:
             stats = None
@@ -2364,7 +2400,27 @@ class PRSCatalog:
                         # of this raw score. It cannot supply population calibration.
                         method = "auroc_approx"
 
-        reliable = pct is not None
+        published = method in (
+            PercentileMethod.PUBLISHED_STATISTICS, PercentileMethod.PUBLISHED_QUANTILES,
+        )
+        if (
+            published
+            and weight_mass_coverage is not None
+            and not strict_coverage_is_full(weight_mass_coverage)
+        ):
+            return PercentileResult(
+                method=method,
+                reference_mean=ref_mean,
+                reference_std=ref_std,
+                reliable=False,
+                caveat=(
+                    f"Only {weight_mass_coverage * 100:.1f}% of this score's effect-weight mass "
+                    "was matched in this genome. A published reference (mean, SD, quantiles) "
+                    "describes the full score, so it is withheld from this partial sum."
+                ),
+            )
+
+        reliable = pct is not None or bracket is not None
         caveat = "" if reliable else (
             "AUROC alone does not establish the raw-score population mean or SD; "
             "no calibrated population percentile is available."
@@ -2403,6 +2459,8 @@ class PRSCatalog:
         return PercentileResult(
             percentile=pct,
             method=method,
+            percentile_lower=bracket.lower if bracket is not None else None,
+            percentile_upper=bracket.upper if bracket is not None else None,
             z_score=z,
             reference_mean=ref_mean,
             reference_std=ref_std,

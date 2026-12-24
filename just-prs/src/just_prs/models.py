@@ -1,8 +1,30 @@
 """Pydantic v2 models for PGS Catalog data and PRS computation results."""
 
 from dataclasses import dataclass
+from enum import StrEnum
 
 from pydantic import BaseModel, Field
+
+
+class PercentileMethod(StrEnum):
+    """How a percentile was placed (``PercentileResult.method``, ``percentile_method``).
+
+    Each member equals the plain string the tables and consumers already carry.
+    """
+
+    REFERENCE_PANEL = "reference_panel"
+    """A reference panel's per-population curve (normal CDF over its mean and SD)."""
+    THEORETICAL = "theoretical"
+    """Mean and SD derived from the scoring file's allele frequencies."""
+    THEORETICAL_MATCHED_TERMS = "theoretical_matched_terms"
+    """Strict: a theoretical distribution recomputed over exactly the matched terms."""
+    PUBLISHED_STATISTICS = "published_statistics"
+    """A mean and SD the caller supplies from a publication (normal CDF over them)."""
+    PUBLISHED_QUANTILES = "published_quantiles"
+    """A bracket between published quantiles, empirical: no normal CDF, no interpolation."""
+    AUROC_APPROX = "auroc_approx"
+    """Only an AUROC: no calibrated percentile."""
+    UNAVAILABLE = "unavailable"
 
 
 class PublicationInfo(BaseModel):
@@ -198,8 +220,25 @@ class PercentileResult(BaseModel):
     method: str = Field(
         default="unavailable",
         description=(
-            "Percentile method: 'reference_panel', 'theoretical', 'auroc_approx', or 'unavailable'. "
+            "Percentile method (PercentileMethod): 'reference_panel', 'theoretical', "
+            "'published_statistics' (a mean and SD the caller took from a publication), "
+            "'published_quantiles' (a bracket between published quantiles: percentile is None, "
+            "percentile_lower/percentile_upper hold it), 'auroc_approx', or 'unavailable'. "
             "'auroc_approx' identifies an unsupported fallback; its percentile is None."
+        ),
+    )
+    percentile_lower: float | None = Field(
+        default=None,
+        description=(
+            "published_quantiles only: lowest percentile (0-100) the score can hold, the highest "
+            "published level whose quantile lies below the score (0 below every quantile)"
+        ),
+    )
+    percentile_upper: float | None = Field(
+        default=None,
+        description=(
+            "published_quantiles only: highest percentile (0-100) the score can hold, the lowest "
+            "published level whose quantile lies above the score (100 above every quantile)"
         ),
     )
     z_score: float | None = Field(
@@ -422,9 +461,10 @@ class PRSResult(BaseModel):
     percentile_method: str | None = Field(
         default=None,
         description=(
-            "Method used to compute percentile: 'reference_panel', 'theoretical', or "
-            "'theoretical_matched_terms' (strict: a distribution recomputed over the matched "
-            "terms only, see theoretical_basis); "
+            "Method used to compute percentile (PercentileMethod): 'reference_panel', "
+            "'theoretical', 'theoretical_matched_terms' (strict: a distribution recomputed over "
+            "the matched terms only, see theoretical_basis), 'published_statistics' or "
+            "'published_quantiles' (from percentile_full with a published reference); "
             "'auroc_approx' marks a score with only an AUROC, which gets no percentile"
         ),
     )

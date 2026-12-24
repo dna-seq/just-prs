@@ -343,7 +343,7 @@ class TestPRSCatalog:
     def test_percentile_with_explicit_std(self, catalog: PRSCatalog) -> None:
         pct, method = catalog.percentile(0.0, "PGS000001", mean=0.0, std=1.0)
         assert pct == pytest.approx(50.0, abs=0.1)
-        assert method == "theoretical"
+        assert method == "published_statistics"
 
         pct_high, _ = catalog.percentile(1.96, "PGS000001", mean=0.0, std=1.0)
         assert pct_high is not None

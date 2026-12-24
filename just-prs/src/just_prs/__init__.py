@@ -33,6 +33,7 @@ from just_prs.models import (
     ArrayPRSResult,
     ChipGeneration,
     EnrichedPRSResult,
+    PercentileMethod,
     PercentileResult,
     PerformanceInfo,
     PRSBatchOutcome,
@@ -57,6 +58,7 @@ from just_prs.prs import (
     prepare_reference_universe,
 )
 from just_prs.prs_catalog import PRSCatalog
+from just_prs.quantile_bracket import QuantileBracket, quantile_bracket
 from just_prs.quality import (
     classify_combined_quality,
     classify_model_quality,

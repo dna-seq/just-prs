@@ -1272,7 +1272,9 @@ def _percentile_method_tone(method_label: str) -> str:
     """Semantic tone for percentile source labels in the chart side panel."""
     if method_label == "1000G ref":
         return "good"
-    if method_label in ("theoretical", "theoretical (scored variants)"):
+    if method_label in (
+        "theoretical", "theoretical (scored variants)", "published mean/SD", "published quantiles",
+    ):
         return "info"
     if method_label == "No calibration":
         return "warning"
@@ -3318,6 +3320,8 @@ def build_results_grid(
             "reference_panel": "1000G ref",
             "theoretical": "theoretical",
             "theoretical_matched_terms": "theoretical (scored variants)",
+            "published_statistics": "published mean/SD",
+            "published_quantiles": "published quantiles",
             "auroc_approx": "No calibration",
             "insufficient_coverage": "Insufficient coverage",
             "strict_partial_score": "Strict partial score",

@@ -185,7 +185,7 @@ class TestPercentileFull:
         from just_prs.prs_catalog import PRSCatalog
 
         cat = PRSCatalog()
-        pr = cat.percentile_full(3.0, "PGSX", mean=1.0, std=2.0)
+        pr = cat.percentile_full(3.0, "PGSX", mean=1.0, std=2.0, statistics_basis="theoretical")
         assert pr.method == "theoretical"
         assert pr.reference_mean == 1.0
         assert pr.reference_std == 2.0
@@ -198,12 +198,16 @@ class TestPercentileFull:
         from just_prs.prs_catalog import PRSCatalog
 
         cat = PRSCatalog()
-        pr = cat.percentile_full(3.0, "PGSX", mean=1.0, std=2.0, weight_mass_coverage=0.05)
+        pr = cat.percentile_full(
+            3.0, "PGSX", mean=1.0, std=2.0, weight_mass_coverage=0.05, statistics_basis="theoretical",
+        )
         assert pr.percentile is not None  # value kept...
         assert pr.reliable is False  # ...but flagged
         assert pr.caveat != ""
 
-        pr_ok = cat.percentile_full(3.0, "PGSX", mean=1.0, std=2.0, weight_mass_coverage=0.9)
+        pr_ok = cat.percentile_full(
+            3.0, "PGSX", mean=1.0, std=2.0, weight_mass_coverage=0.9, statistics_basis="theoretical",
+        )
         assert pr_ok.reliable is True
         assert pr_ok.caveat == ""
 

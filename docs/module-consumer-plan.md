@@ -140,12 +140,20 @@ metaprs_cad; the compiler's local build output, so no test reads them).
   intercept row is refused (no example has one); a Catalog term has no REF, so `score_module` takes a
   `reference_universe` for it, as the engines do; `prs_catalog.published_percentile()` is `percentile_full`'s
   tier 0/1 without a catalog instance.
-- **Not yet exercised by a test (2026-12-24):** strand flips on a bound model (`_model_flips`, and the complement
-  back to the term in `_term_statuses`; the examples' bound score has no flip rows passed); an indel term matched to
-  a sample record (anton has no call at the MC1R insertion, so its placement is checked and its dose is not); an
-  unplaced term (both examples place every term); a mixed-case model handle (the compiler compares handles
-  case-folded, the reader exactly: the hash gate then refuses, it does not mis-score). One synthetic-genotype test
-  covers the first three; until it exists they are unverified.
+- **Exercised on synthetic genomes (2026-12-24, `test_module_reader.py`):** strand flips on a bound model (a
+  Catalog-kept row of PGS002262 given A/G against a T/T call at a C>T site: with the flip row it scores two copies, by
+  hand and by the strict engine on a pre-complemented file; the complement maps the dose back to its term; an
+  overridden term and the module's own supplement take no flip); a heterozygous carrier of the MC1R insertion (C>CA,
+  dose 1, against `evaluate_multinomial` on hand doses); an unplaced term (an rsID `resolution.csv` lacks, compiled
+  offline: always missing, its weight in the denominator). Each case was shown to fail with its path broken. Still
+  untested: a mixed-case model handle (the compiler compares handles case-folded, the reader exactly: the hash gate
+  then refuses, it does not mis-score).
+- **Open: an SNV record with neither of a row's alleles, under strict.** The engines score an SNV row from any SNV
+  record at its position and count the effect base (`vcf.allele_compatible_expr`), so with no flip row an A/G row
+  against a C>T call is observed with dose 0 under both contracts. The reference scorer and the PGS Catalog
+  calculator leave such a row unmatched, and the strict contract says never to guess: a disjoint record may be the
+  reverse strand (dose 2, not 0). Strict could count it `allele_mismatch` (missing). Asked on desk #998; the default
+  keeps the current rule.
 
 ## B. Fixes that stand either way
 

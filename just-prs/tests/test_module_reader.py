@@ -88,6 +88,20 @@ def _edited_metaprs(dst: Path) -> Path:
     return dst
 
 
+UNPLACED = ("rs999999999", "T", 0.05)
+"""An rsID ``resolution.csv`` does not hold: the compiler keeps it, offline, with no placement."""
+
+
+def _unplaced_metaprs(dst: Path) -> Path:
+    """metaprs_cad with one supplement term the compile cannot place (its own module: an
+    always-missing term would turn the edited module's scored supplement into a partial one)."""
+    shutil.copytree(MODULES / "metaprs_cad", dst)
+    rsid, effect, coefficient = UNPLACED
+    with (dst / "model_terms.csv").open("a", newline="") as f:
+        csv.writer(f).writerow(["metaprs_cad_supplement", "", rsid, "", "", "", "", "", effect, "", coefficient, ""])
+    return dst
+
+
 @pytest.fixture(scope="session")
 def compiled(tmp_path_factory: pytest.TempPathFactory) -> dict[str, Path]:
     from just_dna_compiler.compiler.pipeline import compile_module
@@ -97,6 +111,7 @@ def compiled(tmp_path_factory: pytest.TempPathFactory) -> dict[str, Path]:
         "hirisplex": MODULES / "hirisplex",
         "metaprs_cad": MODULES / "metaprs_cad",
         "metaprs_edited": _edited_metaprs(root / "src" / "metaprs_edited"),
+        "metaprs_unplaced": _unplaced_metaprs(root / "src" / "metaprs_unplaced"),
     }
     out: dict[str, Path] = {}
     for name, spec in sources.items():
@@ -424,3 +439,188 @@ class TestMultinomialScoring:
             assert result.status is (ModuleScoreStatus.INCOMPLETE if missing else ModuleScoreStatus.COMPLETE)
             if missing:
                 assert result.prediction is not None and result.prediction.probabilities is None
+
+
+# --- synthetic genomes: the paths anton does not reach -------------------------------------
+
+
+_VCF_HEADER = """##fileformat=VCFv4.2
+##FORMAT=<ID=GT,Number=1,Type=String,Description="Genotype">
+##contig=<ID=1,length=248956422>
+##contig=<ID=16,length=90338345>
+#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\tsample
+"""
+
+FLIP_SITE = ("1", 10736490)
+"""rs17035646, a Catalog row of PGS002262 given as A/G; the synthetic sample's record holds its
+complement, C>T, as a reverse-strand row's site does (#16)."""
+
+
+def _genome(tmp_path: Path, name: str, rows: list[str]) -> Path:
+    """A variant-only genome written as a VCF and normalized by the real pipeline."""
+    from just_prs.normalize import VcfFilterConfig, normalize_vcf
+
+    tmp_path.mkdir(parents=True, exist_ok=True)
+    vcf = tmp_path / f"{name}.vcf"
+    vcf.write_text(_VCF_HEADER + "".join(r + "\n" for r in rows))
+    return normalize_vcf(vcf, tmp_path / f"{name}.parquet", config=VcfFilterConfig(pass_filters=["PASS", "."]))
+
+
+def _flip_genome(tmp_path: Path) -> Path:
+    chrom, pos = FLIP_SITE
+    return _genome(tmp_path, "flip", [f"{chrom}\t{pos}\t.\tC\tT\t50\tPASS\t.\tGT\t1/1"])
+
+
+def _flip_table(pgs_id: str = "PGS002262") -> pl.DataFrame:
+    """One flip row keyed by the alleles as the Catalog file gives them, not as the reader built them."""
+    [row] = _catalog_rows().filter((pl.col("chrom") == FLIP_SITE[0]) & (pl.col("start") == FLIP_SITE[1])).iter_rows(named=True)
+    assert (row["effect_allele"], row["other_allele"]) == ("A", "G")
+    return pl.DataFrame(
+        {"pgs_id": [pgs_id], "chrom": [row["chrom"]], "pos": [row["start"]], "effect_allele": [row["effect_allele"]],
+         "other_allele": [row["other_allele"]], "flipped_effect_allele": ["T"], "flipped_other_allele": ["C"]},
+        schema={"pgs_id": pl.Utf8, "chrom": pl.Utf8, "pos": pl.Int64, "effect_allele": pl.Utf8, "other_allele": pl.Utf8,
+                "flipped_effect_allele": pl.Utf8, "flipped_other_allele": pl.Utf8},
+    )
+
+
+def _synthetic_universe(rows: pl.DataFrame):
+    """A REF for every Catalog position: the effect allele on even rows, the other on odd ones;
+    the flip site's REF as the panel writes it (C)."""
+    refs = [
+        "C" if (r["chrom"], r["start"]) == FLIP_SITE else (r["effect_allele"] if i % 2 == 0 else r["other_allele"])
+        for i, r in enumerate(rows.iter_rows(named=True))
+    ]
+    frame = pl.DataFrame({"chrom": rows["chrom"], "pos": rows["start"], "ref": refs, "ref_source": ["panel"] * rows.height})
+    return prepare_reference_universe(frame, genome_build="GRCh38"), dict(zip(zip(rows["chrom"], rows["start"]), refs))
+
+
+class TestStrandFlipsOnABoundModel:
+    """A bound model's Catalog-kept row takes that score's flips (`_model_flips`) and its dose
+    is mapped back to the term through the complement (`_term_statuses`).
+
+    Without the flip the row still matches: the engines score an SNV row from any SNV record
+    at its position, counting the effect base (`vcf.allele_compatible_expr`), so A/G against a
+    T/T call is observed with dose 0, not missing. The flip is what turns that 0 into 2."""
+
+    def _bound_full(self, compiled: dict[str, Path], tmp_path: Path, name: str, flips: pl.DataFrame | None):
+        genome = _flip_genome(tmp_path)
+        module = read_module(compiled[name])
+        model = module.models["metaprs_cad_catalog"]
+        universe, refs = _synthetic_universe(_catalog_rows())
+        [result] = score_module(module, genome, callable_positions=_positions(model), reference_universe=universe,
+                                strand_flips=flips, models=["metaprs_cad_catalog"])
+        return genome, model, universe, refs, result
+
+    def test_a_flipped_catalog_row_scores_its_complement(self, compiled: dict[str, Path], tmp_path: Path) -> None:
+        genome, model, universe, refs, result = self._bound_full(compiled, tmp_path, "metaprs_cad", _flip_table())
+        assert result.status is ModuleScoreStatus.SCORED, result.missing_terms
+        assert result.prs_result is not None and result.prs_result.variants_strand_flipped == 1
+        rows = _catalog_rows()
+        # By hand: the flipped row is T/T at a C>T site, dose 2; every other row is absent inside
+        # the callable set, so 2 copies where the universe's REF is its effect allele, else 0.
+        by_hand = sum(
+            r["coefficient"] * (2 if (r["chrom"], r["start"]) == FLIP_SITE or refs[(r["chrom"], r["start"])] == r["effect_allele"] else 0)
+            for r in rows.iter_rows(named=True)
+        )
+        assert result.prs_result.score == pytest.approx(by_hand, abs=1e-12)
+        # And the strict engine on the Catalog file with that row already complemented, no flips.
+        hand = _catalog_frame().with_columns(
+            pl.when(pl.col("hm_pos") == FLIP_SITE[1]).then(pl.lit("T")).otherwise(pl.col("effect_allele")).alias("effect_allele"),
+            pl.when(pl.col("hm_pos") == FLIP_SITE[1]).then(pl.lit("C")).otherwise(pl.col("other_allele")).alias("other_allele"),
+        )
+        truth = compute_prs_duckdb(vcf_path=genome, scoring_file=hand, genotypes_parquet=genome,
+                                   reference_restoration=_positions(model), reference_universe=universe,
+                                   scoring_contract=ScoringContract.STRICT)
+        assert result.prs_result.score == pytest.approx(truth.score, abs=1e-12)
+        # Without the table the row reads the T/T call as no A: the score loses its two copies.
+        *_, plain = self._bound_full(compiled, tmp_path / "plain", "metaprs_cad", None)
+        [flip_term] = [t for t in model.terms if (t.chrom, t.pos) == FLIP_SITE]
+        assert plain.status is ModuleScoreStatus.SCORED and plain.prs_result is not None
+        assert plain.prs_result.variants_strand_flipped == 0
+        assert plain.prs_result.score == pytest.approx(by_hand - 2 * flip_term.coefficient, abs=1e-12)
+
+    def test_the_flipped_terms_dose_is_mapped_back_to_its_term(self, compiled: dict[str, Path], tmp_path: Path) -> None:
+        """Present calls only: below the floor, so each term's status comes from `_term_statuses`,
+        which must find the flipped row (effect T) under the term's own allele (A)."""
+        genome = _flip_genome(tmp_path)
+        module = read_module(compiled["metaprs_cad"])
+        model = module.models["metaprs_cad_catalog"]
+        total = sum(abs(t.coefficient) for t in model.terms)
+        [flip_term] = [t for t in model.terms if (t.chrom, t.pos) == FLIP_SITE]
+        assert flip_term.from_catalog
+        [result] = score_module(module, genome, strand_flips=_flip_table(), models=["metaprs_cad_catalog"])
+        assert result.status is ModuleScoreStatus.COVERAGE_BELOW_FLOOR
+        assert flip_term.term_key not in result.missing_terms
+        assert sorted(result.missing_terms) == sorted(t.term_key for t in model.terms if t is not flip_term)
+        assert result.weight_mass_coverage == pytest.approx(abs(flip_term.coefficient) / total, abs=1e-12)
+
+    def test_an_overridden_term_and_a_modules_own_term_take_no_flip(self, compiled: dict[str, Path], tmp_path: Path) -> None:
+        edited = read_module(compiled["metaprs_edited"])
+        [overridden] = [t for t in edited.models["metaprs_cad_catalog"].terms if (t.chrom, t.pos) == FLIP_SITE]
+        assert not overridden.from_catalog and overridden.coefficient == -0.05
+        _, _, _, _, flipped = self._bound_full(compiled, tmp_path / "a", "metaprs_edited", _flip_table())
+        _, _, _, _, plain = self._bound_full(compiled, tmp_path / "b", "metaprs_edited", None)
+        assert flipped.status is plain.status is ModuleScoreStatus.SCORED
+        assert flipped.prs_result.variants_strand_flipped == 0
+        assert flipped.prs_result.score == pytest.approx(plain.prs_result.score, abs=1e-12)
+        # The supplement is the module's own model: a table keyed by its bound score changes nothing.
+        genome = _flip_genome(tmp_path / "c")
+        own = read_module(compiled["metaprs_cad"])
+        supplement = own.models["metaprs_cad_supplement"]
+        [with_table] = score_module(own, genome, callable_positions=_positions(supplement), strand_flips=_flip_table(),
+                                    models=["metaprs_cad_supplement"])
+        [without] = score_module(own, genome, callable_positions=_positions(supplement), models=["metaprs_cad_supplement"])
+        assert with_table.status is without.status is ModuleScoreStatus.SCORED
+        assert with_table.prs_result.variants_strand_flipped == 0
+        assert with_table.prs_result.score == pytest.approx(without.prs_result.score, abs=1e-12)
+
+
+MC1R_INSERTION = ("16", 89919342, "C", "CA")
+
+
+def _hair_doses(model, insertion_dose: int) -> dict:
+    """Every hair term absent inside the callable set (2 copies where its effect allele is the
+    REF), the MC1R insertion as given."""
+    return {
+        t.term_key: insertion_dose if (t.chrom, t.pos) == MC1R_INSERTION[:2] else (2 if t.effect_allele == t.ref else 0)
+        for t in model.terms
+    }
+
+
+class TestAnIndelMatchedToASampleRecord:
+    def test_a_heterozygous_carrier_of_the_mc1r_insertion(self, compiled: dict[str, Path], tmp_path: Path) -> None:
+        chrom, pos, ref, alt = MC1R_INSERTION
+        genome = _genome(tmp_path, "mc1r", [f"{chrom}\t{pos}\t.\t{ref}\t{alt}\t50\tPASS\t.\tGT\t0/1"])
+        module = read_module(compiled["hirisplex"])
+        hair = module.models["hirisplex_hair"]
+        [insertion] = [t for t in hair.terms if (t.chrom, t.pos) == (chrom, pos)]
+        assert (insertion.ref, insertion.effect_allele) == (ref, alt)
+        [result] = score_module(module, genome, callable_positions=_positions(hair), models=["hirisplex_hair"])
+        assert result.status is ModuleScoreStatus.COMPLETE, result.missing_terms
+        carrier = evaluate_multinomial(hair.multinomial, _hair_doses(hair, 1))
+        non_carrier = evaluate_multinomial(hair.multinomial, _hair_doses(hair, 0))
+        assert result.prediction is not None
+        assert result.prediction.probabilities == pytest.approx(carrier.probabilities, abs=1e-12)
+        assert carrier.probabilities["red"] != pytest.approx(non_carrier.probabilities["red"], abs=1e-3)
+        # Present calls only: the insertion is observed; every other hair term is missing.
+        [present] = score_module(module, genome, models=["hirisplex_hair"])
+        assert present.status is ModuleScoreStatus.INCOMPLETE
+        assert sorted(present.missing_terms) == sorted(t.term_key for t in hair.terms if t is not insertion)
+
+
+class TestAnUnplacedTerm:
+    def test_it_is_always_missing_and_counts_in_the_denominator(self, compiled: dict[str, Path], tmp_path: Path) -> None:
+        genome = _genome(tmp_path, "mc1r", ["16\t89919342\t.\tC\tCA\t50\tPASS\t.\tGT\t0/1"])
+        module = read_module(compiled["metaprs_unplaced"])
+        model = module.models["metaprs_cad_supplement"]
+        rsid, effect, coefficient = UNPLACED
+        [unplaced] = [t for t in model.terms if t.rsid == rsid]
+        assert not unplaced.placed and unplaced.term_key == (rsid, effect)
+        assert all(t.ref for t in model.terms if t.placed)
+        total = sum(abs(t.coefficient) for t in model.terms)
+        # Every placed position callable: each placed term is a callable reference, the unplaced one missing.
+        [result] = score_module(module, genome, callable_positions=_positions(model), models=["metaprs_cad_supplement"])
+        assert result.missing_terms == [unplaced.term_key]
+        assert result.weight_mass_coverage == pytest.approx(1 - coefficient / total, abs=1e-12)
+        assert (result.status, result.weight_coverage_floor, result.prs_result) == (
+            ModuleScoreStatus.COVERAGE_BELOW_FLOOR, 1.0, None)

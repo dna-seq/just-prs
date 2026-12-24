@@ -2,6 +2,7 @@
 
 import json
 import os
+from collections.abc import Callable
 import shutil
 import time
 from datetime import UTC, datetime
@@ -381,6 +382,120 @@ def pull_reference_distributions_by_sex(
             return None
 
 
+def reference_publication_files(
+    parquet_path: Path,
+    panel: str,
+    quality_report_path: Path | None = None,
+    issue_report_path: Path | None = None,
+    audit_summary_path: Path | None = None,
+    by_sex_path: Path | None = None,
+    matched_rows_index: pl.DataFrame | None = None,
+    generator: tuple[str | None, str | None] | None = None,
+) -> dict[str, Path | bytes]:
+    """What the curves' one commit to prs-percentiles holds, by path in the repo.
+
+    The curves and every sidecar that exists, and with a matched-row index (#17) the
+    index itself and the dataset card. The manifests are not in it: they are uploaded
+    before it (``push_matched_rows``), so the index never names a file that is absent.
+    """
+    import io
+
+    from just_prs.reference import generator_identity
+    from just_prs.reference_publish import (
+        matched_rows_index_filename,
+        published_matched_rows_index,
+        reference_percentiles_card,
+    )
+
+    files: dict[str, Path | bytes] = {f"{HF_DATA_PREFIX}/{distributions_filename(panel)}": parquet_path}
+    sidecars = {
+        f"{panel}_quality.parquet": quality_report_path,
+        f"{panel}_distribution_quality_issues.parquet": issue_report_path,
+        f"{panel}_distribution_audit_summary.json": audit_summary_path,
+        distributions_by_sex_filename(panel): by_sex_path,
+    }
+    for name, path in sidecars.items():
+        if path is not None and path.exists():
+            files[f"{HF_DATA_PREFIX}/{name}"] = path
+    if matched_rows_index is not None:
+        buffer = io.BytesIO()
+        published_matched_rows_index(matched_rows_index).write_parquet(buffer)
+        files[f"{HF_DATA_PREFIX}/{matched_rows_index_filename(panel)}"] = buffer.getvalue()
+        card = reference_percentiles_card(panel, matched_rows_index, generator or generator_identity())
+        files["README.md"] = card.encode()
+    return files
+
+
+def _remote_lfs_sha256(api: HfApi, repo_id: str, folder: str) -> dict[str, str]:
+    """``path_in_repo -> sha256`` of the LFS files under ``folder`` (empty when it does not exist)."""
+    from huggingface_hub.errors import EntryNotFoundError
+
+    try:
+        entries = list(api.list_repo_tree(repo_id, path_in_repo=folder, repo_type="dataset", recursive=True))
+    except EntryNotFoundError:
+        return {}
+    found: dict[str, str] = {}
+    for entry in entries:
+        lfs = getattr(entry, "lfs", None)
+        if lfs is not None:
+            found[entry.path] = lfs.sha256
+    return found
+
+
+def push_matched_rows(
+    index: pl.DataFrame,
+    panel: str,
+    repo_id: str = DEFAULT_HF_PERCENTILES_REPO,
+    token: str | None = None,
+    batch_size: int = 500,
+    log: Callable[[str], None] | None = None,
+) -> str | None:
+    """Upload the matched-row manifests of ``index`` (``collect_matched_rows``) that HF lacks.
+
+    A manifest already published with the same SHA-256 (the LFS object id) is skipped,
+    so an interrupted upload resumes where it stopped. Each batch is one commit on the
+    head the previous one made. Returns the head after the last commit, or the head as
+    found when nothing was missing; None without a token.
+    """
+    from huggingface_hub import CommitOperationAdd
+
+    resolved_token = _resolve_token(token)
+    if not resolved_token:
+        return None
+    with start_action(action_type="hf:push_matched_rows", repo_id=repo_id, panel=panel, n=index.height):
+        _configure_hf_timeouts()
+        api = HfApi(token=resolved_token)
+        api.create_repo(repo_id=repo_id, repo_type="dataset", exist_ok=True)
+        head = api.repo_info(repo_id=repo_id, repo_type="dataset").sha
+        remote = _remote_lfs_sha256(api, repo_id, f"{HF_DATA_PREFIX}/matched_rows/{panel}")
+        published = pl.DataFrame(
+            {"path_in_repo": list(remote), "sha256": list(remote.values())},
+            schema={"path_in_repo": pl.Utf8, "sha256": pl.Utf8},
+        )
+        todo = index.join(published, on=["path_in_repo", "sha256"], how="anti")
+        if log is not None:
+            log(f"Matched-row manifests {panel}: {index.height - todo.height} already on HF, {todo.height} to upload")
+        for start in range(0, todo.height, batch_size):
+            batch = todo.slice(start, batch_size)
+            info = api.create_commit(
+                repo_id=repo_id,
+                repo_type="dataset",
+                operations=[
+                    CommitOperationAdd(path_in_repo=row["path_in_repo"], path_or_fileobj=row["local_path"])
+                    for row in batch.iter_rows(named=True)
+                ],
+                commit_message=f"Matched-row manifests {panel}: {start + batch.height}/{todo.height}",
+                parent_commit=head,
+            )
+            head = info.oid
+            if log is not None:
+                log(
+                    f"Matched-row manifests {panel}: {start + batch.height}/{todo.height} uploaded "
+                    f"({int(batch['bytes'].sum()) / 1e9:.2f} GB this batch)"
+                )
+        return head
+
+
 def push_reference_distributions(
     parquet_path: Path,
     repo_id: str = DEFAULT_HF_PERCENTILES_REPO,
@@ -390,68 +505,83 @@ def push_reference_distributions(
     issue_report_path: Path | None = None,
     audit_summary_path: Path | None = None,
     by_sex_path: Path | None = None,
-) -> None:
-    """Upload a distributions parquet to the prs-percentiles HF dataset repo.
+    matched_rows_index: pl.DataFrame | None = None,
+    parent_commit: str | None = None,
+    log: Callable[[str], None] | None = None,
+) -> str | None:
+    """Publish the reference curves to prs-percentiles in one commit, and return it.
 
-    The distribution file is uploaded as ``data/{panel}_distributions.parquet``.
-    If provided, the reference scoring quality report and distribution quality
-    issue report are uploaded alongside it as
-    ``data/{panel}_quality.parquet`` and
-    ``data/{panel}_distribution_quality_issues.parquet`` for audit/debugging.
-    If provided, the audit summary is uploaded as
-    ``data/{panel}_distribution_audit_summary.json``.
-
-    Args:
-        parquet_path: Local path to the distributions parquet file.
-        repo_id: HuggingFace dataset repository ID for percentiles.
-        token: HF API token. If None, loaded from .env / HF_TOKEN env var.
-        panel: Reference panel identifier (e.g. ``1000g``, ``hgdp_1kg``).
-        quality_report_path: Optional sidecar parquet with per-PGS scoring quality.
-        issue_report_path: Optional sidecar parquet with quarantined distribution issues.
-        audit_summary_path: Optional compact JSON audit summary.
-        by_sex_path: Optional per-sex, per-X-coding curves, uploaded as
-            ``data/{panel}_distributions_by_sex.parquet``.
+    With ``matched_rows_index`` (#17) the manifests it lists are uploaded first
+    (``push_matched_rows``), then one commit holds the curves, every sidecar, the
+    index and the dataset card, its message naming ``REFERENCE_SCORES_VERSION`` and
+    the manifest version. ``parent_commit`` (the head the caller read) makes the
+    publish fail rather than overwrite a commit made since. None without a token.
     """
+    from huggingface_hub import CommitOperationAdd
+
+    from just_prs.reference import generator_identity
+    from just_prs.reference_publish import reference_commit_message
+
     resolved_token = _resolve_token(token)
-    panel_file = distributions_filename(panel)
+    if not resolved_token:
+        return None
     with start_action(action_type="hf:push_reference_distributions", repo_id=repo_id, panel=panel):
         _configure_hf_timeouts()
         api = HfApi(token=resolved_token)
         api.create_repo(repo_id=repo_id, repo_type="dataset", exist_ok=True)
-        api.upload_file(
-            path_or_fileobj=str(parquet_path),
-            path_in_repo=f"{HF_DATA_PREFIX}/{panel_file}",
+        head = api.repo_info(repo_id=repo_id, repo_type="dataset").sha
+        if parent_commit is not None and parent_commit != head:
+            raise RuntimeError(f"{repo_id} moved: head {head}, expected {parent_commit}; nothing was published")
+        generator = generator_identity()
+        if matched_rows_index is not None:
+            head = push_matched_rows(matched_rows_index, panel, repo_id=repo_id, token=resolved_token, log=log)
+            message = reference_commit_message(panel, matched_rows_index, generator)
+        else:
+            message = f"Reference curves {panel}"
+        files = reference_publication_files(
+            parquet_path, panel, quality_report_path, issue_report_path, audit_summary_path, by_sex_path,
+            matched_rows_index, generator,
+        )
+        info = api.create_commit(
             repo_id=repo_id,
             repo_type="dataset",
+            operations=[
+                CommitOperationAdd(path_in_repo=path, path_or_fileobj=source if isinstance(source, bytes) else str(source))
+                for path, source in files.items()
+            ],
+            commit_message=message,
+            parent_commit=head,
         )
-        if quality_report_path is not None and quality_report_path.exists():
-            api.upload_file(
-                path_or_fileobj=str(quality_report_path),
-                path_in_repo=f"{HF_DATA_PREFIX}/{panel}_quality.parquet",
-                repo_id=repo_id,
-                repo_type="dataset",
-            )
-        if issue_report_path is not None and issue_report_path.exists():
-            api.upload_file(
-                path_or_fileobj=str(issue_report_path),
-                path_in_repo=f"{HF_DATA_PREFIX}/{panel}_distribution_quality_issues.parquet",
-                repo_id=repo_id,
-                repo_type="dataset",
-            )
-        if audit_summary_path is not None and audit_summary_path.exists():
-            api.upload_file(
-                path_or_fileobj=str(audit_summary_path),
-                path_in_repo=f"{HF_DATA_PREFIX}/{panel}_distribution_audit_summary.json",
-                repo_id=repo_id,
-                repo_type="dataset",
-            )
-        if by_sex_path is not None and by_sex_path.exists():
-            api.upload_file(
-                path_or_fileobj=str(by_sex_path),
-                path_in_repo=f"{HF_DATA_PREFIX}/{distributions_by_sex_filename(panel)}",
-                repo_id=repo_id,
-                repo_type="dataset",
-            )
+        return info.oid
+
+
+def pull_matched_rows(
+    pgs_id: str,
+    local_dir: Path,
+    panel: str = "1000g",
+    repo_id: str = DEFAULT_HF_PERCENTILES_REPO,
+    token: str | None = None,
+) -> Path | None:
+    """Download one score's published matched-row manifest, or None if it is not published.
+
+    Never pulled with the curves: the manifests run to tens of gigabytes, and a reader
+    wants the one score it checks.
+    """
+    from huggingface_hub.errors import EntryNotFoundError, RepositoryNotFoundError
+
+    from just_prs.reference_publish import matched_rows_repo_path
+
+    local_dir.mkdir(parents=True, exist_ok=True)
+    try:
+        return _pull_flat(
+            repo_id=repo_id,
+            hf_path=matched_rows_repo_path(panel, pgs_id.upper()),
+            local_dir=local_dir,
+            token=_resolve_token(token),
+            target_name=f"{pgs_id.upper()}_matched_rows.parquet",
+        )
+    except (EntryNotFoundError, RepositoryNotFoundError):
+        return None
 
 
 def push_reference_distributions_by_sex(

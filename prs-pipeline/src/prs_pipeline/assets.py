@@ -88,6 +88,7 @@ from just_prs.reference import (
     reference_panel_dir,
 )
 from just_prs.reference_allele import resolve_reference_alleles
+from just_prs.reference_publish import collect_matched_rows
 from prs_pipeline.fingerprint import fingerprint_http_resource
 from prs_pipeline.resources import CacheDirResource, HuggingFaceResource
 from prs_pipeline.runtime import resource_tracker
@@ -2383,6 +2384,23 @@ def hf_prs_percentiles(
         else:
             context.log.warning(f"No per-sex curves at {by_sex_path}; publishing the legacy curves only.")
 
+        # Every published curve ships its matched-row manifest, checked against its quality
+        # row; one missing or different stops the publish here, before anything is uploaded (#17).
+        if quality_df is None:
+            raise FileNotFoundError(
+                f"{quality_path} missing: the curves cannot be published without the quality report "
+                "that names their scoring files and matched-row manifests."
+            )
+        matched_rows_index = collect_matched_rows(
+            cache_dir, panel, quality_df, published_pgs_ids_set,
+            log=context.log.info, progress_every=50 * max(int(os.environ.get("PRS_PIPELINE_PROGRESS_EVERY", "10") or "10"), 1),
+        )
+        manifest_bytes = int(matched_rows_index["bytes"].sum()) if matched_rows_index.height else 0
+        context.log.info(
+            f"Matched-row manifests: {matched_rows_index.height} for {len(published_pgs_ids_set)} published "
+            f"scores, {manifest_bytes / 1e9:.2f} GB, {int(matched_rows_index['n_rows'].sum()):,} rows."
+        )
+
         if is_test:
             context.log.info(
                 f"TEST MODE: skipping HuggingFace push. "
@@ -2414,7 +2432,7 @@ def hf_prs_percentiles(
             })
             return Output(str(parquet_path))
 
-        push_reference_distributions(
+        hf_revision = push_reference_distributions(
             parquet_path=parquet_path,
             repo_id=repo_id,
             token=token,
@@ -2423,10 +2441,15 @@ def hf_prs_percentiles(
             issue_report_path=issue_report_path,
             audit_summary_path=audit_summary_path,
             by_sex_path=percentiles_dir / distributions_by_sex_filename(panel),
+            matched_rows_index=matched_rows_index,
+            log=context.log.info,
         )
 
     url = f"https://huggingface.co/datasets/{repo_id}"
-    context.log.info(f"Pushed {panel}_distributions.parquet to {url}")
+    if hf_revision is None:
+        context.log.warning(f"No HF token: {panel} curves materialized locally, not published.")
+    else:
+        context.log.info(f"Pushed {panel} curves and {matched_rows_index.height} matched-row manifests to {url} ({hf_revision})")
     context.log.info(
         f"Results saved locally:\n"
         f"  Distributions: {parquet_path}\n"
@@ -2454,6 +2477,9 @@ def hf_prs_percentiles(
         "n_catalog_total": n_catalog_total,
         "n_missing": n_missing,
         "coverage_ratio": round(coverage_ratio, 4),
+        "hf_revision": hf_revision or "not published",
+        "n_matched_row_manifests": matched_rows_index.height,
+        "matched_row_manifest_bytes": manifest_bytes,
     })
     return Output(url)
 

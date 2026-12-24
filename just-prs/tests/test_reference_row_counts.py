@@ -12,7 +12,13 @@ import numpy as np
 import polars as pl
 import pytest
 
-from just_prs.reference import _ResolvedRefPanel, compute_reference_prs_polars, match_scoring_to_pvar, parse_pvar
+from just_prs.reference import (
+    _ResolvedRefPanel,
+    compute_reference_prs_polars,
+    match_scoring_to_pvar,
+    matched_rows_panel_id,
+    parse_pvar,
+)
 
 pgenlib = pytest.importorskip("pgenlib")
 zstd = pytest.importorskip("zstandard")
@@ -147,7 +153,10 @@ def test_manifest_reproduces_the_score(tmp_path: Path, panel_dir: Path) -> None:
     rows = [_row("1", 100, "A", 1.0), _row("1", 200, "G", 0.5), _row("1", 300, "T", 2.0),
             _row("1", 400, "G", 3.0), _row("1", 999, "A", 7.0)]
     scores = _score(tmp_path, panel_dir, rows)
-    manifest = pl.read_parquet(tmp_path / "out" / "matched_rows.parquet")
+    stored = pl.read_parquet(tmp_path / "out" / "matched_rows.parquet")
+    # Every record of this panel has the canonical ID, which the manifest leaves out.
+    assert stored["panel_id"].null_count() == stored.height
+    manifest = stored.with_columns(matched_rows_panel_id())
 
     assert manifest.filter(pl.col("role") == "scored").height == scores["variants_matched"][0] == 4
     assert set(manifest["role"].unique()) == {"scored", "other_alt_subtracted"}

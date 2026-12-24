@@ -1867,13 +1867,31 @@ def _scoring_provenance(scoring_file: Path) -> dict[str, str | None]:
     }
 
 
+def _canonical_panel_id(chrom: pl.Expr, pos: pl.Expr, ref: pl.Expr, alt: pl.Expr) -> pl.Expr:
+    return pl.concat_str([chrom, pos.cast(pl.Utf8), ref, alt], separator=":")
+
+
+def matched_rows_panel_id() -> pl.Expr:
+    """The panel record's ID in a matched-row manifest, null filled.
+
+    A manifest leaves ``panel_id`` null where it is ``{panel_chrom}:{hm_pos}:{panel_ref}:{panel_alt}``
+    (every 1000G record): the string is a third of a manifest's bytes and says nothing the
+    other columns do not.
+    """
+    return pl.coalesce(
+        pl.col("panel_id"),
+        _canonical_panel_id(pl.col("panel_chrom"), pl.col("hm_pos"), pl.col("panel_ref"), pl.col("panel_alt")),
+    ).alias("panel_id")
+
+
 def _matched_rows_frame(matched: pl.DataFrame, pgs_id: str) -> pl.DataFrame:
     """The matched-row manifest of one score: which scoring row was scored from which panel record.
 
     One row per panel record the score read (``_count_rows_once``'s output): the
     scoring file's row (``scoring_row``, its 0-based data row), its position and its
     alleles **as the file gives them** (a strand-flipped row is listed unflipped, with
-    ``strand_flipped``), the panel record (``panel_id`` and its alleles), whether the
+    ``strand_flipped``), the panel record (``panel_id``, null when it is the canonical
+    ``chrom:pos:ref:alt``, see ``matched_rows_panel_id``, and its alleles), whether the
     effect allele is the record's ALT, the weight applied, and the record's role. The
     rows of role ``scored`` number ``variants_matched``.
     """
@@ -1896,7 +1914,10 @@ def _matched_rows_frame(matched: pl.DataFrame, pgs_id: str) -> pl.DataFrame:
         unflip("effect_allele").alias("effect_allele"),
         other.alias("other_allele"),
         flipped.alias("strand_flipped"),
-        pl.col("ID").alias("panel_id"),
+        pl.when(pl.col("ID") == _canonical_panel_id(pl.col("chrom"), pl.col("POS"), pl.col("REF"), pl.col("ALT")))
+        .then(pl.lit(None, dtype=pl.Utf8))
+        .otherwise(pl.col("ID"))
+        .alias("panel_id"),
         pl.col("chrom").alias("panel_chrom"),
         pl.col("REF").alias("panel_ref"),
         pl.col("ALT").alias("panel_alt"),

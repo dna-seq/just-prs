@@ -13,6 +13,7 @@ import polars as pl
 
 from just_prs.absolute_risk import _norm_ppf
 from just_prs.models import EnrichedPRSResult, PRSResult
+from just_prs.prs import ScoringContract, strict_coverage_is_full
 from just_prs.prs_catalog import MIN_RELIABLE_WEIGHT_MASS_COVERAGE
 from just_prs.quality import (
     classify_model_quality,
@@ -106,6 +107,14 @@ def enrich_prs_result(
     percentile_allowed = _percentile_allowed(
         result.weight_mass_coverage, result.match_rate
     )
+    # A partial strict sum carries no full-score statistic (until A4 adds
+    # matched-terms statistics): no reference percentile, for any population.
+    strict_partial = (
+        result.scoring_contract == ScoringContract.STRICT
+        and not strict_coverage_is_full(result.weight_mass_coverage)
+    )
+    if strict_partial:
+        percentile_allowed = False
 
     # --- Percentile resolution: result's own (theoretical) → catalog reference panel ---
     pct_value = result.percentile
@@ -121,10 +130,17 @@ def enrich_prs_result(
     pct_caveat = ""
     if not percentile_allowed:
         pct_value = None
-        pct_method = "insufficient_coverage"
+        pct_method = "strict_partial_score" if strict_partial else "insufficient_coverage"
         z_val = None
         ref_mean = None
         ref_std = None
+        if strict_partial:
+            pct_reliable = False
+            pct_caveat = (
+                "Strict scoring: observed calls and callable-reference loci carry only part "
+                "of this score's effect-weight mass, and a partial sum has no population "
+                "percentile."
+            )
     elif pct_value is None:
         pr = catalog.percentile_full(
             result.score,

@@ -18,7 +18,13 @@ from just_prs.ftp import METADATA_FILES, bulk_download_scoring_parquets, downloa
 from just_prs.hf import pull_cleaned_parquets
 from just_prs.models import PRSResult
 from just_prs.normalize import NORMALIZATION_VERSION, VcfFilterConfig, normalize_vcf
-from just_prs.prs import RestorationScope, compute_prs, compute_prs_batch
+from just_prs.prs import (
+    RestorationScope,
+    ScoringContract,
+    check_scoring_contract,
+    compute_prs,
+    compute_prs_batch,
+)
 from just_prs.prs_catalog import PRSCatalog
 from just_prs.score_direction import SCORE_DIRECTION_COLUMNS
 from just_prs.scoring import (
@@ -719,6 +725,18 @@ def compute(
             ),
         ),
     ] = "auto",
+    strict: Annotated[
+        bool,
+        typer.Option(
+            "--strict/--no-strict",
+            help=(
+                "Strict scoring contract (just-dna-format modules): an absent locus in a "
+                "variant-only VCF is missing, never assumed hom-ref; no frequency fill; never a "
+                "precomputed public result. Refuses --reference-restoration wgs or a chip and "
+                "--precomputed require."
+            ),
+        ),
+    ] = False,
 ) -> None:
     """Compute polygenic risk score(s) for a VCF file.
 
@@ -736,6 +754,20 @@ def compute(
         raise typer.Exit(code=1)
 
     scope = _parse_restoration_scope(reference_restoration)
+    contract = ScoringContract.STRICT if strict else ScoringContract.DEFAULT
+    if strict:
+        try:
+            check_scoring_contract(contract, reference_restoration=scope)
+        except ValueError as exc:
+            console.print(f"[red]{exc}[/red]")
+            raise typer.Exit(code=1) from exc
+        if precomputed.strip().lower() == "require":
+            console.print(
+                "[red]--strict never uses a precomputed public result (those are scored under "
+                "the default contract): drop --precomputed require.[/red]"
+            )
+            raise typer.Exit(code=1)
+        precomputed = "off"
 
     # Resolve (and lazily pull) the reference-allele universe once when on.
     # Build-aware: GRCh37 restoration must use the GRCh37 universe, not GRCh38.
@@ -796,6 +828,7 @@ def compute(
             reference_restoration=scope,
             reference_universe_path=universe_path,
             sample_build=sample_build,
+            scoring_contract=contract,
         )
         result.computation_source = result.computation_source or "computed"
         results: list[PRSResult] = [result]
@@ -860,6 +893,7 @@ def compute(
                         reference_universe_path=universe_path,
                         sample_build=sample_build,
                         strand_flips=flips_path,
+                        scoring_contract=contract,
                     ),
                 )
             except PrecomputedMiss as exc:
@@ -892,6 +926,7 @@ def compute(
                     reference_universe_path=universe_path,
                     sample_build=sample_build,
                     strand_flips=flips_path,
+                    scoring_contract=contract,
                 )
                 for item in batch.results:
                     item.computation_source = item.computation_source or "computed"
@@ -909,7 +944,7 @@ def compute(
     table.add_column("Matched", justify="right")
     table.add_column("Total", justify="right")
     table.add_column("Match Rate", justify="right")
-    table.add_column("Assumed Ref", justify="right")
+    table.add_column("Callable Ref" if strict else "Assumed Ref", justify="right")
     table.add_column("Unavailable", justify="right")
     table.add_column("Mode", justify="right")
     table.add_column("Source", justify="right")
@@ -922,9 +957,9 @@ def compute(
             str(r.variants_matched),
             str(r.variants_total),
             f"{r.match_rate:.1%}",
-            str(r.variants_assumed_hom_ref),
+            str(r.variants_callable_reference if strict else r.variants_assumed_hom_ref),
             str(r.variants_unscorable_absent),
-            r.genotype_input_mode,
+            r.genotype_input_mode + (" (strict)" if strict else ""),
             r.computation_source or "computed",
         )
 

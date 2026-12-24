@@ -68,6 +68,8 @@ from just_prs.ontology import (
 from just_prs.prs import (
     ReferenceUniverse,
     RestorationScope,
+    ScoringContract,
+    check_scoring_contract,
     compute_prs,
     prepare_reference_universe,
 )
@@ -160,6 +162,14 @@ _PGS_BROAD_TO_SUPERPOP: dict[str, str] = {
     "Hispanic or Latin American": "AMR",
     "Native American": "AMR",
 }
+
+
+def _compute_only(*, compute: Callable[[], PRSResult], **_: object) -> PRSResult:
+    """``resolve_official_prs`` for a strict call: compute, never look anything up."""
+    result = compute()
+    if result.computation_source is None:
+        result.computation_source = "computed"
+    return result
 
 
 def _broad_to_superpop(label: str | None) -> str | None:
@@ -1855,6 +1865,27 @@ class PRSCatalog:
             n_methods=len(con.methods),
         )
 
+    @staticmethod
+    def _check_strict_call(
+        scoring_contract: ScoringContract | str,
+        reference_restoration: RestorationScope,
+        precomputed_policy: str,
+    ) -> bool:
+        """Validate a call's contract; True when it is strict.
+
+        A strict call never takes a precomputed public result (they were scored under
+        the default contract), so ``precomputed_policy="require"`` is refused.
+        """
+        contract = check_scoring_contract(scoring_contract, reference_restoration=reference_restoration)
+        if contract is not ScoringContract.STRICT:
+            return False
+        if PrecomputedPolicy(precomputed_policy) is PrecomputedPolicy.REQUIRE:
+            raise ValueError(
+                "The strict scoring contract never uses a precomputed public result (those are "
+                "scored under the default contract): pass precomputed_policy='off' or 'auto'."
+            )
+        return True
+
     def compute_prs(
         self,
         vcf_path: Path | str,
@@ -1872,6 +1903,7 @@ class PRSCatalog:
         ancestry_include_aadr: bool = False,
         precomputed_policy: str = PrecomputedPolicy.AUTO.value,
         strand_flips: StrandFlips | None = None,
+        scoring_contract: ScoringContract | str = ScoringContract.DEFAULT,
     ) -> PRSResult:
         """Compute PRS for a VCF file against a single PGS score.
 
@@ -1887,6 +1919,7 @@ class PRSCatalog:
         published strand-flip table (#16, :meth:`strand_flips_path`), which is used by default;
         when it is not published nothing flips.
         """
+        strict = self._check_strict_call(scoring_contract, reference_restoration, precomputed_policy)
         with start_action(
             action_type="prs_catalog:compute_prs",
             pgs_id=pgs_id,
@@ -1898,7 +1931,9 @@ class PRSCatalog:
             # score's flip rows, read from the same <cache>/reference/ file.
             flips = self.resolve_strand_flips(strand_flips, genome_build)
 
-            result = resolve_official_prs(
+            # A strict call is never answered from a precomputed public result: those
+            # were scored under the default contract.
+            result = (resolve_official_prs if not strict else _compute_only)(
                 policy=precomputed_policy,
                 pgs_id=pgs_id,
                 genome_build=genome_build,
@@ -1926,6 +1961,7 @@ class PRSCatalog:
                     reference_universe=reference_universe,
                     sample_build=sample_build,
                     strand_flips=flips,
+                    scoring_contract=scoring_contract,
                 ),
             )
             if attach_performance:
@@ -1957,6 +1993,7 @@ class PRSCatalog:
         ancestry_include_aadr: bool = False,
         precomputed_policy: str = PrecomputedPolicy.AUTO.value,
         strand_flips: StrandFlips | None = None,
+        scoring_contract: ScoringContract | str = ScoringContract.DEFAULT,
     ) -> "PRSBatchResult":
         """Compute PRS for a VCF file against multiple PGS scores.
 
@@ -1981,6 +2018,9 @@ class PRSCatalog:
             compute_prs_duckdb,
         )
 
+        # Refused before the universe is prepared or anything is fetched: inside the
+        # loop a ValueError would be recorded as a per-score failure.
+        strict = self._check_strict_call(scoring_contract, reference_restoration, precomputed_policy)
         # All scores share one sample/scoring build — guard once up front.
         _assert_sample_build_matches(sample_build, genome_build, "batch")
 
@@ -2006,7 +2046,7 @@ class PRSCatalog:
             outcomes: list[PRSBatchOutcome] = []
             failed_ids: list[str] = []
 
-            policy = PrecomputedPolicy(precomputed_policy)
+            policy = PrecomputedPolicy.OFF if strict else PrecomputedPolicy(precomputed_policy)
             for pgs_id in pgs_ids:
                 attempts = 1
                 try:
@@ -2050,6 +2090,7 @@ class PRSCatalog:
                             reference_restoration=reference_restoration,
                             reference_universe=reference_universe,
                             strand_flips=flips,
+                            scoring_contract=scoring_contract,
                         )
                     else:
                         result = compute_prs(
@@ -2064,6 +2105,7 @@ class PRSCatalog:
                             reference_restoration=reference_restoration,
                             reference_universe=reference_universe,
                             strand_flips=flips,
+                            scoring_contract=scoring_contract,
                         )
 
                     results.append(result)
@@ -2100,6 +2142,7 @@ class PRSCatalog:
                                         reference_restoration=reference_restoration,
                                         reference_universe=reference_universe,
                                         strand_flips=flips,
+                                        scoring_contract=scoring_contract,
                                     )
                                 else:
                                     result = compute_prs(
@@ -2114,6 +2157,7 @@ class PRSCatalog:
                                         reference_restoration=reference_restoration,
                                         reference_universe=reference_universe,
                                         strand_flips=flips,
+                                        scoring_contract=scoring_contract,
                                     )
                                 results.append(result)
                                 outcomes.append(PRSBatchOutcome(

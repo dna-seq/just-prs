@@ -1,0 +1,426 @@
+"""The strict scoring contract (``ScoringContract.STRICT``), both engines.
+
+just-dna-format's module contract (just-dna-compiler ``docs/CONSUMING.md``):
+"Report a missing genotype as missing. An absent call in a variant-only file
+gives no dosage without evidence of callability and a known reference. Never
+impute from a training frequency." Policy: AGENTS.md, "Strict scoring contract";
+plan: docs/module-consumer-plan.md A1-A3.
+
+The scoring rows are real PGS000030 / PGS001108 rows (positions, alleles,
+weights). The files carry no ``reference_allele``, so each test states the one it
+needs, and the genotype frames are small hand-made records at those positions.
+The DEFAULT pin scores the anton genome (Zenodo 18370498) when it is cached.
+"""
+
+from __future__ import annotations
+
+from pathlib import Path
+
+import polars as pl
+import pytest
+
+from just_prs import PRSCatalog, ScoringContract
+from just_prs.array_scoring import compute_array_prs
+from just_prs.chip_coverage import Chip
+from just_prs.enrich import enrich_prs_result
+from just_prs.karyotype import Karyotype
+from just_prs.models import PRSResult
+from just_prs.prs import compute_prs, compute_prs_batch, compute_prs_duckdb
+from just_prs.scoring import ensure_scoring_file, resolve_cache_dir
+
+STRICT = ScoringContract.STRICT
+ENGINES = ("polars", "duckdb")
+
+
+def _real_rows(pgs_id: str) -> pl.DataFrame:
+    """Single-base rows of a real harmonized GRCh38 scoring file (fetched once into the cache)."""
+    path = ensure_scoring_file(pgs_id, resolve_cache_dir() / "scores", "GRCh38")
+    frame = pl.read_parquet(path)
+    # The author's other allele when given, else the Catalog's inferred one.
+    other = pl.col("hm_inferOtherAllele")
+    if "other_allele" in frame.columns:
+        other = pl.coalesce(pl.col("other_allele"), other)
+    return (
+        frame.with_columns(other.alias("_other"))
+        .filter(
+            (pl.col("effect_allele").str.len_chars() == 1)
+            & (pl.col("_other").str.len_chars() == 1)
+            & pl.col("hm_pos").is_not_null()
+        )
+        .select(
+            pl.col("hm_chr").alias("chr_name"),
+            pl.col("hm_pos").alias("chr_position"),
+            "effect_allele",
+            pl.col("_other").alias("other_allele"),
+            "effect_weight",
+        )
+    )
+
+
+@pytest.fixture(scope="module")
+def pgs30() -> pl.DataFrame:
+    return _real_rows("PGS000030")
+
+
+def _autosomal(rows: pl.DataFrame, n: int) -> list[dict]:
+    return rows.filter(pl.col("chr_name") != "X").head(n).to_dicts()
+
+
+def _scoring(rows: list[dict], refs: list[str | None], freqs: list[float] | None = None) -> pl.LazyFrame:
+    """Real rows plus the reference allele each test needs (None = not known)."""
+    data = {
+        "chr_name": [r["chr_name"] for r in rows],
+        "chr_position": [r["chr_position"] for r in rows],
+        "effect_allele": [r["effect_allele"] for r in rows],
+        "other_allele": [r["other_allele"] for r in rows],
+        "effect_weight": [r["effect_weight"] for r in rows],
+        "reference_allele": refs,
+    }
+    schema = {
+        "chr_name": pl.Utf8, "chr_position": pl.Int64, "effect_allele": pl.Utf8,
+        "other_allele": pl.Utf8, "effect_weight": pl.Float64, "reference_allele": pl.Utf8,
+    }
+    if freqs is not None:
+        data["allelefrequency_effect"] = freqs
+        schema["allelefrequency_effect"] = pl.Float64
+    return pl.DataFrame(data, schema=schema).lazy()
+
+
+def _genotypes(records: list[tuple[str, int, str, str, str]]) -> pl.DataFrame:
+    return pl.DataFrame(
+        records,
+        schema={"chrom": pl.Utf8, "pos": pl.Int64, "ref": pl.Utf8, "alt": pl.Utf8, "GT": pl.Utf8},
+        orient="row",
+    )
+
+
+def _positions(rows: list[dict]) -> pl.DataFrame:
+    return pl.DataFrame(
+        {"chrom": [str(r["chr_name"]) for r in rows], "pos": [int(r["chr_position"]) for r in rows]},
+        schema={"chrom": pl.Utf8, "pos": pl.Int64},
+    )
+
+
+def _score(engine: str, tmp_path: Path, genotypes: pl.DataFrame, scoring: pl.LazyFrame, **kwargs) -> PRSResult:
+    kwargs.setdefault("genotype_input_mode", "variant_only")
+    kwargs.setdefault("sample_karyotype", Karyotype.XX)
+    if engine == "polars":
+        return compute_prs(vcf_path="", scoring_file=scoring, genotypes_lf=genotypes.lazy(), **kwargs)
+    parquet = tmp_path / f"g_{len(list(tmp_path.iterdir()))}.parquet"
+    genotypes.write_parquet(parquet)
+    return compute_prs_duckdb(vcf_path="", scoring_file=scoring, genotypes_parquet=parquet, **kwargs)
+
+
+def _het(row: dict) -> tuple[str, int, str, str, str]:
+    return (str(row["chr_name"]), int(row["chr_position"]), row["other_allele"], row["effect_allele"], "0/1")
+
+
+@pytest.mark.parametrize("engine", ENGINES)
+class TestCallableSet:
+    """r0 is called het; r1 (effect = REF) and r2 (effect != REF) are absent with a known REF."""
+
+    def _case(self, pgs30: pl.DataFrame) -> tuple[list[dict], pl.LazyFrame, pl.DataFrame]:
+        rows = _autosomal(pgs30, 4)
+        r1, r2 = rows[1], rows[2]
+        scoring = _scoring(rows, [None, r1["effect_allele"], r2["other_allele"], None])
+        return rows, scoring, _genotypes([_het(rows[0])])
+
+    def test_outside_the_set_is_missing(self, engine: str, tmp_path: Path, pgs30: pl.DataFrame) -> None:
+        rows, scoring, geno = self._case(pgs30)
+        w = [r["effect_weight"] for r in rows]
+        outside = _positions([rows[0], rows[3]])  # neither absent row is callable
+        strict = _score(engine, tmp_path, geno, scoring, reference_restoration=outside, scoring_contract=STRICT)
+        default = _score(engine, tmp_path, geno, scoring, reference_restoration=outside)
+        assert strict.score == pytest.approx(w[0])
+        assert (strict.variants_matched, strict.variants_callable_reference, strict.variants_assumed_hom_ref) == (1, 0, 0)
+        assert strict.variants_unscorable_absent == 3
+        assert strict.scoring_contract == "strict"
+        # The default still reads an absent row with its own REF as hom-ref.
+        assert default.score == pytest.approx(w[0] + 2 * w[1])
+        assert (default.variants_matched, default.variants_assumed_hom_ref, default.variants_callable_reference) == (3, 2, 0)
+        assert default.scoring_contract == "default"
+
+    def test_inside_the_set_is_callable_reference(self, engine: str, tmp_path: Path, pgs30: pl.DataFrame) -> None:
+        rows, scoring, geno = self._case(pgs30)
+        w = [r["effect_weight"] for r in rows]
+        inside = _positions(rows[:3])
+        strict = _score(engine, tmp_path, geno, scoring, reference_restoration=inside, scoring_contract=STRICT)
+        assert strict.score == pytest.approx(w[0] + 2 * w[1])
+        assert strict.variants_callable_reference == 2
+        assert strict.variants_assumed_hom_ref == 0
+        assert strict.variants_matched == 3
+        assert strict.variants_unscorable_absent == 1
+        assert strict.weight_mass_matched == pytest.approx(sum(abs(x) for x in w[:3]))
+        assert strict.weight_mass_coverage == pytest.approx(sum(abs(x) for x in w[:3]) / sum(abs(x) for x in w))
+
+    def test_a_parquet_path_is_a_callable_set(self, engine: str, tmp_path: Path, pgs30: pl.DataFrame) -> None:
+        rows, scoring, geno = self._case(pgs30)
+        path = tmp_path / "callable.parquet"
+        _positions(rows[1:2]).write_parquet(path)
+        strict = _score(engine, tmp_path, geno, scoring, reference_restoration=path, scoring_contract=STRICT)
+        assert strict.variants_callable_reference == 1
+        assert strict.score == pytest.approx(rows[0]["effect_weight"] + 2 * rows[1]["effect_weight"])
+
+    def test_allele_mismatch_inside_the_set_stays_missing(self, engine: str, tmp_path: Path, pgs30: pl.DataFrame) -> None:
+        rows, scoring, _ = self._case(pgs30)
+        r1 = rows[1]
+        # An indel record at r1's position: not r1's SNV, so r1 reads as absent.
+        geno = _genotypes([_het(rows[0]), (str(r1["chr_name"]), int(r1["chr_position"]), r1["effect_allele"] + "T", r1["effect_allele"], "0/1")])
+        inside = _positions(rows[:3])
+        strict = _score(engine, tmp_path, geno, scoring, reference_restoration=inside, scoring_contract=STRICT)
+        default = _score(engine, tmp_path, geno, scoring, reference_restoration=inside)
+        assert strict.variants_allele_mismatch == default.variants_allele_mismatch == 1
+        assert strict.variants_callable_reference == 1  # r2 only
+        assert strict.score == pytest.approx(rows[0]["effect_weight"])
+        assert default.score == pytest.approx(rows[0]["effect_weight"] + 2 * r1["effect_weight"])
+
+    def test_duckdb_chunks_carry_the_counter(
+        self, engine: str, tmp_path: Path, pgs30: pl.DataFrame, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        rows, scoring, geno = self._case(pgs30)
+        inside = _positions(rows[:3])
+        whole = _score(engine, tmp_path, geno, scoring, reference_restoration=inside, scoring_contract=STRICT)
+        monkeypatch.setenv("PRS_SCORING_JOIN_CHUNK_SIZE", "1")  # one scoring row per DuckDB join
+        chunked = _score("duckdb", tmp_path, geno, scoring, reference_restoration=inside, scoring_contract=STRICT)
+        for field in ("score", "variants_matched", "variants_callable_reference", "variants_unscorable_absent",
+                      "weight_mass_matched"):
+            assert getattr(chunked, field) == pytest.approx(getattr(whole, field)), field
+
+    def test_engines_agree(self, engine: str, tmp_path: Path, pgs30: pl.DataFrame) -> None:
+        rows, scoring, geno = self._case(pgs30)
+        inside = _positions(rows[:3])
+        other = "duckdb" if engine == "polars" else "polars"
+        a = _score(engine, tmp_path, geno, scoring, reference_restoration=inside, scoring_contract=STRICT)
+        b = _score(other, tmp_path, geno, scoring, reference_restoration=inside, scoring_contract=STRICT)
+        for field in ("score", "variants_matched", "variants_callable_reference", "variants_unscorable_absent",
+                      "variants_assumed_hom_ref", "weight_mass_matched", "weight_mass_coverage", "variants_hemizygous"):
+            assert getattr(a, field) == pytest.approx(getattr(b, field)), field
+
+
+@pytest.mark.parametrize("engine", ENGINES)
+def test_male_non_par_x_callable_reference_is_one_copy(engine: str, tmp_path: Path, pgs30: pl.DataFrame) -> None:
+    x_row = pgs30.filter(pl.col("chr_name") == "X").head(1).to_dicts()[0]
+    rows = [*_autosomal(pgs30, 1), x_row]
+    scoring = _scoring(rows, [None, x_row["effect_allele"]])
+    geno = _genotypes([_het(rows[0])])
+    kwargs = dict(reference_restoration=_positions([x_row]), sample_karyotype=Karyotype.XY)
+    strict = _score(engine, tmp_path, geno, scoring, scoring_contract=STRICT, **kwargs)
+    default = _score(engine, tmp_path, geno, scoring, **kwargs)
+    assert strict.score == pytest.approx(rows[0]["effect_weight"] + x_row["effect_weight"])
+    assert strict.score == pytest.approx(default.score)
+    assert (strict.variants_callable_reference, strict.variants_assumed_hom_ref) == (1, 0)
+    assert strict.variants_hemizygous == default.variants_hemizygous == 1
+
+
+@pytest.mark.parametrize("engine", ENGINES)
+def test_strict_without_a_set_is_present_only(engine: str, tmp_path: Path, pgs30: pl.DataFrame) -> None:
+    rows = _autosomal(pgs30, 5)
+    scoring = _scoring(rows, [None, rows[1]["effect_allele"], rows[2]["effect_allele"], None, rows[4]["other_allele"]])
+    r2, r3 = rows[2], rows[3]
+    geno = _genotypes([
+        _het(rows[0]),
+        (str(r2["chr_name"]), int(r2["chr_position"]), r2["effect_allele"] + "A", r2["effect_allele"], "1/1"),  # mismatch
+        (str(r3["chr_name"]), int(r3["chr_position"]), r3["other_allele"], r3["effect_allele"], "./."),  # no-call
+    ])
+    strict = _score(engine, tmp_path, geno, scoring, scoring_contract=STRICT)
+    present = _score(engine, tmp_path, geno, scoring, genotype_input_mode="plink_present_only")
+    assert strict.score == pytest.approx(present.score)
+    assert strict.variants_matched == present.variants_matched == 1
+    assert strict.variants_callable_reference == 0
+    assert strict.genotype_input_mode == "variant_only"
+
+
+@pytest.mark.parametrize("engine", ENGINES)
+def test_all_sites_input_keeps_its_mode(engine: str, tmp_path: Path, pgs30: pl.DataFrame) -> None:
+    rows = _autosomal(pgs30, 3)
+    scoring = _scoring(rows, [None, rows[1]["effect_allele"], None])
+    geno = _genotypes([_het(rows[0])])
+    kwargs = dict(genotype_input_mode="all_sites", reference_restoration=_positions(rows))
+    strict = _score(engine, tmp_path, geno, scoring, scoring_contract=STRICT, **kwargs)
+    default = _score(engine, tmp_path, geno, scoring, **kwargs)
+    assert strict.score == pytest.approx(default.score) == pytest.approx(rows[0]["effect_weight"])
+    assert strict.variants_matched == default.variants_matched == 1
+    assert strict.variants_callable_reference == 0
+
+
+class TestRefusals:
+    @pytest.mark.parametrize("engine", ENGINES)
+    @pytest.mark.parametrize(
+        "kwargs",
+        [
+            {"maf_fill": True},
+            {"reference_restoration": True},
+            {"reference_restoration": Chip.GSA_V3},
+        ],
+        ids=["maf_fill", "whole_genome", "chip"],
+    )
+    def test_engines_refuse(self, engine: str, kwargs: dict, tmp_path: Path, pgs30: pl.DataFrame) -> None:
+        rows = _autosomal(pgs30, 2)
+        scoring = _scoring(rows, [None, None], freqs=[0.3, 0.4])
+        geno = _genotypes([_het(rows[0])])
+        with pytest.raises(ValueError, match="strict"):
+            _score(engine, tmp_path, geno, scoring, scoring_contract=STRICT, **kwargs)
+
+    def test_batch_refuses_before_scoring(self, tmp_path: Path) -> None:
+        # Raised up front, not recorded as a per-score failure.
+        with pytest.raises(ValueError, match="strict"):
+            compute_prs_batch(
+                vcf_path=tmp_path / "none.parquet", pgs_ids=["PGS000030"],
+                reference_restoration=True, scoring_contract=STRICT,
+            )
+
+    def test_catalog_batch_refuses_before_scoring(self, tmp_path: Path) -> None:
+        catalog = PRSCatalog(cache_dir=resolve_cache_dir())
+        with pytest.raises(ValueError, match="strict"):
+            catalog.compute_prs_batch(
+                vcf_path=tmp_path / "none.parquet", pgs_ids=["PGS000030"],
+                reference_restoration=Chip.GSA_V3, scoring_contract=STRICT,
+            )
+
+    def test_catalog_refuses_a_required_precomputed_result(self, tmp_path: Path) -> None:
+        catalog = PRSCatalog(cache_dir=resolve_cache_dir())
+        with pytest.raises(ValueError, match="strict"):
+            catalog.compute_prs(
+                vcf_path=tmp_path / "none.parquet", pgs_id="PGS000030",
+                precomputed_policy="require", scoring_contract=STRICT,
+            )
+
+    @pytest.mark.parametrize(
+        ("flags", "message"),
+        [(["--reference-restoration", "wgs"], "callability"), (["--precomputed", "require"], "precomputed")],
+    )
+    def test_cli_refuses(self, flags: list[str], message: str, tmp_path: Path) -> None:
+        from typer.testing import CliRunner
+
+        from just_prs.cli import app
+
+        genotypes = tmp_path / "g.parquet"
+        _genotypes([("1", 1, "A", "G", "0/1")]).write_parquet(genotypes)
+        result = CliRunner().invoke(
+            app, ["compute", "--vcf", str(genotypes), "--pgs-id", "PGS000030", "--strict", *flags]
+        )
+        assert result.exit_code == 1
+        assert message in " ".join(result.output.split())
+
+    @pytest.mark.parametrize("kwargs", [{"ld_proxy": True, "maf_fill": False}, {"ld_proxy": False, "maf_fill": True}, {}])
+    def test_array_refuses_proxies_and_frequency_fill(self, kwargs: dict, tmp_path: Path) -> None:
+        with pytest.raises(ValueError, match="strict"):
+            compute_array_prs(
+                array_path=tmp_path / "missing.txt", scoring_file="PGS000030",
+                scoring_contract=STRICT, **kwargs,
+            )
+
+
+@pytest.mark.parametrize("engine", ENGINES)
+class TestPartialStatistics:
+    def _case(self, pgs30: pl.DataFrame) -> tuple[list[dict], pl.LazyFrame]:
+        rows = _autosomal(pgs30, 3)
+        return rows, _scoring(rows, [None, None, None], freqs=[0.3, 0.4, 0.2])
+
+    def test_partial_strict_score_has_no_theoretical_statistics(self, engine: str, tmp_path: Path, pgs30: pl.DataFrame) -> None:
+        rows, scoring = self._case(pgs30)
+        geno = _genotypes([_het(rows[0])])
+        strict = _score(engine, tmp_path, geno, scoring, scoring_contract=STRICT)
+        default = _score(engine, tmp_path, geno, scoring)
+        assert strict.weight_mass_coverage is not None and strict.weight_mass_coverage < 1
+        assert default.theoretical_mean is not None and default.percentile is not None
+        for field in ("theoretical_mean", "theoretical_std", "percentile", "percentile_method",
+                      "z_score", "reference_mean", "reference_std"):
+            assert getattr(strict, field) is None, field
+        assert strict.has_allele_frequencies is True
+
+    def test_full_strict_score_keeps_them(self, engine: str, tmp_path: Path, pgs30: pl.DataFrame) -> None:
+        rows, scoring = self._case(pgs30)
+        geno = _genotypes([_het(r) for r in rows])
+        strict = _score(engine, tmp_path, geno, scoring, scoring_contract=STRICT)
+        default = _score(engine, tmp_path, geno, scoring)
+        assert strict.weight_mass_coverage == pytest.approx(1.0)
+        assert strict.percentile is not None
+        assert (strict.theoretical_mean, strict.percentile) == (default.theoretical_mean, default.percentile)
+
+
+class TestCatalog:
+    def _genotypes(self) -> pl.DataFrame:
+        rows = _real_rows("PGS001108").head(40).to_dicts()
+        assert len(rows) == 40
+        return _genotypes([_het(r) for r in rows])
+
+    def test_strict_never_asks_for_a_precomputed_result(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        import just_prs.prs_catalog as prs_catalog
+
+        def refuse(**_: object) -> None:
+            raise AssertionError("strict must not consult a precomputed public result")
+
+        monkeypatch.setattr(prs_catalog, "resolve_official_prs", refuse)
+        monkeypatch.setattr(prs_catalog, "lookup_precomputed_prs", refuse)
+        catalog = PRSCatalog(cache_dir=resolve_cache_dir())
+        geno = self._genotypes().lazy()
+        single = catalog.compute_prs(
+            vcf_path="", pgs_id="PGS001108", genotypes_lf=geno, genotype_input_mode="variant_only",
+            scoring_contract=STRICT,
+        )
+        batch = catalog.compute_prs_batch(
+            vcf_path="", pgs_ids=["PGS001108"], genotypes_lf=geno, genotype_input_mode="variant_only",
+            scoring_contract=STRICT,
+        )
+        assert batch.n_failed == 0
+        assert single.computation_source == "computed"
+        for result in (single, batch.results[0]):
+            assert result.scoring_contract == "strict"
+            assert result.variants_matched == result.variants_observed == 40
+
+    def test_partial_strict_score_gets_no_reference_percentile(self) -> None:
+        catalog = PRSCatalog(cache_dir=resolve_cache_dir())
+        geno = self._genotypes().lazy()
+        kwargs = dict(vcf_path="", pgs_id="PGS001108", genotypes_lf=geno,
+                      genotype_input_mode="variant_only", precomputed_policy="off")
+        strict = catalog.compute_prs(scoring_contract=STRICT, **kwargs)
+        default = catalog.compute_prs(**kwargs)
+        best = catalog.best_performance().collect()
+        enriched_default = enrich_prs_result(default, catalog, best)
+        enriched_strict = enrich_prs_result(strict, catalog, best)
+        assert strict.weight_mass_coverage is not None and strict.weight_mass_coverage < 1
+        # The same partial sum gets a reference-panel percentile under the default...
+        assert enriched_default.percentile is not None
+        # ...and none under strict, nor any per-population one.
+        assert enriched_strict.percentile is None
+        assert enriched_strict.z_score is None
+        assert enriched_strict.all_population_percentiles == ""
+
+
+def _anton_parquet() -> Path:
+    from just_prs.normalize import VcfFilterConfig, normalize_vcf
+
+    test_dir = resolve_cache_dir() / "test-data"
+    vcf = test_dir / "antonkulaga.vcf"
+    if not vcf.exists():
+        pytest.skip(f"anton VCF not cached at {vcf}")
+    out = test_dir / "antonkulaga_pass_normalized.parquet"
+    if not out.exists() or out.stat().st_mtime < vcf.stat().st_mtime:
+        normalize_vcf(vcf, out, config=VcfFilterConfig(pass_filters=["PASS", "."]))
+    return out
+
+
+@pytest.mark.parametrize("pgs_id", ["PGS000030", "PGS001108"])
+def test_default_contract_is_unchanged_on_a_real_genome(pgs_id: str) -> None:
+    """Every PRSResult field but the two new ones: omitted == explicit DEFAULT, both engines."""
+    parquet = _anton_parquet()
+    new_fields = {"scoring_contract", "variants_callable_reference"}
+    common = dict(vcf_path="", scoring_file=pgs_id, pgs_id=pgs_id)
+    pairs = [
+        (compute_prs(genotypes_lf=pl.scan_parquet(parquet), **common),
+         compute_prs(genotypes_lf=pl.scan_parquet(parquet), scoring_contract=ScoringContract.DEFAULT, **common)),
+        (compute_prs_duckdb(genotypes_parquet=parquet, **common),
+         compute_prs_duckdb(genotypes_parquet=parquet, scoring_contract=ScoringContract.DEFAULT, **common)),
+    ]
+    for omitted, explicit in pairs:
+        a, b = omitted.model_dump(exclude=new_fields), explicit.model_dump(exclude=new_fields)
+        assert a.keys() == b.keys()
+        for key, value in a.items():
+            if isinstance(value, float):
+                # DuckDB's parallel SUM can differ in the last digit between two runs.
+                assert b[key] == pytest.approx(value, rel=1e-12, abs=0.0), key
+            else:
+                assert b[key] == value, key
+        assert (omitted.scoring_contract, omitted.variants_callable_reference) == ("default", 0)
+        assert explicit.variants_assumed_hom_ref == omitted.variants_assumed_hom_ref

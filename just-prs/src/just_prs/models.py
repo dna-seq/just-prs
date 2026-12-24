@@ -252,11 +252,11 @@ class PRSResult(BaseModel):
     )
     variants_assumed_hom_ref: int = Field(
         default=0,
-        description="Absent loci treated as homozygous-reference under variant-only VCF semantics",
+        description="Absent loci treated as homozygous-reference under variant-only VCF semantics (always 0 under the strict contract; see variants_callable_reference)",
     )
     variants_unscorable_absent: int = Field(
         default=0,
-        description="Absent loci that could not be scored because the reference allele was unknown",
+        description="Absent loci that could not be scored because the reference allele was unknown (strict contract: every absent locus not given a callable reference)",
     )
     variants_no_call: int = Field(
         default=0,
@@ -275,13 +275,22 @@ class PRSResult(BaseModel):
         default=0,
         description="Absent loci filled with population MAF dosage (2 * allelefrequency_effect) instead of being unscorable",
     )
+    variants_callable_reference: int = Field(
+        default=0,
+        description=(
+            "Strict scoring contract only: absent loci given a hom-ref dose because their "
+            "position is in the caller-supplied callable set, their reference allele is "
+            "known and the position holds no incompatible record. Always 0 under the "
+            "default contract, whose absent hom-ref loci are variants_assumed_hom_ref"
+        ),
+    )
     variants_ref_resolved_panel: int = Field(
         default=0,
-        description="Absent loci whose missing reference allele was resolved from the reference panel .pvar (subset of variants_assumed_hom_ref)",
+        description="Absent loci whose missing reference allele was resolved from the reference panel .pvar (subset of variants_assumed_hom_ref; strict: of variants_callable_reference)",
     )
     variants_ref_resolved_fasta: int = Field(
         default=0,
-        description="Absent loci whose missing reference allele was resolved from the reference FASTA faidx (subset of variants_assumed_hom_ref)",
+        description="Absent loci whose missing reference allele was resolved from the reference FASTA faidx (subset of variants_assumed_hom_ref; strict: of variants_callable_reference)",
     )
     variants_strand_flipped: int = Field(
         default=0,
@@ -305,6 +314,14 @@ class PRSResult(BaseModel):
     genotype_input_mode: str = Field(
         default="plink_present_only",
         description="How absent genotype loci were interpreted during scoring",
+    )
+    scoring_contract: str = Field(
+        default="default",
+        description=(
+            "ScoringContract the engine followed: 'default' (documented engine behaviour) or "
+            "'strict' (just-dna-format's module contract: absent is missing unless proven "
+            "callable; no frequency fill)"
+        ),
     )
     detected_genome_build: str | None = Field(
         default=None,

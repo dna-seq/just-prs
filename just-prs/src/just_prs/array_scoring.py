@@ -17,7 +17,14 @@ from just_prs.chip_coverage import CHIPS_BY_ID, Chip, chip_manifest_dir, chip_ty
 from just_prs.ld_proxy import apply_ld_proxies, ld_proxy_table_path
 from just_prs.liftover import lift_frame
 from just_prs.models import ArrayPRSResult, classify_coverage_tier
-from just_prs.prs import RestorationScope, compute_prs, compute_prs_duckdb, PRSEngine
+from just_prs.prs import (
+    PRSEngine,
+    RestorationScope,
+    ScoringContract,
+    check_scoring_contract,
+    compute_prs,
+    compute_prs_duckdb,
+)
 from just_prs.scoring import resolve_cache_dir
 from just_prs.strand import StrandFlips
 
@@ -216,6 +223,7 @@ def compute_array_prs(
     engine: str | PRSEngine = PRSEngine.DUCKDB,
     normalized_path: Path | None = None,
     strand_flips: StrandFlips | None = None,
+    scoring_contract: ScoringContract | str = ScoringContract.DEFAULT,
 ) -> ArrayPRSResult:
     """Compute a PRS from a consumer genotyping array file.
 
@@ -239,6 +247,9 @@ def compute_array_prs(
         chip: Chip identifier (e.g. ``"gsa_v3"``). Auto-detected if None.
         ld_proxy: Whether to apply LD-proxy substitution.
         maf_fill: Whether to fill remaining gaps with population MAF.
+        scoring_contract: ``ScoringContract.STRICT`` scores the array's own calls only:
+            ``ld_proxy`` and ``maf_fill`` must both be False (else ``ValueError``) and no
+            chip restoration is applied (AGENTS.md, "Strict scoring contract").
         min_proxy_r2: Minimum r² for LD-proxy acceptance.
         panel: Reference panel for LD tables (default ``"1000g"``).
         array_format: ``"23andme"`` or ``"ancestrydna"``; auto-detected if None.
@@ -250,6 +261,11 @@ def compute_array_prs(
     Returns:
         ArrayPRSResult with coverage tiers, proxy stats, and the computed score.
     """
+    # Strict: an array's own calls only. LD proxies and frequency fill are refused
+    # (pass both False), and no chip restoration is applied below.
+    strict = check_scoring_contract(
+        scoring_contract, maf_fill=maf_fill, ld_proxy=ld_proxy
+    ) is ScoringContract.STRICT
     resolved_cache = cache_dir or resolve_cache_dir()
     source_build = genome_build
     effective_build = target_build or source_build
@@ -345,7 +361,11 @@ def compute_array_prs(
         # it ahead of the 2·MAF fill. When lifting, the scope is the chip's typed
         # positions lifted into the target build (so lift-dropped loci are excluded)
         # and the universe is the target build's.
-        if lifting:
+        if strict:
+            # A chip's typed positions (lifted or not) are a declaration, not evidence
+            # that this sample's call was made; an array reports its hom-ref calls itself.
+            reference_restoration, reference_universe_path = False, None
+        elif lifting:
             reference_restoration, reference_universe_path = _lifted_chip_restoration(
                 resolved_chip, source_build, effective_build, resolved_cache
             )
@@ -373,6 +393,7 @@ def compute_array_prs(
                 reference_restoration=reference_restoration,
                 reference_universe_path=reference_universe_path,
                 strand_flips=strand_flips,
+                scoring_contract=scoring_contract,
             )
         else:
             base_result = compute_prs(
@@ -387,6 +408,7 @@ def compute_array_prs(
                 reference_restoration=reference_restoration,
                 reference_universe_path=reference_universe_path,
                 strand_flips=strand_flips,
+                scoring_contract=scoring_contract,
             )
 
         typed = base_result.variants_matched - base_result.variants_maf_filled - n_proxied

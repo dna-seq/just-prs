@@ -29,6 +29,17 @@ class GenotypeInputMode(str, enum.Enum):
     ALL_SITES = "all_sites"
     PLINK_PRESENT_ONLY = "plink_present_only"
 
+
+class ScoringContract(enum.StrEnum):
+    """Which scoring contract an engine follows (see AGENTS.md, "Strict scoring contract").
+
+    ``DEFAULT`` is the engines' documented behaviour. ``STRICT`` is just-dna-format's
+    module contract: a missing genotype stays missing unless the caller proves the
+    position callable, and nothing is filled from a frequency.
+    """
+    DEFAULT = "default"
+    STRICT = "strict"
+
 from just_prs.chip_coverage import Chip, chip_typed_positions
 from just_prs.karyotype import (
     Karyotype,
@@ -872,6 +883,108 @@ def _select_chrom_pos(lf: pl.LazyFrame) -> pl.LazyFrame:
     ).unique()
 
 
+# A strict score keeps its theoretical statistics only at full weight-mass coverage.
+# The matched and total masses are two float sums over the same rows (DuckDB's
+# parallel SUM can differ from polars' in the last digit), so "full" tolerates that.
+_FULL_COVERAGE_TOLERANCE = 1e-9
+
+
+def check_scoring_contract(
+    scoring_contract: ScoringContract | str,
+    *,
+    maf_fill: bool = False,
+    reference_restoration: RestorationScope | None = False,
+    ld_proxy: bool = False,
+) -> ScoringContract:
+    """Validate the arguments a scoring call combines with its contract.
+
+    Under ``STRICT`` nothing may stand in for a genotype the sample did not report:
+    no frequency fill, no LD proxy, and callability only from a caller-supplied
+    position set (a ``Path`` or ``pl.DataFrame``). A whole-genome (``True``) or chip
+    declaration raises: it says where a caller *could* have called, not that this
+    sample's call at the position was made. Entry points call this first, so a batch
+    refuses before it fetches or scores anything.
+    """
+    try:
+        contract = ScoringContract(scoring_contract)
+    except ValueError as exc:
+        valid = ", ".join(c.value for c in ScoringContract)
+        raise ValueError(f"Unknown scoring_contract {scoring_contract!r}; expected one of: {valid}") from exc
+    if contract is ScoringContract.DEFAULT:
+        return contract
+    if maf_fill:
+        raise ValueError(
+            "The strict scoring contract never fills a missing genotype from a training "
+            "frequency: pass maf_fill=False."
+        )
+    if ld_proxy:
+        raise ValueError(
+            "The strict scoring contract scores reported genotypes only, never an LD proxy: "
+            "pass ld_proxy=False."
+        )
+    # Chip is a StrEnum: test it before any str/Path check.
+    if isinstance(reference_restoration, Chip):
+        raise ValueError(
+            f"The strict scoring contract does not take a chip ({reference_restoration}) as "
+            "evidence of callability: a chip manifest lists the positions an array types, not "
+            "a call this sample made. Pass a (chrom, pos) set of positions proven callable "
+            "(a Path or pl.DataFrame), or False."
+        )
+    if reference_restoration is True:
+        raise ValueError(
+            "The strict scoring contract does not read reference_restoration=True (the whole "
+            "genome) as evidence of callability: a variant-only file does not say which absent "
+            "positions were callable. Pass a (chrom, pos) set of positions proven callable "
+            "(a Path or pl.DataFrame), or False."
+        )
+    return contract
+
+
+def strict_coverage_is_full(weight_mass_coverage: float | None) -> bool:
+    """Whether a strict score covers its whole weight mass (``None``: no mass, not full)."""
+    return weight_mass_coverage is not None and weight_mass_coverage >= 1.0 - _FULL_COVERAGE_TOLERANCE
+
+
+def _callable_positions(reference_restoration: RestorationScope | None) -> pl.LazyFrame | None:
+    """The strict contract's callable set: unique ``(chrom, pos)``, or None without one.
+
+    Only a caller-supplied set counts (``check_scoring_contract`` has refused ``True``
+    and a ``Chip``).
+    """
+    if reference_restoration is None or reference_restoration is False:
+        return None
+    if isinstance(reference_restoration, pl.DataFrame):
+        return reference_restoration.lazy().pipe(_select_chrom_pos)
+    if isinstance(reference_restoration, (str, Path)) and not isinstance(reference_restoration, Chip):
+        return pl.scan_parquet(reference_restoration).pipe(_select_chrom_pos)
+    raise ValueError(f"Unsupported callable set for the strict contract: {reference_restoration!r}")
+
+
+def _add_callable_flag(scoring_norm: pl.LazyFrame, positions: pl.LazyFrame | None) -> pl.LazyFrame:
+    """``_in_callable`` per scoring row: its ``(chrom, pos)`` is in the callable set.
+
+    The set is first reduced to the scoring positions (a semi-join), so the lookup
+    joined back holds at most one row per scoring position, as in
+    ``_apply_reference_resolution``.
+    """
+    if positions is None:
+        return scoring_norm.with_columns(pl.lit(False).alias("_in_callable"))
+    scoring_positions = scoring_norm.select(
+        pl.col("chr_name_norm").alias("chrom"), pl.col("chr_pos_norm").alias("pos")
+    ).unique()
+    in_set = (
+        positions.join(scoring_positions, on=["chrom", "pos"], how="semi")
+        .with_columns(pl.lit(True).alias("_in_callable"))
+        .collect()
+    )
+    return scoring_norm.join(
+        in_set.lazy(),
+        left_on=["chr_name_norm", "chr_pos_norm"],
+        right_on=["chrom", "pos"],
+        how="left",
+    ).with_columns(pl.col("_in_callable").fill_null(False))
+
+
 def _resolve_reference_universe(
     *,
     reference_universe: ReferenceUniverse | None,
@@ -1027,6 +1140,7 @@ def compute_prs(
     sample_karyotype: Karyotype | KaryotypeCall | str | None = None,
     x_coding: XChromosomeCoding | str = XChromosomeCoding.COPIES,
     strand_flips: StrandFlips | None = None,
+    scoring_contract: ScoringContract | str = ScoringContract.DEFAULT,
 ) -> PRSResult:
     """Compute a polygenic risk score for a single VCF against a scoring file.
 
@@ -1067,11 +1181,21 @@ def compute_prs(
             LazyFrame or parquet path of ``strand_flips[_<build>].parquet``). Rows of
             this ``pgs_id`` listed there are complemented before restoration and
             matching. ``None`` (default) flips nothing; nothing is fetched here.
+        scoring_contract: ``default`` (the behaviour above) or ``strict``
+            (AGENTS.md, "Strict scoring contract"): in variant-only mode an absent
+            row is hom-ref only inside the caller-supplied callable set passed as
+            ``reference_restoration`` (a ``Path`` or ``pl.DataFrame``), with a known
+            REF and no incompatible record; counted in ``variants_callable_reference``.
+            ``maf_fill=True``, ``reference_restoration=True`` or a ``Chip`` raise.
 
     Returns:
         PRSResult with computed score, match statistics, and optionally
         theoretical distribution stats and percentile.
     """
+    contract = check_scoring_contract(
+        scoring_contract, maf_fill=maf_fill, reference_restoration=reference_restoration
+    )
+    strict = contract is ScoringContract.STRICT
     _assert_sample_build_matches(sample_build, genome_build, pgs_id)
     with start_action(
         action_type="prs:compute",
@@ -1114,6 +1238,8 @@ def compute_prs(
             genome_build=genome_build,
         )
         scoring_norm = _add_ploidy_columns(scoring_norm, karyotype, genome_build, x_coding)
+        if strict:
+            scoring_norm = _add_callable_flag(scoring_norm, _callable_positions(reference_restoration))
 
         joined = _match_genotypes_polars(scoring_norm, genotypes_lf, resolved_mode)
         joined = joined.with_columns(
@@ -1140,7 +1266,31 @@ def compute_prs(
             scoring_norm.select(variant_mass_expr.sum().alias("m")).collect().item() or 0.0
         )
 
-        if resolved_mode == GenotypeInputMode.VARIANT_ONLY:
+        if resolved_mode == GenotypeInputMode.VARIANT_ONLY and strict:
+            # Strict: an absent row is hom-ref only inside the callable set, with a
+            # known REF and no incompatible record at its position; else missing.
+            ref_known = pl.col("reference_allele").is_not_null() & (pl.col("reference_allele").str.len_chars() > 0)
+            callable_reference = (
+                pl.col("is_present").not_()
+                & pl.col("is_allele_mismatch").not_()
+                & pl.col("_in_callable")
+                & ref_known
+            )
+            dosage_chain = (
+                pl.when(pl.col("is_present") & pl.col("is_no_call").not_())
+                .then(pl.col("dosage"))
+                .when(callable_reference & (pl.col("effect_allele") == pl.col("reference_allele")))
+                .then(pl.col("_ploidy").cast(pl.Int64))
+                .when(callable_reference)
+                .then(pl.lit(0))
+                .otherwise(pl.lit(None, dtype=pl.Float64))
+            )
+            joined = joined.with_columns(
+                (dosage_chain * pl.col("_dose_scale")).alias("resolved_dosage"),
+                pl.lit(False).alias("is_maf_filled"),
+                callable_reference.alias("is_callable_reference"),
+            )
+        elif resolved_mode == GenotypeInputMode.VARIANT_ONLY:
             ref_known = pl.col("reference_allele").is_not_null() & (pl.col("reference_allele").str.len_chars() > 0)
             absent = pl.col("is_present").not_()
 
@@ -1195,11 +1345,27 @@ def compute_prs(
 
         absent_expr = pl.col("is_present").not_() & pl.lit(resolved_mode == GenotypeInputMode.VARIANT_ONLY)
         ref_known_expr = pl.col("reference_allele").is_not_null() & (pl.col("reference_allele").str.len_chars() > 0)
+        if strict:
+            if "is_callable_reference" not in joined.collect_schema().names():
+                joined = joined.with_columns(pl.lit(False).alias("is_callable_reference"))
+            callable_expr = pl.col("is_callable_reference")
+            # Under strict no absent row is assumed hom-ref; every absent row without
+            # a callable reference is unscorable, and the REF-tier counts cover only
+            # rows actually given a callable reference.
+            assumed_expr = pl.lit(False)
+            unscorable_expr = absent_expr & callable_expr.not_()
+            resolved_tier_expr = callable_expr
+        else:
+            callable_expr = pl.lit(False)
+            assumed_expr = absent_expr & ref_known_expr
+            unscorable_expr = absent_expr & ref_known_expr.not_() & pl.col("is_maf_filled").not_()
+            resolved_tier_expr = absent_expr
         agg = joined.select(
             pl.col("is_present").cast(pl.Int64).sum().alias("variants_observed"),
             (pl.col("is_present") & pl.col("is_no_call").not_()).cast(pl.Int64).sum().alias("observed_called"),
-            (absent_expr & ref_known_expr).cast(pl.Int64).sum().alias("variants_assumed_hom_ref"),
-            (absent_expr & ref_known_expr.not_() & pl.col("is_maf_filled").not_()).cast(pl.Int64).sum().alias("variants_unscorable_absent"),
+            assumed_expr.cast(pl.Int64).sum().alias("variants_assumed_hom_ref"),
+            unscorable_expr.cast(pl.Int64).sum().alias("variants_unscorable_absent"),
+            callable_expr.cast(pl.Int64).sum().alias("variants_callable_reference"),
             (pl.col("is_present") & pl.col("is_no_call")).cast(pl.Int64).sum().alias("variants_no_call"),
             pl.col("is_allele_mismatch").cast(pl.Int64).sum().alias("variants_allele_mismatch"),
             (pl.col("is_present") & pl.col("is_ploidy_conflict")).cast(pl.Int64).sum().alias("variants_ploidy_conflict"),
@@ -1207,8 +1373,8 @@ def compute_prs(
             (pl.col("resolved_dosage").is_not_null() & (pl.col("_ploidy") != 2) & (pl.col("_dose_scale") == 1))
             .cast(pl.Int64).sum().alias("variants_counted_once"),
             pl.col("is_maf_filled").cast(pl.Int64).sum().alias("variants_maf_filled"),
-            (absent_expr & (pl.col("ref_resolved_source") == "panel")).cast(pl.Int64).sum().alias("variants_ref_resolved_panel"),
-            (absent_expr & (pl.col("ref_resolved_source") == "fasta")).cast(pl.Int64).sum().alias("variants_ref_resolved_fasta"),
+            (resolved_tier_expr & (pl.col("ref_resolved_source") == "panel")).cast(pl.Int64).sum().alias("variants_ref_resolved_panel"),
+            (resolved_tier_expr & (pl.col("ref_resolved_source") == "fasta")).cast(pl.Int64).sum().alias("variants_ref_resolved_fasta"),
             pl.col("weighted_dosage").sum().alias("prs_score"),
             (
                 # A frequency-filled locus has an expected dose, not a genotype:
@@ -1230,7 +1396,13 @@ def compute_prs(
         variants_maf_filled = int(agg["variants_maf_filled"][0] or 0)
         variants_ref_resolved_panel = int(agg["variants_ref_resolved_panel"][0] or 0)
         variants_ref_resolved_fasta = int(agg["variants_ref_resolved_fasta"][0] or 0)
-        variants_matched = int(agg["observed_called"][0] or 0) + variants_assumed_hom_ref + variants_maf_filled
+        variants_callable_reference = int(agg["variants_callable_reference"][0] or 0)
+        variants_matched = (
+            int(agg["observed_called"][0] or 0)
+            + variants_assumed_hom_ref
+            + variants_maf_filled
+            + variants_callable_reference
+        )
 
         if variants_matched == 0:
             prs_score = 0.0
@@ -1254,7 +1426,17 @@ def compute_prs(
         reference_std: float | None = None
 
         stats = _compute_theoretical_stats(scoring_norm, schema_names)
-        if stats is not None:
+        # Until A4 sums the statistics over matched terms only, a partial strict sum
+        # carries no full-score statistic.
+        withhold_stats = strict and not strict_coverage_is_full(weight_mass_coverage)
+        if stats is not None and withhold_stats:
+            has_freqs = True
+            log_message(
+                message_type="prs:strict_partial_statistics_withheld",
+                pgs_id=pgs_id,
+                weight_mass_coverage=weight_mass_coverage,
+            )
+        elif stats is not None:
             mean, std, n_with_freq = stats
             has_freqs = True
             theoretical_mean = mean
@@ -1291,6 +1473,7 @@ def compute_prs(
             variants_allele_mismatch=variants_allele_mismatch,
             variants_ploidy_conflict=variants_ploidy_conflict,
             variants_maf_filled=variants_maf_filled,
+            variants_callable_reference=variants_callable_reference,
             variants_ref_resolved_panel=variants_ref_resolved_panel,
             variants_ref_resolved_fasta=variants_ref_resolved_fasta,
             variants_strand_flipped=variants_strand_flipped,
@@ -1298,6 +1481,7 @@ def compute_prs(
             weight_mass_total=weight_mass_total,
             weight_mass_coverage=weight_mass_coverage,
             genotype_input_mode=resolved_mode.value,
+            scoring_contract=contract.value,
             detected_genome_build=detected_build,
             build_mismatch=build_mismatch,
             trait_reported=trait_reported,
@@ -1433,6 +1617,21 @@ CASE
     ELSE NULL
 END"""
 
+# Strict contract: an absent row is a callable reference only inside the caller's
+# callable set (``_in_callable``), with a known REF and no incompatible record.
+_DUCKDB_STRICT_CALLABLE_REFERENCE_SQL = f"""\
+(s.GT IS NULL AND NOT s.allele_mismatch AND s._in_callable AND {_DUCKDB_REFERENCE_KNOWN_SQL})"""
+
+_DUCKDB_RESOLVED_DOSAGE_VARIANT_ONLY_STRICT = f"""\
+CASE
+    WHEN s.GT IS NOT NULL AND NOT ({_DUCKDB_NO_CALL_SQL}) THEN ({_DUCKDB_DOSAGE_SQL})
+    WHEN {_DUCKDB_STRICT_CALLABLE_REFERENCE_SQL} AND s.effect_allele = s.reference_allele THEN s._ploidy
+    WHEN {_DUCKDB_STRICT_CALLABLE_REFERENCE_SQL} THEN 0
+    ELSE NULL
+END"""
+
+_DUCKDB_CALLABLE_SCOPE = "callable_scope"
+
 _DUCKDB_MAF_AVAILABLE_SQL = """\
 (s.allelefrequency_effect IS NOT NULL AND s.allelefrequency_effect > 0.0 AND s.allelefrequency_effect < 1.0)"""
 
@@ -1502,6 +1701,7 @@ class _DuckDbScoreAgg:
     variants_ploidy_conflict: int = 0
     variants_hemizygous: int = 0
     variants_counted_once: int = 0
+    variants_callable_reference: int = 0
 
     def add(self, other: _DuckDbScoreAgg) -> None:
         self.prs_score += other.prs_score
@@ -1518,6 +1718,7 @@ class _DuckDbScoreAgg:
         self.variants_ploidy_conflict += other.variants_ploidy_conflict
         self.variants_hemizygous += other.variants_hemizygous
         self.variants_counted_once += other.variants_counted_once
+        self.variants_callable_reference += other.variants_callable_reference
 
 
 def _scoring_weight_mass_total(scoring_norm: pl.LazyFrame, *, dosage_weight: bool) -> float:
@@ -1601,20 +1802,38 @@ def _duckdb_universe_sql(
     )
 
 
+def _duckdb_callable_sql(conn: duckdb.DuckDBPyConnection, positions: pl.LazyFrame | None) -> str:
+    """The strict contract's per-row ``_in_callable`` test over alias ``sc``.
+
+    Registers the callable set once per connection as ``callable_scope`` (the caller
+    unregisters it: a prepared ``genotype_tables`` connection outlives the call).
+    No set is ``FALSE``: strict then scores present calls only.
+    """
+    if positions is None:
+        return "FALSE"
+    conn.register(_DUCKDB_CALLABLE_SCOPE, positions.collect().to_arrow())
+    return (
+        f"EXISTS (SELECT 1 FROM {_DUCKDB_CALLABLE_SCOPE} cs"
+        " WHERE cs.chrom = sc.chr_name_norm AND cs.pos = sc.chr_pos_norm)"
+    )
+
+
 def _duckdb_scoring_relation(
-    conn: duckdb.DuckDBPyConnection, *, universe_sql: str | None
+    conn: duckdb.DuckDBPyConnection, *, universe_sql: str | None, callable_sql: str | None = None
 ) -> None:
     """Expose the registered ``scoring`` rows as ``scoring_resolved``.
 
     With restoration on, a null/empty ``reference_allele`` is filled by a SQL LEFT
     JOIN against the universe relation, and ``ref_resolved_source`` records which
     tier supplied it. With restoration off the column is a typed null so the
-    scoring SQL can reference it unconditionally.
+    scoring SQL can reference it unconditionally. ``callable_sql`` (strict contract
+    only, see :func:`_duckdb_callable_sql`) adds the per-row ``_in_callable`` flag.
     """
+    callable_column = "" if callable_sql is None else f", ({callable_sql}) AS _in_callable"
     if universe_sql is None:
         conn.execute(
             f"CREATE OR REPLACE TEMP VIEW {_DUCKDB_SCORING_RELATION} AS "
-            "SELECT *, CAST(NULL AS VARCHAR) AS ref_resolved_source FROM scoring"
+            f"SELECT sc.*, CAST(NULL AS VARCHAR) AS ref_resolved_source{callable_column} FROM scoring sc"
         )
         return
     conn.execute(f"""
@@ -1623,7 +1842,7 @@ def _duckdb_scoring_relation(
             sc.* EXCLUDE (reference_allele),
             COALESCE(NULLIF(sc.reference_allele, ''), u._u_ref) AS reference_allele,
             CASE WHEN NULLIF(sc.reference_allele, '') IS NULL THEN u._u_src END
-                AS ref_resolved_source
+                AS ref_resolved_source{callable_column}
         FROM scoring sc
         LEFT JOIN ({universe_sql}) u
           ON u._u_chrom = sc.chr_name_norm AND u._u_pos = sc.chr_pos_norm
@@ -1663,7 +1882,8 @@ def _duckdb_score_registered(
             COALESCE(SUM(CASE WHEN s.GT IS NOT NULL AND s.ploidy_conflict THEN 1 ELSE 0 END), 0) AS variants_ploidy_conflict,
             COALESCE(SUM(CASE WHEN resolved_dosage IS NOT NULL AND s._ploidy <> 2 THEN 1 ELSE 0 END), 0) AS variants_hemizygous,
             COALESCE(SUM(CASE WHEN resolved_dosage IS NOT NULL AND s._ploidy <> 2 AND s._dose_scale = 1 THEN 1 ELSE 0 END), 0)
-                AS variants_counted_once
+                AS variants_counted_once,
+            COALESCE(SUM(variants_callable_reference), 0) AS variants_callable_reference
         FROM resolved s
     """).fetchone()
     assert row is not None
@@ -1682,6 +1902,7 @@ def _duckdb_score_registered(
         variants_ploidy_conflict=int(row[11]),
         variants_hemizygous=int(row[12]),
         variants_counted_once=int(row[13]),
+        variants_callable_reference=int(row[14]),
     )
 
 
@@ -1706,6 +1927,7 @@ def compute_prs_duckdb(
     sample_karyotype: Karyotype | KaryotypeCall | str | None = None,
     x_coding: XChromosomeCoding | str = XChromosomeCoding.COPIES,
     strand_flips: StrandFlips | None = None,
+    scoring_contract: ScoringContract | str = ScoringContract.DEFAULT,
 ) -> PRSResult:
     """Compute a polygenic risk score using DuckDB for the join and aggregation.
 
@@ -1749,11 +1971,16 @@ def compute_prs_duckdb(
             parquet) when ``None``.
         x_coding: As in :func:`compute_prs`.
         strand_flips: As in :func:`compute_prs`.
+        scoring_contract: As in :func:`compute_prs`.
 
     Returns:
         PRSResult with computed score, match statistics, and optionally
         theoretical distribution stats and percentile.
     """
+    contract = check_scoring_contract(
+        scoring_contract, maf_fill=maf_fill, reference_restoration=reference_restoration
+    )
+    strict = contract is ScoringContract.STRICT
     _assert_sample_build_matches(sample_build, genome_build, pgs_id)
     with start_action(
         action_type="prs:compute_duckdb",
@@ -1856,6 +2083,7 @@ def compute_prs_duckdb(
                 assert geno_mode_lf is not None
                 conn.register("genotypes_tbl", geno_mode_lf.collect().to_arrow())
                 geno_from = "genotypes_tbl"
+        registered_callable = False
         try:
 
             has_maf_col_ddb = "allelefrequency_effect" in schema_names
@@ -1864,8 +2092,28 @@ def compute_prs_duckdb(
             universe_sql = (
                 _duckdb_universe_sql(conn, ref_universe) if ref_universe is not None else None
             )
+            callable_sql = (
+                _duckdb_callable_sql(conn, _callable_positions(reference_restoration)) if strict else None
+            )
+            registered_callable = callable_sql not in (None, "FALSE")
 
-            if resolved_mode == GenotypeInputMode.VARIANT_ONLY:
+            if resolved_mode == GenotypeInputMode.VARIANT_ONLY and strict:
+                join_sql = _duckdb_matched_sql(geno_from, keep_absent=True)
+                resolved_dosage_sql = _DUCKDB_RESOLVED_DOSAGE_VARIANT_ONLY_STRICT
+                callable_reference = _DUCKDB_STRICT_CALLABLE_REFERENCE_SQL
+                counter_sql = f"""
+                    (CASE WHEN s.GT IS NOT NULL THEN 1 ELSE 0 END) AS variants_observed,
+                    (CASE WHEN s.GT IS NOT NULL AND NOT ({_DUCKDB_NO_CALL_SQL}) THEN 1 ELSE 0 END) AS observed_called,
+                    0 AS variants_assumed_hom_ref,
+                    (CASE WHEN s.GT IS NULL AND NOT {callable_reference} THEN 1 ELSE 0 END) AS variants_unscorable_absent,
+                    (CASE WHEN s.GT IS NOT NULL AND {_DUCKDB_NO_CALL_SQL} THEN 1 ELSE 0 END) AS variants_no_call,
+                    (CASE WHEN s.allele_mismatch THEN 1 ELSE 0 END) AS variants_allele_mismatch,
+                    0 AS variants_maf_filled,
+                    (CASE WHEN {callable_reference} AND s.ref_resolved_source = 'panel' THEN 1 ELSE 0 END) AS variants_ref_resolved_panel,
+                    (CASE WHEN {callable_reference} AND s.ref_resolved_source = 'fasta' THEN 1 ELSE 0 END) AS variants_ref_resolved_fasta,
+                    (CASE WHEN {callable_reference} THEN 1 ELSE 0 END) AS variants_callable_reference
+                """
+            elif resolved_mode == GenotypeInputMode.VARIANT_ONLY:
                 join_sql = _duckdb_matched_sql(geno_from, keep_absent=True)
                 if do_maf_fill_ddb:
                     resolved_dosage_sql = _DUCKDB_RESOLVED_DOSAGE_VARIANT_ONLY_MAF
@@ -1878,7 +2126,8 @@ def compute_prs_duckdb(
                         (CASE WHEN s.allele_mismatch THEN 1 ELSE 0 END) AS variants_allele_mismatch,
                         (CASE WHEN s.GT IS NULL AND NOT ({_DUCKDB_REFERENCE_KNOWN_SQL}) AND {_DUCKDB_MAF_AVAILABLE_SQL} THEN 1 ELSE 0 END) AS variants_maf_filled,
                         (CASE WHEN s.GT IS NULL AND s.ref_resolved_source = 'panel' THEN 1 ELSE 0 END) AS variants_ref_resolved_panel,
-                        (CASE WHEN s.GT IS NULL AND s.ref_resolved_source = 'fasta' THEN 1 ELSE 0 END) AS variants_ref_resolved_fasta
+                        (CASE WHEN s.GT IS NULL AND s.ref_resolved_source = 'fasta' THEN 1 ELSE 0 END) AS variants_ref_resolved_fasta,
+                        0 AS variants_callable_reference
                     """
                 else:
                     resolved_dosage_sql = _DUCKDB_RESOLVED_DOSAGE_VARIANT_ONLY
@@ -1891,7 +2140,8 @@ def compute_prs_duckdb(
                         (CASE WHEN s.allele_mismatch THEN 1 ELSE 0 END) AS variants_allele_mismatch,
                         0 AS variants_maf_filled,
                         (CASE WHEN s.GT IS NULL AND s.ref_resolved_source = 'panel' THEN 1 ELSE 0 END) AS variants_ref_resolved_panel,
-                        (CASE WHEN s.GT IS NULL AND s.ref_resolved_source = 'fasta' THEN 1 ELSE 0 END) AS variants_ref_resolved_fasta
+                        (CASE WHEN s.GT IS NULL AND s.ref_resolved_source = 'fasta' THEN 1 ELSE 0 END) AS variants_ref_resolved_fasta,
+                        0 AS variants_callable_reference
                     """
             else:
                 join_sql = _duckdb_matched_sql(geno_from, keep_absent=False)
@@ -1905,7 +2155,8 @@ def compute_prs_duckdb(
                     (CASE WHEN s.allele_mismatch THEN 1 ELSE 0 END) AS variants_allele_mismatch,
                     0 AS variants_maf_filled,
                     0 AS variants_ref_resolved_panel,
-                    0 AS variants_ref_resolved_fasta
+                    0 AS variants_ref_resolved_fasta,
+                    0 AS variants_callable_reference
                 """
 
             score_kwargs = {
@@ -1921,7 +2172,7 @@ def compute_prs_duckdb(
             elif not chunked:
                 scoring_df = scoring_norm.collect()
                 conn.register("scoring", scoring_df.to_arrow())
-                _duckdb_scoring_relation(conn, universe_sql=universe_sql)
+                _duckdb_scoring_relation(conn, universe_sql=universe_sql, callable_sql=callable_sql)
                 agg = _duckdb_score_registered(conn, **score_kwargs)
                 del scoring_df
             else:
@@ -1940,7 +2191,7 @@ def compute_prs_duckdb(
                         karyotype, genome_build, x_coding,
                     ).collect()
                     conn.register("scoring", chunk_df.to_arrow())
-                    _duckdb_scoring_relation(conn, universe_sql=universe_sql)
+                    _duckdb_scoring_relation(conn, universe_sql=universe_sql, callable_sql=callable_sql)
                     agg.add(_duckdb_score_registered(conn, **score_kwargs))
                     conn.unregister("scoring")
                     del chunk_df
@@ -1949,6 +2200,8 @@ def compute_prs_duckdb(
         finally:
             if own_conn:
                 conn.close()
+            elif registered_callable:
+                conn.unregister(_DUCKDB_CALLABLE_SCOPE)
 
         prs_score = agg.prs_score
         observed_called = agg.observed_called
@@ -1964,7 +2217,10 @@ def compute_prs_duckdb(
         variants_ref_resolved_panel = agg.variants_ref_resolved_panel
         variants_ref_resolved_fasta = agg.variants_ref_resolved_fasta
         weight_mass_matched = agg.weight_mass_matched
-        variants_matched = observed_called + variants_assumed_hom_ref + variants_maf_filled
+        variants_callable_reference = agg.variants_callable_reference
+        variants_matched = (
+            observed_called + variants_assumed_hom_ref + variants_maf_filled + variants_callable_reference
+        )
 
         has_freqs = False
         theoretical_mean: float | None = None
@@ -1977,6 +2233,19 @@ def compute_prs_duckdb(
         has_freqs, theoretical_mean, theoretical_std = _scoring_theoretical_stats(
             scoring_norm, schema_names
         )
+        weight_mass_coverage = (
+            # Two float sums over the same rows can differ in the last digit.
+            min(weight_mass_matched / weight_mass_total, 1.0) if weight_mass_total > 0 else None
+        )
+        if strict and has_freqs and not strict_coverage_is_full(weight_mass_coverage):
+            # Until A4 sums the statistics over matched terms only, a partial strict
+            # sum carries no full-score statistic.
+            theoretical_mean = theoretical_std = None
+            log_message(
+                message_type="prs:strict_partial_statistics_withheld",
+                pgs_id=pgs_id,
+                weight_mass_coverage=weight_mass_coverage,
+            )
         if has_freqs and theoretical_mean is not None and theoretical_std is not None:
             if theoretical_std > 0:
                 z = (prs_score - theoretical_mean) / theoretical_std
@@ -1995,10 +2264,6 @@ def compute_prs_duckdb(
             )
 
         match_rate = variants_matched / variants_total if variants_total > 0 else 0.0
-        weight_mass_coverage = (
-            # Two float sums over the same rows can differ in the last digit.
-            min(weight_mass_matched / weight_mass_total, 1.0) if weight_mass_total > 0 else None
-        )
 
         detected_build, build_mismatch = _detect_build_mismatch(vcf_path, genome_build)
 
@@ -2015,6 +2280,7 @@ def compute_prs_duckdb(
             variants_allele_mismatch=variants_allele_mismatch,
             variants_ploidy_conflict=variants_ploidy_conflict,
             variants_maf_filled=variants_maf_filled,
+            variants_callable_reference=variants_callable_reference,
             variants_ref_resolved_panel=variants_ref_resolved_panel,
             variants_ref_resolved_fasta=variants_ref_resolved_fasta,
             variants_strand_flipped=variants_strand_flipped,
@@ -2022,6 +2288,7 @@ def compute_prs_duckdb(
             weight_mass_total=weight_mass_total,
             weight_mass_coverage=weight_mass_coverage,
             genotype_input_mode=resolved_mode.value,
+            scoring_contract=contract.value,
             detected_genome_build=detected_build,
             build_mismatch=build_mismatch,
             trait_reported=trait_reported,
@@ -2085,6 +2352,7 @@ def compute_prs_batch(
     sample_karyotype: Karyotype | KaryotypeCall | str | None = None,
     x_coding: XChromosomeCoding | str = XChromosomeCoding.COPIES,
     strand_flips: StrandFlips | None = None,
+    scoring_contract: ScoringContract | str = ScoringContract.DEFAULT,
 ) -> "PRSBatchResult":
     """Compute multiple PRS scores for a single VCF file.
 
@@ -2111,6 +2379,7 @@ def compute_prs_batch(
             Only used when engine is DUCKDB. Defaults to env var or
             75% of RAM.
         strand_flips: The strand-flip table, applied per score (see :func:`compute_prs`).
+        scoring_contract: As in :func:`compute_prs`; validated once, before any score.
 
     Returns:
         PRSBatchResult with successful results and per-ID outcome tracking.
@@ -2123,6 +2392,9 @@ def compute_prs_batch(
     if isinstance(engine, str):
         engine = PRSEngine(engine)
 
+    # Refused up front, before anything is fetched: inside the loop a ValueError
+    # would be recorded as a per-score failure.
+    check_scoring_contract(scoring_contract, reference_restoration=reference_restoration)
     # All scores share one sample/scoring build — guard once up front.
     _assert_sample_build_matches(sample_build, genome_build, "batch")
 
@@ -2202,6 +2474,7 @@ def compute_prs_batch(
                                 sample_karyotype=karyotype,
                                 x_coding=x_coding,
                                 strand_flips=strand_flips,
+                                scoring_contract=scoring_contract,
                             )
                         else:
                             result = compute_prs(
@@ -2219,6 +2492,7 @@ def compute_prs_batch(
                                 sample_karyotype=karyotype,
                                 x_coding=x_coding,
                                 strand_flips=strand_flips,
+                                scoring_contract=scoring_contract,
                             )
 
                         results.append(result)
@@ -2260,6 +2534,7 @@ def compute_prs_batch(
                                             sample_karyotype=karyotype,
                                             x_coding=x_coding,
                                             strand_flips=strand_flips,
+                                            scoring_contract=scoring_contract,
                                         )
                                     else:
                                         result = compute_prs(
@@ -2277,6 +2552,7 @@ def compute_prs_batch(
                                             sample_karyotype=karyotype,
                                             x_coding=x_coding,
                                             strand_flips=strand_flips,
+                                            scoring_contract=scoring_contract,
                                         )
                                     results.append(result)
                                     outcomes.append(PRSBatchOutcome(

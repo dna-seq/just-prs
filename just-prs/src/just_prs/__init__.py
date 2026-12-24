@@ -48,6 +48,7 @@ from just_prs.prs import (
     PRSEngine,
     ReferenceUniverse,
     RestorationScope,
+    ScoringContract,
     compute_prs,
     compute_prs_batch,
     compute_prs_duckdb,

@@ -24,6 +24,7 @@ from just_prs.prs import (
     check_scoring_contract,
     compute_prs,
     compute_prs_batch,
+    strict_coverage_is_full,
 )
 from just_prs.prs_catalog import PRSCatalog
 from just_prs.score_direction import SCORE_DIRECTION_COLUMNS
@@ -832,9 +833,16 @@ def compute(
         )
         result.computation_source = result.computation_source or "computed"
         results: list[PRSResult] = [result]
-        percentiles = custom_percentiles(scoring_file, result.score)
-        if percentiles:
-            custom_percentile_rows.append((label, percentiles))
+        if strict and not strict_coverage_is_full(result.weight_mass_coverage):
+            # A partial strict sum carries no full-score statistic (until A4).
+            console.print(
+                "[yellow]Strict: this score covers only part of its weight mass, so no "
+                "1000G percentile is given.[/yellow]"
+            )
+        else:
+            percentiles = custom_percentiles(scoring_file, result.score)
+            if percentiles:
+                custom_percentile_rows.append((label, percentiles))
     else:
         from just_prs.sample_scores import (
             PrecomputedMiss,

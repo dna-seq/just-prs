@@ -27,6 +27,7 @@ from just_prs.karyotype import Karyotype
 from just_prs.models import PRSResult
 from just_prs.prs import compute_prs, compute_prs_batch, compute_prs_duckdb
 from just_prs.scoring import ensure_scoring_file, resolve_cache_dir
+from just_prs.strand import empty_strand_flips
 
 STRICT = ScoringContract.STRICT
 ENGINES = ("polars", "duckdb")
@@ -424,3 +425,78 @@ def test_default_contract_is_unchanged_on_a_real_genome(pgs_id: str) -> None:
                 assert b[key] == value, key
         assert (omitted.scoring_contract, omitted.variants_callable_reference) == ("default", 0)
         assert explicit.variants_assumed_hom_ref == omitted.variants_assumed_hom_ref
+
+
+@pytest.mark.parametrize("engine", ENGINES)
+def test_universe_reference_counts_only_inside_the_set(engine: str, tmp_path: Path, pgs30: pl.DataFrame) -> None:
+    """A REF from the universe makes a callable reference only where the set says callable."""
+    from just_prs.prs import prepare_reference_universe
+
+    rows = _autosomal(pgs30, 3)
+    scoring = _scoring(rows, [None, None, None])
+    universe_path = tmp_path / "universe.parquet"
+    pl.DataFrame(
+        {
+            "chrom": [str(r["chr_name"]) for r in rows[1:]],
+            "pos": [int(r["chr_position"]) for r in rows[1:]],
+            "ref": [rows[1]["effect_allele"], rows[2]["other_allele"]],
+            "ref_source": ["panel", "panel"],
+        },
+        schema={"chrom": pl.Utf8, "pos": pl.Int64, "ref": pl.Utf8, "ref_source": pl.Utf8},
+    ).write_parquet(universe_path)
+    universe = prepare_reference_universe(universe_path, genome_build="GRCh38")
+    geno = _genotypes([_het(rows[0])])
+    kwargs = dict(reference_restoration=_positions(rows[1:2]), reference_universe=universe)
+    strict = _score(engine, tmp_path, geno, scoring, scoring_contract=STRICT, **kwargs)
+    default = _score(engine, tmp_path, geno, scoring, **kwargs)
+    assert (strict.variants_callable_reference, strict.variants_ref_resolved_panel) == (1, 1)
+    assert strict.score == pytest.approx(rows[0]["effect_weight"] + 2 * rows[1]["effect_weight"])
+    assert strict.variants_unscorable_absent == 1
+    # The default fills both universe REFs and reads both rows as hom-ref.
+    assert (default.variants_assumed_hom_ref, default.variants_ref_resolved_panel) == (2, 2)
+
+
+def test_shared_duckdb_connection_is_left_clean(tmp_path: Path, pgs30: pl.DataFrame) -> None:
+    """A prepared genotype connection outlives a strict call: its callable set is unregistered."""
+    from just_prs.prs import prepare_genotype_tables
+
+    rows = _autosomal(pgs30, 3)
+    scoring = _scoring(rows, [None, rows[1]["effect_allele"], None])
+    parquet = tmp_path / "g.parquet"
+    _genotypes([_het(rows[0])]).write_parquet(parquet)
+    common = dict(vcf_path="", scoring_file=scoring, genotype_input_mode="variant_only",
+                  sample_karyotype=Karyotype.XX)
+    fresh_default = compute_prs_duckdb(genotypes_parquet=parquet, **common)
+    tables = prepare_genotype_tables({"s": parquet})
+    try:
+        shared = dict(genotype_tables=tables, genotype_table_key="s", **common)
+        strict = compute_prs_duckdb(reference_restoration=_positions(rows[1:2]), scoring_contract=STRICT, **shared)
+        default = compute_prs_duckdb(**shared)
+        again = compute_prs_duckdb(reference_restoration=_positions(rows[1:2]), scoring_contract=STRICT, **shared)
+        registered = {r[0] for r in tables.conn.execute("SELECT view_name FROM duckdb_views()").fetchall()}
+    finally:
+        tables.close()
+    assert strict.variants_callable_reference == again.variants_callable_reference == 1
+    assert default.score == pytest.approx(fresh_default.score)
+    assert default.variants_assumed_hom_ref == fresh_default.variants_assumed_hom_ref == 1
+    assert "callable_scope" not in registered
+
+
+def test_strict_array_scores_its_own_calls_only(tmp_path: Path, pgs30: pl.DataFrame) -> None:
+    rows = _autosomal(pgs30, 2)
+    r0, r1 = rows
+    array = tmp_path / "genome.txt"
+    array.write_text(
+        "# rsid\tchromosome\tposition\tgenotype\n"
+        f"rs1\t{r0['chr_name']}\t{r0['chr_position']}\t{r0['other_allele']}{r0['effect_allele']}\n"
+    )
+    scoring = _scoring(rows, [None, r1["effect_allele"]])
+    common = dict(array_path=array, scoring_file=scoring, genome_build="GRCh38", cache_dir=tmp_path,
+                  pgs_id="PGS000030", ld_proxy=False, maf_fill=False, chip="unknown",
+                  strand_flips=empty_strand_flips())
+    strict = compute_array_prs(scoring_contract=STRICT, **common)
+    default = compute_array_prs(**common)
+    assert strict.score == pytest.approx(r0["effect_weight"])
+    assert (strict.variants_matched, strict.variants_assumed_hom_ref, strict.variants_callable_reference) == (1, 0, 0)
+    assert strict.scoring_contract == "strict"
+    assert default.variants_assumed_hom_ref == 1

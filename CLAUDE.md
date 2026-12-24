@@ -837,7 +837,7 @@ uv publish dist/prs_ui-<version>-py3-none-any.whl dist/prs_ui-<version>.tar.gz
 **Release checklist:**
 1. Bump versions in `just-prs/pyproject.toml` and/or `prs-ui/pyproject.toml`
 2. Run `uv lock` to update the lockfile
-3. Run the full test suite: `uv run python -m pytest just-prs/tests/ -v`
+3. Run the full test suite: `nice -n 18 uv run python -m pytest just-prs/tests/ prs-pipeline/tests/ prs-ui/tests/ -q -rfE` (serial, about an hour; pytest-xdist is not a dependency, so `-n` is not available and a run with it does nothing useful)
 4. Commit, push, build, publish
 5. Create a GitHub release: `gh release create v<version> --title "..." --notes "..."`
 

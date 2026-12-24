@@ -500,3 +500,30 @@ def test_strict_array_scores_its_own_calls_only(tmp_path: Path, pgs30: pl.DataFr
     assert (strict.variants_matched, strict.variants_assumed_hom_ref, strict.variants_callable_reference) == (1, 0, 0)
     assert strict.scoring_contract == "strict"
     assert default.variants_assumed_hom_ref == 1
+
+
+def test_cli_strict_partial_custom_score_gets_no_percentile(
+    tmp_path: Path, pgs30: pl.DataFrame, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """`prs compute --strict --scoring-file` withholds the custom-file percentiles of a partial score."""
+    from typer.testing import CliRunner
+
+    import just_prs.custom_scores as custom_scores
+    from just_prs.cli import app
+
+    asked: list[float] = []
+    monkeypatch.setattr(custom_scores, "custom_percentiles", lambda _file, score: asked.append(score) or {})
+    scoring_file = ensure_scoring_file("PGS000030", resolve_cache_dir() / "scores", "GRCh38")
+    genotypes = tmp_path / "g.parquet"
+    _genotypes([_het(_autosomal(pgs30, 1)[0])]).write_parquet(genotypes)
+    base = ["compute", "--vcf", str(genotypes), "--scoring-file", str(scoring_file), "--precomputed", "off"]
+
+    strict = CliRunner().invoke(app, [*base, "--strict"])
+    assert strict.exit_code == 0, strict.output
+    assert "no 1000G percentile" in " ".join(strict.output.split())
+    assert asked == []
+
+    default = CliRunner().invoke(app, base)
+    assert default.exit_code == 0, default.output
+    assert "no 1000G percentile" not in " ".join(default.output.split())
+    assert len(asked) == 1

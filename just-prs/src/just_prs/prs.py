@@ -1211,7 +1211,9 @@ def compute_prs(
             (absent_expr & (pl.col("ref_resolved_source") == "fasta")).cast(pl.Int64).sum().alias("variants_ref_resolved_fasta"),
             pl.col("weighted_dosage").sum().alias("prs_score"),
             (
-                pl.when(pl.col("resolved_dosage").is_not_null())
+                # A frequency-filled locus has an expected dose, not a genotype:
+                # its weight is not covered.
+                pl.when(pl.col("resolved_dosage").is_not_null() & pl.col("is_maf_filled").not_())
                 .then(variant_mass_expr)
                 .otherwise(0.0)
             ).sum().alias("weight_mass_matched"),
@@ -1657,7 +1659,7 @@ def _duckdb_score_registered(
             COALESCE(SUM(variants_maf_filled), 0) AS variants_maf_filled,
             COALESCE(SUM(variants_ref_resolved_panel), 0) AS variants_ref_resolved_panel,
             COALESCE(SUM(variants_ref_resolved_fasta), 0) AS variants_ref_resolved_fasta,
-            COALESCE(SUM(CASE WHEN resolved_dosage IS NOT NULL THEN variant_mass ELSE 0.0 END), 0.0) AS weight_mass_matched,
+            COALESCE(SUM(CASE WHEN resolved_dosage IS NOT NULL AND variants_maf_filled = 0 THEN variant_mass ELSE 0.0 END), 0.0) AS weight_mass_matched,
             COALESCE(SUM(CASE WHEN s.GT IS NOT NULL AND s.ploidy_conflict THEN 1 ELSE 0 END), 0) AS variants_ploidy_conflict,
             COALESCE(SUM(CASE WHEN resolved_dosage IS NOT NULL AND s._ploidy <> 2 THEN 1 ELSE 0 END), 0) AS variants_hemizygous,
             COALESCE(SUM(CASE WHEN resolved_dosage IS NOT NULL AND s._ploidy <> 2 AND s._dose_scale = 1 THEN 1 ELSE 0 END), 0)

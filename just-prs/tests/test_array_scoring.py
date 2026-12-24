@@ -169,6 +169,9 @@ class TestArrayScoringChain:
         assert result_no_maf.variants_maf_filled == 0
         expected_maf_contribution = 2.0 * (2 * 0.25)
         assert result_maf.score == pytest.approx(result_no_maf.score + expected_maf_contribution)
+        # A frequency-filled locus has no genotype: its weight is not covered.
+        assert result_maf.weight_mass_coverage == pytest.approx(result_no_maf.weight_mass_coverage)
+        assert result_maf.weight_mass_coverage == pytest.approx(1.0 / 3.0)
 
     def test_maf_fill_duckdb_engine(self, tmp_path: Path) -> None:
         """MAF fill works with DuckDB engine too."""
@@ -200,8 +203,9 @@ class TestArrayScoringChain:
         )
 
         assert result.variants_maf_filled == 1
-        expected_maf_contribution = 2.0 * (2 * 0.25)
         assert result.score > 0
+        # A frequency-filled locus has no genotype: only rs100's weight is covered.
+        assert result.weight_mass_coverage == pytest.approx(1.0 / 3.0)
 
     def test_chip_detection_from_normalized(self, tmp_path: Path) -> None:
         """Chip detection works on a normalized array parquet."""

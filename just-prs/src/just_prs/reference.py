@@ -17,6 +17,7 @@ cross-validation against the PLINK2 binary via ``prs reference compare``.
 
 from __future__ import annotations
 
+import functools
 import gc
 import math
 import re as _re
@@ -24,6 +25,7 @@ import shutil
 import subprocess
 import tarfile
 import time
+from enum import StrEnum
 from pathlib import Path
 from typing import Any, Callable, Literal, TYPE_CHECKING
 
@@ -171,6 +173,14 @@ class ScoringOutcome(BaseModel):
     score_std: float | None = None
     elapsed_sec: float | None = None
     error: str | None = None
+    scoring_file_sha256: str | None = None
+    scoring_source_sha256: str | None = None
+    scoring_source_url: str | None = None
+    just_prs_version: str | None = None
+    just_prs_commit: str | None = None
+    scores_version: int | None = None
+    matched_rows_version: int | None = None
+    matched_rows_sha256: str | None = None
 
 
 QUALITY_DF_SCHEMA: dict[str, pl.DataType] = {
@@ -185,7 +195,23 @@ QUALITY_DF_SCHEMA: dict[str, pl.DataType] = {
     "score_std": pl.Float64,
     "elapsed_sec": pl.Float64,
     "error": pl.Utf8,
+    # Provenance (#17): what each curve was computed from and by.
+    "scoring_file_sha256": pl.Utf8,
+    "scoring_source_sha256": pl.Utf8,
+    "scoring_source_url": pl.Utf8,
+    "just_prs_version": pl.Utf8,
+    "just_prs_commit": pl.Utf8,
+    "scores_version": pl.Int32,
+    "matched_rows_version": pl.Int32,
+    "matched_rows_sha256": pl.Utf8,
 }
+
+#: Columns of a per-PGS ``scores.parquet`` copied into its ``ScoringOutcome``.
+_OUTCOME_PROVENANCE_FIELDS = (
+    "scoring_file_sha256", "scoring_source_sha256", "scoring_source_url",
+    "just_prs_version", "just_prs_commit", "scores_version",
+    "matched_rows_version", "matched_rows_sha256",
+)
 
 DISTRIBUTION_ISSUE_SCHEMA: dict[str, pl.DataType] = {
     "pgs_id": pl.Utf8,
@@ -1497,9 +1523,11 @@ class _ResolvedRefPanel:
                         p.variant_idx,
                         p.chrom,
                         p."POS",
+                        p."ID",
                         p."REF",
                         p."ALT",
                         s._srow,
+                        s.chr_name_norm,
                         s.effect_allele,
                         {weight_cols_sql},
                         s.other_allele,
@@ -1522,9 +1550,11 @@ class _ResolvedRefPanel:
                         p.variant_idx,
                         p.chrom,
                         p."POS",
+                        p."ID",
                         p."REF",
                         p."ALT",
                         s._srow,
+                        s.chr_name_norm,
                         s.effect_allele,
                         {weight_cols_sql},
                         s.strand_flipped,
@@ -1610,7 +1640,7 @@ class _ResolvedRefPanel:
         try:
             con.execute(f"""
                 CREATE OR REPLACE TEMP TABLE {_PANEL_RECORDS} AS
-                SELECT p.variant_idx, p.chrom, p."POS", p."REF", p."ALT"
+                SELECT p.variant_idx, p.chrom, p."POS", p."ID", p."REF", p."ALT"
                 FROM '{pvar}' p
                 SEMI JOIN (SELECT DISTINCT chr_name_norm, chr_pos_norm FROM scoring) k
                     ON {_PANEL_CHROM_AS_SCORING_SQL} = k.chr_name_norm AND p."POS" = k.chr_pos_norm
@@ -1740,6 +1770,155 @@ def _check_memory_pressure(pgs_id: str) -> None:
     check_memory_pressure(pgs_id)
 
 
+#: Version of the per-score matched-row manifest layout (#17). A cached score whose
+#: manifest is older, missing or unreadable is rescored.
+MATCHED_ROWS_VERSION = 1
+MATCHED_ROWS_FILENAME = "matched_rows.parquet"
+
+#: Provenance a per-PGS ``scores.parquet`` carries, one value per file, through to
+#: ``{panel}_quality.parquet`` (#17). Every one may be null: a scoring parquet pulled
+#: from the HF mirror has no recorded download, and an installed wheel no commit.
+SCORE_PROVENANCE_COLUMNS: dict[str, pl.DataType] = {
+    "scoring_file_sha256": pl.Utf8,
+    "scoring_source_sha256": pl.Utf8,
+    "scoring_source_url": pl.Utf8,
+    "just_prs_version": pl.Utf8,
+    "just_prs_commit": pl.Utf8,
+    "matched_rows_version": pl.Int32,
+    "matched_rows_sha256": pl.Utf8,
+}
+
+
+class MatchedRowRole(StrEnum):
+    """What a matched-row manifest row did in the score."""
+
+    SCORED = "scored"
+    """The scoring row's own panel record: its weight times the effect-allele dose."""
+    OTHER_ALT_SUBTRACTED = "other_alt_subtracted"
+    """Another ALT record at a REF-effect row's split site, weight negated (``_count_rows_once``)."""
+
+
+_COMPLEMENT = {"A": "T", "T": "A", "C": "G", "G": "C"}
+
+
+@functools.lru_cache(maxsize=1)
+def generator_identity() -> tuple[str | None, str | None]:
+    """``(just-prs version, commit)`` of the code scoring now.
+
+    The commit comes from a git checkout around the package (``-dirty`` when its
+    tracked files differ from it), else from the install's PEP 610 ``direct_url.json``
+    (a VCS install), else None: a wheel from PyPI records no commit.
+    """
+    import importlib.metadata as md
+    import json
+
+    try:
+        version: str | None = md.version("just-prs")
+    except md.PackageNotFoundError:
+        version = None
+    here = Path(__file__).resolve().parent
+    git = shutil.which("git")
+    if git is not None:
+        head = subprocess.run(
+            [git, "-C", str(here), "rev-parse", "HEAD"], capture_output=True, text=True, check=False,
+        )
+        if head.returncode == 0 and head.stdout.strip():
+            dirty = subprocess.run(
+                [git, "-C", str(here), "status", "--porcelain", "--untracked-files=no"],
+                capture_output=True, text=True, check=False,
+            )
+            commit = head.stdout.strip()
+            return version, f"{commit}-dirty" if dirty.stdout.strip() else commit
+    try:
+        direct = md.distribution("just-prs").read_text("direct_url.json")
+    except md.PackageNotFoundError:
+        direct = None
+    if direct:
+        commit = json.loads(direct).get("vcs_info", {}).get("commit_id")
+        if commit:
+            return version, str(commit)
+    return version, None
+
+
+def _scoring_provenance(scoring_file: Path) -> dict[str, str | None]:
+    """Checksums of the scoring file a score was computed from.
+
+    ``scoring_file_sha256`` is the parsed parquet's bytes; ``scoring_source_sha256``
+    the harmonized ``.txt.gz`` as downloaded, from the source record kept when the
+    parquet was parsed (``scoring.scoring_source_record``), else null. A ``.txt.gz``
+    passed directly is its own source.
+    """
+    from just_prs.io_utils import sha256_file
+    from just_prs.scoring import _scoring_parquet_cache_path, scoring_source_record
+
+    if scoring_file.name.endswith(".gz"):
+        parquet = _scoring_parquet_cache_path(scoring_file)
+        return {
+            "scoring_file_sha256": sha256_file(parquet) if parquet.exists() else None,
+            "scoring_source_sha256": sha256_file(scoring_file),
+            "scoring_source_url": None,
+        }
+    parquet_sha = sha256_file(scoring_file)
+    record = scoring_source_record(scoring_file, parquet_sha256=parquet_sha)
+    return {
+        "scoring_file_sha256": parquet_sha,
+        "scoring_source_sha256": record.source_sha256 if record else None,
+        "scoring_source_url": record.source_url if record else None,
+    }
+
+
+def _matched_rows_frame(matched: pl.DataFrame, pgs_id: str) -> pl.DataFrame:
+    """The matched-row manifest of one score: which scoring row was scored from which panel record.
+
+    One row per panel record the score read (``_count_rows_once``'s output): the
+    scoring file's row (``scoring_row``, its 0-based data row), its position and its
+    alleles **as the file gives them** (a strand-flipped row is listed unflipped, with
+    ``strand_flipped``), the panel record (``panel_id`` and its alleles), whether the
+    effect allele is the record's ALT, the weight applied, and the record's role. The
+    rows of role ``scored`` number ``variants_matched``.
+    """
+    flipped = pl.col("strand_flipped").fill_null(False)
+
+    def unflip(column: str) -> pl.Expr:
+        return (
+            pl.when(flipped & (pl.col(column).str.len_bytes() == 1))
+            .then(pl.col(column).replace(_COMPLEMENT))
+            .otherwise(pl.col(column))
+        )
+
+    weight_columns = [c for c in ("effect_weight", "dosage_0_weight", "dosage_1_weight", "dosage_2_weight") if c in matched.columns]
+    other = unflip("other_allele") if "other_allele" in matched.columns else pl.lit(None, dtype=pl.Utf8)
+    return matched.select(
+        pl.lit(pgs_id).alias("pgs_id"),
+        pl.col("_srow").cast(pl.Int64).alias("scoring_row"),
+        pl.col("chr_name_norm").alias("hm_chr"),
+        pl.col("POS").cast(pl.Int64).alias("hm_pos"),
+        unflip("effect_allele").alias("effect_allele"),
+        other.alias("other_allele"),
+        flipped.alias("strand_flipped"),
+        pl.col("ID").alias("panel_id"),
+        pl.col("chrom").alias("panel_chrom"),
+        pl.col("REF").alias("panel_ref"),
+        pl.col("ALT").alias("panel_alt"),
+        pl.col("effect_is_alt"),
+        *[pl.col(c) for c in weight_columns],
+        pl.when("counts_row")
+        .then(pl.lit(MatchedRowRole.SCORED.value))
+        .otherwise(pl.lit(MatchedRowRole.OTHER_ALT_SUBTRACTED.value))
+        .alias("role"),
+    ).sort("scoring_row", "role", "panel_id")
+
+
+def _write_matched_rows(frame: pl.DataFrame, path: Path) -> str:
+    """Write a matched-row manifest atomically and return its SHA-256."""
+    from just_prs.io_utils import sha256_file
+
+    tmp = path.with_name(f".{path.name}.tmp")
+    frame.write_parquet(tmp, compression="zstd", compression_level=9)
+    tmp.replace(path)
+    return sha256_file(path)
+
+
 def compute_reference_prs_polars(
     pgs_id: str,
     scoring_file: Path,
@@ -1843,6 +2022,15 @@ def compute_reference_prs_polars(
         t0 = time.monotonic()
         if variants_matched == 0:
             raise ReferencePanelError(f"[{pgs_id}] No variants matched between scoring file and reference panel.")
+
+        # PLINK2-parity ID mode has no scoring row to name, so it writes no manifest.
+        matched_rows_sha256: str | None = None
+        if match_mode == "position":
+            matched_rows_sha256 = _write_matched_rows(
+                _matched_rows_frame(matched, pgs_id), out_dir / MATCHED_ROWS_FILENAME,
+            )
+        provenance = _scoring_provenance(scoring_file)
+        just_prs_version, just_prs_commit = generator_identity()
 
         dosage_weight = is_dosage_weight_format(matched.columns)
         if dosage_weight:
@@ -2019,6 +2207,13 @@ def compute_reference_prs_polars(
                 pl.lit(variants_matched_sex_linked).alias("variants_matched_sex_linked"),
                 pl.lit(variants_matched_par).alias("variants_matched_par"),
                 pl.lit(REFERENCE_SCORES_VERSION, dtype=pl.Int32).alias("scores_version"),
+                pl.lit(provenance["scoring_file_sha256"], dtype=pl.Utf8).alias("scoring_file_sha256"),
+                pl.lit(provenance["scoring_source_sha256"], dtype=pl.Utf8).alias("scoring_source_sha256"),
+                pl.lit(provenance["scoring_source_url"], dtype=pl.Utf8).alias("scoring_source_url"),
+                pl.lit(just_prs_version, dtype=pl.Utf8).alias("just_prs_version"),
+                pl.lit(just_prs_commit, dtype=pl.Utf8).alias("just_prs_commit"),
+                pl.lit(MATCHED_ROWS_VERSION if matched_rows_sha256 else None, dtype=pl.Int32).alias("matched_rows_version"),
+                pl.lit(matched_rows_sha256, dtype=pl.Utf8).alias("matched_rows_sha256"),
             )
         )
         del prs_scores, scores_copies, scores_compensated
@@ -2116,16 +2311,30 @@ def _cached_scores_current(parquet_path: Path) -> bool:
     """Whether a cached per-PGS score parquet was written by the current scoring code.
 
     A file without ``scores_version`` predates version 2; one without the sex-aware
-    columns predates version 1. An unreadable file answers True here so the
-    aggregator's corrupt-file path handles it.
+    columns predates version 1; one without ``matched_rows_version``, or whose
+    ``matched_rows.parquet`` beside it is missing or unreadable, predates #17. An
+    unreadable score file answers True here so the aggregator's corrupt-file path
+    handles it.
     """
+    from just_prs.scoring import parquet_cache_is_readable
+
     try:
-        if "scores_version" not in pl.read_parquet_schema(parquet_path):
+        schema = pl.read_parquet_schema(parquet_path)
+        if "scores_version" not in schema or "matched_rows_version" not in schema:
             return False
-        version = pl.read_parquet(parquet_path, columns=["scores_version"], n_rows=1)["scores_version"]
+        first = pl.read_parquet(parquet_path, columns=["scores_version", "matched_rows_version"], n_rows=1)
     except Exception:
         return True
-    return version.len() > 0 and version[0] >= REFERENCE_SCORES_VERSION
+    if first.height == 0 or first["scores_version"][0] is None or first["scores_version"][0] < REFERENCE_SCORES_VERSION:
+        return False
+    # Its matched-row manifest (#17) is published with the curve, so a score without a
+    # readable one of the current layout is rescored rather than published bare.
+    manifest_version = first["matched_rows_version"][0]
+    return (
+        manifest_version is not None
+        and manifest_version >= MATCHED_ROWS_VERSION
+        and parquet_cache_is_readable(parquet_path.parent / MATCHED_ROWS_FILENAME)
+    )
 
 
 class _CorruptParquet(Exception):
@@ -2153,6 +2362,19 @@ def _first_score_match_fields(
         _scalar("match_rate", float),
         _scalar("variants_strand_flipped", int),
     )
+
+
+def _first_score_provenance(frame: pl.DataFrame | pl.LazyFrame) -> dict[str, Any]:
+    """The provenance fields of a per-PGS scores frame (first row), null where absent."""
+    lf = frame.lazy()
+    names = set(lf.collect_schema().names())
+    present = [c for c in _OUTCOME_PROVENANCE_FIELDS if c in names]
+    values: dict[str, Any] = dict.fromkeys(_OUTCOME_PROVENANCE_FIELDS)
+    if present:
+        row = lf.select(pl.col(c).first() for c in present).collect()
+        if row.height:
+            values.update({c: row[c][0] for c in present})
+    return values
 
 
 def _aggregate_single_pgs(parquet_path: Path, pgs_id: str) -> _SinglePgsAgg | None:
@@ -2216,6 +2438,7 @@ def _aggregate_single_pgs(parquet_path: Path, pgs_id: str) -> _SinglePgsAgg | No
         )
         stats_lf = lf.select(stat_exprs)
         dist, stats = pl.collect_all([agg_lf, stats_lf])
+        provenance = _first_score_provenance(lf)
         by_sex = (
             aggregate_sex_aware_distributions(lf)
             if {"sex", "variants_matched_sex_linked", *SEX_AWARE_SCORE_COLUMNS}.issubset(schema.names())
@@ -2246,6 +2469,7 @@ def _aggregate_single_pgs(parquet_path: Path, pgs_id: str) -> _SinglePgsAgg | No
             n_samples=int(stats["n"][0]),
             score_mean=float(stats["mean"][0]) if stats["mean"][0] is not None else None,
             score_std=score_std,
+            **provenance,
         ),
     )
 
@@ -2990,6 +3214,7 @@ def compute_reference_prs_batch(
             mean_val = df["score"].mean()
             std_val = df["score"].std()
             variants_total, variants_matched, match_rate, variants_strand_flipped = _first_score_match_fields(df)
+            provenance = _first_score_provenance(df)
 
             status = "ok"
             if std_val is not None and std_val < 1e-10:
@@ -3023,6 +3248,7 @@ def compute_reference_prs_batch(
                 score_mean=mean_val,
                 score_std=std_val,
                 elapsed_sec=elapsed,
+                **provenance,
             ))
             n_processed += 1
             recent_ids.append(pgs_id)

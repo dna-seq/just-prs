@@ -22,6 +22,7 @@ import polars as pl
 from eliot import log_message, start_action
 from filelock import FileLock
 from platformdirs import user_cache_dir
+from pydantic import BaseModel
 
 from just_prs.catalog import PGSCatalogClient
 
@@ -195,6 +196,138 @@ def parquet_cache_is_readable(path: Path) -> bool:
         return True
     except Exception:
         return False
+
+
+# ---------------------------------------------------------------------------
+# Source records: what each cached parquet was parsed from (#17)
+# ---------------------------------------------------------------------------
+
+#: Version of the source-record JSON layout.
+SCORING_SOURCE_RECORD_VERSION = 1
+
+
+class ScoringSourceRecord(BaseModel):
+    """What a cached scoring parquet was parsed from: the ``.txt.gz`` as downloaded.
+
+    The gz is discarded once its parquet reads back (the parquet-only invariant), so
+    its checksum is taken just before and kept here, beside the scores directory
+    rather than in it. ``parquet_sha256`` ties the record to the parquet it was
+    written for: a parquet replaced later (an HF mirror pull, a re-parse) no longer
+    matches, and its source is then unknown rather than guessed.
+    """
+
+    record_version: int = SCORING_SOURCE_RECORD_VERSION
+    pgs_id: str
+    genome_build: str
+    source_url: str | None = None
+    source_sha256: str
+    source_bytes: int
+    parquet_sha256: str
+    recorded_at: str
+
+
+def scoring_sources_dir(scores_dir: Path) -> Path:
+    """Directory of source records for a scores directory: ``<scores>.sources`` beside it.
+
+    Kept out of ``scores/`` itself, which holds parquet only (``prs cache report``).
+    """
+    return scores_dir.parent / f"{scores_dir.name}.sources"
+
+
+def _source_record_path(parquet_path: Path) -> Path:
+    return scoring_sources_dir(parquet_path.parent) / f"{parquet_path.stem}.json"
+
+
+def harmonized_scoring_url(pgs_id: str, genome_build: str) -> str:
+    """The EBI address of a harmonized scoring file, as the bulk downloader builds it."""
+    from just_prs.ftp import _scoring_url
+
+    return _scoring_url(pgs_id, genome_build)
+
+
+def record_scoring_source(
+    gz_path: Path,
+    parquet_path: Path,
+    pgs_id: str,
+    genome_build: str,
+    source_url: str | None = None,
+) -> ScoringSourceRecord:
+    """Write the source record of ``parquet_path``, parsed from ``gz_path``.
+
+    Call it after the parquet reads back and before the gz is unlinked. The write is
+    atomic, so a reader never sees half a record.
+    """
+    from datetime import datetime, timezone
+
+    from just_prs.io_utils import sha256_file
+
+    record = ScoringSourceRecord(
+        pgs_id=pgs_id,
+        genome_build=genome_build,
+        source_url=source_url,
+        source_sha256=sha256_file(gz_path),
+        source_bytes=gz_path.stat().st_size,
+        parquet_sha256=sha256_file(parquet_path),
+        recorded_at=datetime.now(timezone.utc).isoformat(timespec="seconds"),
+    )
+    path = _source_record_path(parquet_path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp = tempfile.mkstemp(suffix=".json.tmp", dir=path.parent)
+    try:
+        with os.fdopen(fd, "w") as fh:
+            fh.write(record.model_dump_json(indent=1))
+        os.replace(tmp, path)
+    except BaseException:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
+    return record
+
+
+def record_scoring_source_by_name(gz_path: Path, parquet_path: Path) -> ScoringSourceRecord | None:
+    """``record_scoring_source`` for a managed-cache gz named ``<PGS>_hmPOS_<build>.txt.gz``.
+
+    The bulk downloader and the pipeline's legacy drain know only the paths. A file
+    named otherwise gets no record (None): its source is then unknown, never guessed.
+    """
+    name = gz_path.name
+    if not name.endswith(".txt.gz") or "_hmPOS_" not in name:
+        return None
+    pgs_id, genome_build = name[: -len(".txt.gz")].split("_hmPOS_", 1)
+    return record_scoring_source(
+        gz_path, parquet_path, pgs_id, genome_build,
+        source_url=harmonized_scoring_url(pgs_id, genome_build),
+    )
+
+
+def scoring_source_record(
+    parquet_path: Path,
+    parquet_sha256: str | None = None,
+) -> ScoringSourceRecord | None:
+    """The source record of a cached parquet, or None when unknown.
+
+    None when no record was written (a parquet pulled from the HF mirror, or parsed
+    before #17), when the record cannot be read, or when it was written for other
+    bytes than the parquet now holds. Pass ``parquet_sha256`` when already computed.
+    """
+    from just_prs.io_utils import sha256_file
+
+    path = _source_record_path(parquet_path)
+    try:
+        record = ScoringSourceRecord.model_validate_json(path.read_text())
+    except (OSError, ValueError):
+        return None
+    current = parquet_sha256 or sha256_file(parquet_path)
+    if record.parquet_sha256 != current:
+        log_message(
+            message_type="scoring:source_record_stale",
+            parquet_path=str(parquet_path),
+            reason="parquet bytes differ from the recorded parse",
+        )
+        return None
+    return record
 
 
 # ---------------------------------------------------------------------------
@@ -540,6 +673,7 @@ def ensure_scoring_file(
         if force:
             parquet.unlink(missing_ok=True)
             gz_path.unlink(missing_ok=True)
+            _source_record_path(parquet).unlink(missing_ok=True)
         elif parquet_cache_is_readable(parquet):
             log_message(
                 message_type="scoring:parquet_cache_hit",
@@ -559,6 +693,10 @@ def ensure_scoring_file(
         parse_scoring_file(downloaded)
 
         if parquet_cache_is_readable(parquet):
+            record_scoring_source(
+                downloaded, parquet, pgs_id, genome_build,
+                source_url=harmonized_scoring_url(pgs_id, genome_build),
+            )
             downloaded.unlink(missing_ok=True)
             log_message(
                 message_type="scoring:gz_discarded",

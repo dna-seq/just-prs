@@ -16,7 +16,7 @@ import httpx
 import polars as pl
 from eliot import log_message, start_action
 
-from just_prs.scoring import parquet_cache_is_readable, parse_scoring_file
+from just_prs.scoring import parquet_cache_is_readable, parse_scoring_file, record_scoring_source_by_name
 
 PGS_FTP_BASE = "https://ftp.ebi.ac.uk/pub/databases/spot/pgs"
 PGS_SCORES_LIST_URL = f"{PGS_FTP_BASE}/pgs_scores_list.txt"
@@ -358,6 +358,7 @@ def _convert_and_discard_gz(gz_path: Path, parquet_path: Path) -> bool:
         )
         return False
 
+    record_scoring_source_by_name(gz_path, parquet_path)
     gz_path.unlink(missing_ok=True)
     return True
 

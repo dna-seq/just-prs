@@ -137,6 +137,10 @@ CACHE_MANIFEST: dict[str, ManifestEntry] = {
         artifact_class=ArtifactClass.RUNTIME,
         note="Per-score file locks for concurrent scoring file conversion",
     ),
+    "scores.sources": ManifestEntry(
+        artifact_class=ArtifactClass.RUNTIME,
+        note="Source records: the SHA-256 of each scoring .txt.gz as downloaded, kept when its parquet is parsed (#17)",
+    ),
     "scores": ManifestEntry(
         artifact_class=ArtifactClass.WARM_CATALOG,
         note="Scoring files — classified per file by build and extension",

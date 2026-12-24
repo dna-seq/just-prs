@@ -376,7 +376,7 @@ def scoring_files_parquet(
 
     from eliot import log_message as _log
 
-    from just_prs.scoring import _scoring_parquet_cache_path, parse_scoring_file
+    from just_prs.scoring import _scoring_parquet_cache_path, parse_scoring_file, record_scoring_source_by_name
 
     cache_dir = cache_dir_resource.get_path()
     scores_dir = cache_dir / "scores"
@@ -452,6 +452,8 @@ def scoring_files_parquet(
 
                     # Parquet verified: the gz is redundant.  Keeping it would
                     # double the catalog on disk (~124 GB for two builds).
+                    # Its checksum is kept first, in the source record (#17).
+                    record_scoring_source_by_name(gz_path, parquet_path)
                     gz_path.unlink(missing_ok=True)
                     deleted_gz_count += 1
                 except Exception as exc:

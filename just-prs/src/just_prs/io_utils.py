@@ -38,3 +38,17 @@ def open_maybe_compressed(
     if "b" in mode:
         return opener(path, mode)  # type: ignore[call-overload]
     return opener(path, mode, encoding=encoding, errors=errors)  # type: ignore[call-overload]
+
+
+def sha256_file(path: Path | str, chunk_size: int = 1024 * 1024) -> str:
+    """SHA-256 hex digest of a file's exact bytes, read in chunks."""
+    import hashlib
+
+    digest = hashlib.sha256()
+    with open(path, "rb") as fh:
+        while True:
+            chunk = fh.read(chunk_size)
+            if not chunk:
+                break
+            digest.update(chunk)
+    return digest.hexdigest()

@@ -134,3 +134,81 @@ def test_polars_and_duckdb_matchers_agree(
     plain = match_scoring_to_pvar(parse_pvar(panel.pvar_zst_path), scoring.collect()).select(columns).sort(columns)
     assert duck.equals(plain)
     assert duck["counts_row"].sum() == len(rows)
+
+
+# --- The matched-row manifest and provenance published with each curve (#17) ---------------
+
+ALT_COUNTS = {f"{c}:{p}:{r}:{a}": counts for c, p, r, a, counts in RECORDS}
+
+
+def test_manifest_reproduces_the_score(tmp_path: Path, panel_dir: Path) -> None:
+    """Every sample's score is the sum, over the manifest's rows, of weight times the effect-allele dose
+    read from the panel record the row names: nothing else went into it."""
+    rows = [_row("1", 100, "A", 1.0), _row("1", 200, "G", 0.5), _row("1", 300, "T", 2.0),
+            _row("1", 400, "G", 3.0), _row("1", 999, "A", 7.0)]
+    scores = _score(tmp_path, panel_dir, rows)
+    manifest = pl.read_parquet(tmp_path / "out" / "matched_rows.parquet")
+
+    assert manifest.filter(pl.col("role") == "scored").height == scores["variants_matched"][0] == 4
+    assert set(manifest["role"].unique()) == {"scored", "other_alt_subtracted"}
+    assert set(manifest["scoring_row"]) == {0, 1, 2, 3}
+    expected = [0.0] * len(SAMPLES)
+    for row in manifest.iter_rows(named=True):
+        for i, alt in enumerate(ALT_COUNTS[row["panel_id"]]):
+            expected[i] += row["effect_weight"] * (alt if row["effect_is_alt"] else 2 - alt)
+    assert scores["score"].to_list() == pytest.approx(expected)
+
+
+def test_provenance_names_the_scoring_file_and_manifest(tmp_path: Path, panel_dir: Path) -> None:
+    from just_prs.io_utils import sha256_file
+    from just_prs.reference import MATCHED_ROWS_VERSION, generator_identity
+
+    scores = _score(tmp_path, panel_dir, [_row("1", 400, "G", 3.0)])
+    first = scores.row(0, named=True)
+    assert first["scoring_file_sha256"] == sha256_file(tmp_path / "PGS999999.parquet")
+    assert first["scoring_source_sha256"] is None  # no download was recorded for this file
+    assert first["matched_rows_version"] == MATCHED_ROWS_VERSION
+    assert first["matched_rows_sha256"] == sha256_file(tmp_path / "out" / "matched_rows.parquet")
+    assert (first["just_prs_version"], first["just_prs_commit"]) == generator_identity()
+    assert scores.select(pl.col("scoring_file_sha256").n_unique()).item() == 1
+
+
+def test_source_record_follows_the_parquet(tmp_path: Path) -> None:
+    """A record is kept for the parquet it was written for, and dropped once the parquet changes."""
+    import gzip
+
+    from just_prs.io_utils import sha256_file
+    from just_prs.scoring import record_scoring_source_by_name, scoring_source_record
+
+    scores = tmp_path / "scores"
+    scores.mkdir()
+    gz = scores / "PGS999999_hmPOS_GRCh38.txt.gz"
+    gz.write_bytes(gzip.compress(b"hm_chr\thm_pos\n1\t400\n"))
+    parquet = _scoring_file(scores, [_row("1", 400, "G")]).rename(scores / "PGS999999_hmPOS_GRCh38.parquet")
+
+    written = record_scoring_source_by_name(gz, parquet)
+    assert written is not None
+    read = scoring_source_record(parquet)
+    assert read == written
+    assert read.source_sha256 == sha256_file(gz)
+    assert read.source_url is not None and read.source_url.endswith("/PGS999999_hmPOS_GRCh38.txt.gz")
+    assert not any(p.suffix == ".json" for p in scores.iterdir())  # the scores folder stays parquet only
+
+    _scoring_file(scores, [_row("1", 400, "C")]).rename(parquet)
+    assert scoring_source_record(parquet) is None
+    assert record_scoring_source_by_name(scores / "custom.txt.gz", parquet) is None
+
+
+def test_cached_score_without_its_manifest_is_stale(tmp_path: Path, panel_dir: Path) -> None:
+    from just_prs.reference import _cached_scores_current
+
+    scores = _score(tmp_path, panel_dir, [_row("1", 400, "G", 3.0)])
+    cached = tmp_path / "out" / "scores.parquet"
+    scores.write_parquet(cached)
+    assert _cached_scores_current(cached)
+    (tmp_path / "out" / "matched_rows.parquet").write_bytes(b"truncated")
+    assert not _cached_scores_current(cached)
+    (tmp_path / "out" / "matched_rows.parquet").unlink()
+    assert not _cached_scores_current(cached)
+    scores.drop("matched_rows_version").write_parquet(cached)
+    assert not _cached_scores_current(cached)

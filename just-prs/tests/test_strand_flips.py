@@ -381,6 +381,15 @@ class TestReferenceScorer:
         assert scores["variants_strand_flipped"].unique().to_list() == [1]
         assert scores["scores_version"].unique().to_list() == [4]
 
+    def test_manifest_lists_a_flipped_row_as_the_file_gives_it(self, tmp_path: Path, panel_dir: Path) -> None:
+        """The matched-row manifest (#17) keeps the file's alleles and marks the flip."""
+        rows = [{"hm_chr": SITE[0], "hm_pos": SITE[1], "effect_allele": "G", "other_allele": "A", "effect_weight": 1.0}]
+        self._score(tmp_path, panel_dir, rows)
+        manifest = pl.read_parquet(tmp_path / "out" / "matched_rows.parquet")
+        assert manifest.select("effect_allele", "other_allele", "strand_flipped", "panel_ref", "panel_alt").rows() == [
+            ("G", "A", True, "C", "T"),
+        ]
+
     def test_flipped_row_with_author_other_allele(self, tmp_path: Path, panel_dir: Path) -> None:
         rows = [{"hm_chr": SITE[0], "hm_pos": SITE[1], "effect_allele": "G", "other_allele": "A", "effect_weight": 1.0}]
         scores = self._score(tmp_path, panel_dir, rows)

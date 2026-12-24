@@ -17,6 +17,8 @@ import pytest
 from just_prs.karyotype import Karyotype, reference_curve_sex
 from just_prs.prs_catalog import PRSCatalog
 from just_prs.reference import (
+    MATCHED_ROWS_FILENAME,
+    MATCHED_ROWS_VERSION,
     REFERENCE_SCORES_VERSION,
     _REGION_MT,
     _REGION_X,
@@ -160,6 +162,9 @@ class TestPanelFiles:
         scores = pl.DataFrame({"iid": ["A"], "score": [1.0]})
         if version is not None:
             scores = scores.with_columns(pl.lit(version, dtype=pl.Int32).alias("scores_version"))
+        # The matched-row manifest beside it is current (#17), so only the version decides here.
+        scores = scores.with_columns(pl.lit(MATCHED_ROWS_VERSION, dtype=pl.Int32).alias("matched_rows_version"))
+        pl.DataFrame({"scoring_row": [0]}).write_parquet(tmp_path / MATCHED_ROWS_FILENAME)
         path = tmp_path / "scores.parquet"
         scores.write_parquet(path)
         assert _cached_scores_current(path) is current

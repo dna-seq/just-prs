@@ -128,10 +128,10 @@ _HARMONIZED_AUROC_PENALTY = 0.05
 #: so with restoration on a whole-genome sample C_wt is ~1.0 for nearly every
 #: score and the coverage part of quality stops separating scores; quality then
 #: rests on the published accuracy.  The unrestored result shows the
-#: observed-only coverage (desk #979, option 1: kept on purpose, since on a
-#: whole-genome VCF an absent locus is a reference call).  Frequency-filled
-#: array loci carry no genotype and never count.  For chips — where coverage
-#: genuinely varies — C_wt tracks real coverage.  0.20 mirrors
+#: observed-only coverage.  Counting them is deliberate: on a whole-genome
+#: VCF an absent locus is a reference call (docs/reference-restoration.md).
+#: Frequency-filled array loci carry no genotype and never count.  For chips —
+#: where coverage genuinely varies — C_wt tracks real coverage.  0.20 mirrors
 #: ``prs_catalog.MIN_RELIABLE_WEIGHT_MASS_COVERAGE`` (below it the percentile is
 #: already flagged unreliable); 0.50 = "well covered" (half the weight mass).
 _MIN_RELIABLE_COVERAGE = 0.20

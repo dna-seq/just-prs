@@ -434,6 +434,29 @@ label — East-Slavic groups form roughly one autosomal cluster. Methodology:
 
 </details>
 
+<details>
+<summary>just-dna-format model modules (strict)</summary>
+
+A compiled [just-dna-format](https://github.com/dna-seq/just-dna-compiler) module
+can carry polygenic and multi-SNP models. just-prs reads one, checks it against
+its manifest, and scores it under the strict contract only: a missing genotype
+stays missing, an absent locus counts as reference only inside positions you say
+were callable, and nothing is filled in from allele frequencies.
+
+```python
+from just_prs import read_module, score_module
+
+module = read_module("path/to/compiled/hirisplex")
+for result in score_module(module, "anton_normalized.parquet", ancestry="EUR"):
+    print(result.model, result.status, result.prediction or result.prs_result)
+```
+
+Below a model's coverage floor there is no score; a multinomial model with one
+missing genotype gives no probabilities. Design and limits:
+[docs/module-consumer-plan.md](docs/module-consumer-plan.md).
+
+</details>
+
 ## Research use only
 
 PRS is a statistical predisposition signal in a studied population — not a

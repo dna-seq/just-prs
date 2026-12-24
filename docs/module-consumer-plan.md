@@ -140,6 +140,12 @@ metaprs_cad; the compiler's local build output, so no test reads them).
   intercept row is refused (no example has one); a Catalog term has no REF, so `score_module` takes a
   `reference_universe` for it, as the engines do; `prs_catalog.published_percentile()` is `percentile_full`'s
   tier 0/1 without a catalog instance.
+- **Not yet exercised by a test (2026-12-24):** strand flips on a bound model (`_model_flips`, and the complement
+  back to the term in `_term_statuses`; the examples' bound score has no flip rows passed); an indel term matched to
+  a sample record (anton has no call at the MC1R insertion, so its placement is checked and its dose is not); an
+  unplaced term (both examples place every term); a mixed-case model handle (the compiler compares handles
+  case-folded, the reader exactly: the hash gate then refuses, it does not mis-score). One synthetic-genotype test
+  covers the first three; until it exists they are unverified.
 
 ## B. Fixes that stand either way
 

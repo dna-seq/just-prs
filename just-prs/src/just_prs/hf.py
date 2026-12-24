@@ -140,6 +140,7 @@ def _hf_download_with_retry(
     """``hf_hub_download`` with retry on 429 / transient errors."""
     import logging
 
+    from huggingface_hub.errors import EntryNotFoundError
     from huggingface_hub.utils import HfHubHTTPError
 
     _configure_hf_timeouts(HF_DOWNLOAD_TIMEOUT_SEC)
@@ -155,6 +156,12 @@ def _hf_download_with_retry(
                 token=token,
                 revision=revision,
             )
+        except EntryNotFoundError:
+            # Not on the Hub, or (LocalEntryNotFoundError, a FileNotFoundError) the Hub is
+            # unreachable and no local copy exists: hf_hub_download already retried the
+            # connection, so retrying here only adds minutes offline. Callers that treat a
+            # missing file as "not published" catch it.
+            raise
         except HfHubHTTPError as exc:
             last_exc = exc
             status = getattr(getattr(exc, "response", None), "status_code", None)

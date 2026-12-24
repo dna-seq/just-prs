@@ -244,3 +244,36 @@ def test_risk_metadata_pull_of_an_unpublished_file_returns_none_and_leaves_nothi
 
     assert pull(local, token="unused") is None
     assert list(local.iterdir()) == []
+
+
+@pytest.mark.parametrize(
+    ("module_name", "pull_name"),
+    [
+        ("just_prs.prevalence", "pull_prevalence_from_hf"),
+        ("just_prs.heritability", "pull_heritability_from_hf"),
+    ],
+)
+def test_risk_metadata_pull_offline_returns_none_at_once(tmp_path, monkeypatch, module_name, pull_name):
+    """Offline, hf_hub_download raises LocalEntryNotFoundError (a FileNotFoundError): the
+    catalog falls back to an empty table, so the pull must return None, not retry and raise."""
+    import importlib
+
+    from huggingface_hub.errors import LocalEntryNotFoundError
+
+    import just_prs.hf as hf_mod
+
+    calls: list[str] = []
+
+    def _offline(repo_id, filename, repo_type="dataset", local_dir=None, token=None, revision=None):
+        calls.append(filename)
+        (Path(local_dir) / filename).parent.mkdir(parents=True, exist_ok=True)
+        raise LocalEntryNotFoundError("Hub unreachable and no local copy")
+
+    monkeypatch.setattr(hf_mod, "hf_hub_download", _offline)
+    monkeypatch.setattr(hf_mod.time, "sleep", lambda _s: None)
+    pull = getattr(importlib.import_module(module_name), pull_name)
+    local = tmp_path / "metadata"
+
+    assert pull(local, token="unused") is None
+    assert len(calls) == 1
+    assert list(local.iterdir()) == []

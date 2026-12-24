@@ -27,8 +27,42 @@ taken only as an opt-in strict mode, never as a change of the default.
 | A3 (3) | `variants_matched` counts assumed hom-ref and MAF-filled loci | Still so; the parts are already split (`variants_observed`, `variants_assumed_hom_ref`, `variants_maf_filled`) | Done in 8e938f0 (just-prs main, unreleased): new `variants_callable_reference`; under strict `variants_assumed_hom_ref` is 0 and `variants_matched` / weight-mass coverage count observed calls plus callable reference only. A partial strict score (coverage below 1) gets no reference-panel percentile from `enrich_prs_result`; since A4 it carries matched-terms statistics. `PRSResult.scoring_contract` names the contract; default counts unchanged |
 | A4 (5) | Theoretical mean/SD sums every row with a frequency, matched or not (`_scoring_theoretical_stats`) | Still so | Done (just-prs main, unreleased): under strict the mean/SD sum over exactly the matched terms (observed calls and callable reference), each with its copies (a man's non-PAR X, Y, MT once), `percentile_method` `theoretical_matched_terms`, `PRSResult.theoretical_basis` `matched_terms`; withheld for per-dosage weights, no frequencies, a matched term without a frequency, or two matched terms at one site. `enrich_prs_result` keeps that percentile for a partial score, marked unreliable, and still adds no reference-panel or per-population one. The default path does pair a partial sum with full-score statistics: filed as B4 |
 | A5 (6) | A bound model marked `catalog_identical: false` scores from the module's terms, never the Catalog file or a precomputed public result, and inherits no Catalog calibration or risk | `resolve_official_prs` has no notion of a module binding | Take: the strict mode never calls `resolve_official_prs` for such a model |
-| A6 (7) | A multinomial evaluator (intercepts, a reference class, softmax) for IrisPlex-style models | Does not exist | Take as a new evaluator; design after A1 |
+| A6 (7) | A multinomial evaluator (intercepts, a reference class, softmax) for IrisPlex-style models | Does not exist | Design below (2026-12-24); built as a pure evaluator, unwired until A5 |
 | A7 (8) | Empirical quantile brackets (ties, open tails) instead of a normal CDF; an externally published mean/SD is labelled `theoretical` | `percentile_full` uses `_norm_cdf` everywhere; the passed mean/SD path sets `method = "theoretical"`. Published curves carry p5..p95, not per-person scores | Done (just-prs main, unreleased): `percentile_full(quantiles=...)` gives a bracket between published levels (`published_quantiles`; open tails to 0 / 100; a score equal to a quantile is bounded by its neighbours; no normal CDF, no interpolation), from the pure `just_prs.quantile_bracket`; a passed mean/SD is `published_statistics` unless the caller sets `statistics_basis="theoretical"`; both are withheld from a partial sum (coverage below 1). The reference-panel tier keeps its normal CDF. Changed for any caller passing a mean/SD (none in this workspace, just-dna-lite or just-prs-mcp, 2026-12-24): its label is now `published_statistics`, and below full coverage it gets no percentile. Unwired until a module reader exists (A5) |
+
+### A6 design: the multinomial evaluator (2026-12-24)
+
+Read from just-dna-compiler `docs/CONSUMING.md` ("Match the genotype, then count the effect allele", "Report a missing
+genotype as missing"), `docs/SCHEMAS.md` (published prediction models, `multinomial_logit`, `versus`, `covariate`) and
+its `reference_examples/hirisplex/` (Walsh 2014's eye, hair and hair-shade models, D18).
+
+- **Where:** a new pure module `just_prs.multinomial`, no I/O and no catalog, like `just_prs.quantile_bracket`. It
+  evaluates; it does not read a module (A5) and does not genotype a sample.
+- **Model:** `MultinomialModel(reference_class, equations)`; each non-reference class has one `MultinomialEquation`
+  with its required `intercept` (the `covariate=constant` row, the format's only covariate; never defaulted, since a module may not invent one, D18: a caller with a genuinely intercept-free equation passes 0.0) and its `terms`, each a
+  `MultinomialTerm(locus, effect_allele, coefficient)`, one counted allele per row as the format keys them. The
+  reference class has no equation (its `versus` is empty) and a linear predictor of zero. Refused at construction:
+  no non-reference class, an equation for the reference class, a non-finite coefficient or intercept, one
+  `(locus, effect_allele)` listed twice in one equation.
+- **Input:** dosages keyed by `(locus, effect_allele)`: copies of the counted allele at the sample's ploidy (0, 1 or 2;
+  0 or 1 where one copy is carried), or None when the genotype is missing. A term shared by several equations reads one
+  dosage. Dosages are whole copy counts: a fraction is an imputed dosage and is refused, as is anything outside {0, 1, 2}. Matching a sample's calls to these keys (allele-aware,
+  strand, karyotype, callability proven as in strict A2) is the module reader's job, through the strict path.
+- **Every term is required** (SCHEMAS: "A multinomial model requires every term"): any term without a dosage gives no
+  prediction (no probabilities and no linear predictors: a predictor over some terms is a partial sum), with the
+  missing keys listed. Never a partial softmax, never a frequency fill, never a renormalised
+  subset of classes.
+- **Output:** `MultinomialPrediction`: `probabilities` per class (reference class included, summing to 1),
+  `linear_predictors`, `missing_terms`, `complete`. One softmax over all classes, computed with the largest predictor
+  subtracted, so a large coefficient cannot overflow. No predicted class, threshold or calibration: a module's own
+  interpretation rules (IrisPlex's 0.7) are the module's, not the evaluator's.
+- **Ground truth:** with every dosage 0, HIrisPlex's three models must give the workbook's printed probabilities
+  (README, "Checked against the authors' own predictions"): eye 0.858156 / 0.080703 / 0.061142, hair 0.742506 /
+  0.217572 / 0.001905 / 0.038017, shade 0.949152 / 0.050848 (two classes: the softmax must equal the logistic). That
+  checks intercepts only, so the coefficients are checked by an invariant: the eye model re-expressed against another
+  reference class gives the same probabilities for every genotype of its six loci. A predictor near 800 must not
+  overflow. The numbers used are published facts (Walsh 2014, PMID 24528593, Supplementary Table 3; no licence
+  stated), copied into the test with that citation, nothing more than the tests use.
 
 ## B. Fixes that stand either way
 

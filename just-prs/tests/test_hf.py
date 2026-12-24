@@ -277,3 +277,25 @@ def test_risk_metadata_pull_offline_returns_none_at_once(tmp_path, monkeypatch, 
     assert pull(local, token="unused") is None
     assert len(calls) == 1
     assert list(local.iterdir()) == []
+
+
+def test_an_unreachable_hub_is_an_error_not_a_missing_file(tmp_path, monkeypatch):
+    """A curves pull skips a sidecar that is not published; offline it must fail whole,
+    never keep the curves and drop the sidecar."""
+    from huggingface_hub.errors import EntryNotFoundError, LocalEntryNotFoundError
+
+    import just_prs.hf as hf_mod
+    from just_prs.hf import HfUnreachableError, pull_reference_distributions
+
+    def _curves_then_offline(repo_id, filename, repo_type="dataset", local_dir=None, token=None, revision=None):
+        dest = Path(local_dir) / filename
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        if filename.endswith("_distributions.parquet"):
+            pl.DataFrame({"pgs_id": ["PGS000001"]}).write_parquet(dest)
+            return str(dest)
+        raise LocalEntryNotFoundError("connection dropped")
+
+    monkeypatch.setattr(hf_mod, "hf_hub_download", _curves_then_offline)
+    with pytest.raises(HfUnreachableError):
+        pull_reference_distributions(tmp_path / "percentiles", token="unused")
+    assert not issubclass(HfUnreachableError, EntryNotFoundError)

@@ -19,6 +19,7 @@ from eliot import start_action
 from just_prs.hf import (
     DEFAULT_HF_CATALOG_REPO,
     HF_DATA_PREFIX,
+    HfUnreachableError,
     _configure_hf_timeouts,
     _pull_flat,
     _resolve_token,
@@ -307,7 +308,7 @@ def pull_prevalence_from_hf(
         local_dir.mkdir(parents=True, exist_ok=True)
         try:
             return _pull_flat(repo_id, hf_path, local_dir, resolved_token)
-        except (EntryNotFoundError, RepositoryNotFoundError):
+        except (EntryNotFoundError, RepositoryNotFoundError, HfUnreachableError):
             logger.debug("trait_prevalence.parquet not found on HF (%s)", repo_id)
             return None
 

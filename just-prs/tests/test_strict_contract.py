@@ -312,32 +312,146 @@ class TestRefusals:
             )
 
 
-@pytest.mark.parametrize("engine", ENGINES)
-class TestPartialStatistics:
-    def _case(self, pgs30: pl.DataFrame) -> tuple[list[dict], pl.LazyFrame]:
-        rows = _autosomal(pgs30, 3)
-        return rows, _scoring(rows, [None, None, None], freqs=[0.3, 0.4, 0.2])
+def _hwe(rows: list[dict], freqs: list[float], copies: list[int] | None = None) -> tuple[float, float]:
+    """Hardy–Weinberg mean and SD of sum(w * dose) over ``rows`` (dose ~ Binomial(copies, f))."""
+    copies = copies or [2] * len(rows)
+    mean = sum(r["effect_weight"] * c * f for r, f, c in zip(rows, freqs, copies))
+    var = sum(r["effect_weight"] ** 2 * c * f * (1 - f) for r, f, c in zip(rows, freqs, copies))
+    return mean, var**0.5
 
-    def test_partial_strict_score_has_no_theoretical_statistics(self, engine: str, tmp_path: Path, pgs30: pl.DataFrame) -> None:
+
+@pytest.mark.parametrize("engine", ENGINES)
+class TestMatchedTermStatistics:
+    """A4: a strict score's theoretical mean/SD cover exactly the terms its sum covers."""
+
+    FREQS = [0.3, 0.4, 0.2, 0.15]
+
+    def _case(self, pgs30: pl.DataFrame) -> tuple[list[dict], pl.LazyFrame]:
+        rows = _autosomal(pgs30, 4)
+        return rows, _scoring(rows, [None, rows[1]["effect_allele"], None, None], freqs=self.FREQS)
+
+    def test_partial_score_is_placed_on_its_matched_terms(
+        self, engine: str, tmp_path: Path, pgs30: pl.DataFrame
+    ) -> None:
         rows, scoring = self._case(pgs30)
         geno = _genotypes([_het(rows[0])])
-        strict = _score(engine, tmp_path, geno, scoring, scoring_contract=STRICT)
+        callable_set = _positions(rows[1:2])  # r1 callable reference; r2, r3 missing
+        strict = _score(engine, tmp_path, geno, scoring, reference_restoration=callable_set, scoring_contract=STRICT)
         default = _score(engine, tmp_path, geno, scoring)
         assert strict.weight_mass_coverage is not None and strict.weight_mass_coverage < 1
-        assert default.theoretical_mean is not None and default.percentile is not None
-        for field in ("theoretical_mean", "theoretical_std", "percentile", "percentile_method",
-                      "z_score", "reference_mean", "reference_std"):
-            assert getattr(strict, field) is None, field
-        assert strict.has_allele_frequencies is True
+        mean, sd = _hwe(rows[:2], self.FREQS[:2])
+        assert strict.theoretical_mean == pytest.approx(mean)
+        assert strict.theoretical_std == pytest.approx(sd)
+        assert strict.z_score == pytest.approx((strict.score - mean) / sd)
+        assert strict.percentile is not None
+        assert strict.percentile_method == "theoretical_matched_terms"
+        assert strict.theoretical_basis == "matched_terms"
+        assert (strict.reference_mean, strict.reference_std) == (strict.theoretical_mean, strict.theoretical_std)
+        # The default still sums every row with a frequency, and says nothing new.
+        assert default.theoretical_mean == pytest.approx(_hwe(rows, self.FREQS)[0])
+        assert default.percentile_method == "theoretical"
+        assert default.theoretical_basis is None
 
-    def test_full_strict_score_keeps_them(self, engine: str, tmp_path: Path, pgs30: pl.DataFrame) -> None:
+    def test_equals_a_full_score_of_just_the_matched_rows(
+        self, engine: str, tmp_path: Path, pgs30: pl.DataFrame, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Ground truth: the partial statistics are the full statistics of a file holding only the matched rows."""
+        rows, scoring = self._case(pgs30)
+        geno = _genotypes([_het(rows[0])])
+        callable_set = _positions(rows[1:2])
+        partial = _score(engine, tmp_path, geno, scoring, reference_restoration=callable_set, scoring_contract=STRICT)
+        only_matched = _scoring(rows[:2], [None, rows[1]["effect_allele"]], freqs=self.FREQS[:2])
+        full = _score(engine, tmp_path, geno, only_matched, reference_restoration=callable_set, scoring_contract=STRICT)
+        assert full.weight_mass_coverage == pytest.approx(1.0)
+        monkeypatch.setenv("PRS_SCORING_JOIN_CHUNK_SIZE", "1")  # one scoring row per DuckDB join
+        chunked = _score("duckdb", tmp_path, geno, scoring, reference_restoration=callable_set, scoring_contract=STRICT)
+        for field in ("score", "theoretical_mean", "theoretical_std", "z_score", "percentile"):
+            assert getattr(partial, field) == pytest.approx(getattr(full, field)), field
+            assert getattr(chunked, field) == pytest.approx(getattr(full, field)), field
+
+    def test_full_score_matches_the_default_statistics(self, engine: str, tmp_path: Path, pgs30: pl.DataFrame) -> None:
         rows, scoring = self._case(pgs30)
         geno = _genotypes([_het(r) for r in rows])
         strict = _score(engine, tmp_path, geno, scoring, scoring_contract=STRICT)
         default = _score(engine, tmp_path, geno, scoring)
         assert strict.weight_mass_coverage == pytest.approx(1.0)
-        assert strict.percentile is not None
-        assert (strict.theoretical_mean, strict.percentile) == (default.theoretical_mean, default.percentile)
+        assert strict.theoretical_mean == pytest.approx(default.theoretical_mean)
+        assert strict.theoretical_std == pytest.approx(default.theoretical_std)
+        assert strict.percentile == pytest.approx(default.percentile)
+        assert strict.percentile_method == "theoretical_matched_terms"
+
+    def test_a_matched_term_without_a_frequency_withholds_them(
+        self, engine: str, tmp_path: Path, pgs30: pl.DataFrame
+    ) -> None:
+        rows = _autosomal(pgs30, 3)
+        scoring = _scoring(rows, [None, None, None], freqs=[0.3, None, 0.2])
+        geno = _genotypes([_het(rows[0]), _het(rows[1])])
+        strict = _score(engine, tmp_path, geno, scoring, scoring_contract=STRICT)
+        for field in ("theoretical_mean", "theoretical_std", "percentile", "percentile_method",
+                      "z_score", "reference_mean", "reference_std", "theoretical_basis"):
+            assert getattr(strict, field) is None, field
+        assert strict.has_allele_frequencies is True
+        # The same gap on an unmatched row does not matter: it is not in the sum.
+        unmatched_gap = _score(engine, tmp_path, _genotypes([_het(rows[0]), _het(rows[2])]), scoring, scoring_contract=STRICT)
+        assert unmatched_gap.theoretical_mean == pytest.approx(_hwe([rows[0], rows[2]], [0.3, 0.2])[0])
+
+    def test_a_fixed_allele_adds_its_dose_to_the_mean(self, engine: str, tmp_path: Path, pgs30: pl.DataFrame) -> None:
+        rows = _autosomal(pgs30, 2)
+        scoring = _scoring(rows, [None, None], freqs=[0.3, 1.0])
+        geno = _genotypes([_het(rows[0]), _het(rows[1])])
+        strict = _score(engine, tmp_path, geno, scoring, scoring_contract=STRICT)
+        assert strict.theoretical_mean == pytest.approx(2 * 0.3 * rows[0]["effect_weight"] + 2 * rows[1]["effect_weight"])
+        assert strict.theoretical_std == pytest.approx(_hwe(rows[:1], [0.3])[1])
+
+    def test_two_matched_terms_at_one_site_withhold_them(
+        self, engine: str, tmp_path: Path, pgs30: pl.DataFrame
+    ) -> None:
+        row = _autosomal(pgs30, 1)[0]
+        third = next(b for b in "ACGT" if b not in (row["effect_allele"], row["other_allele"]))
+        second = {**row, "effect_allele": third, "effect_weight": 0.5}
+        scoring = _scoring([row, second], [row["other_allele"]] * 2, freqs=[0.3, 0.1])
+        # A multi-allelic record carrying both effect alleles: both rows are matched.
+        site = (str(row["chr_name"]), int(row["chr_position"]))
+        both = _genotypes([(*site, row["other_allele"], f"{row['effect_allele']},{third}", "1/2")])
+        strict = _score(engine, tmp_path, both, scoring, scoring_contract=STRICT)
+        assert strict.variants_matched == 2
+        assert strict.theoretical_mean is None and strict.percentile is None
+        # A biallelic record matches both rows too (the second with dose 0): still two
+        # dependent terms at one site.
+        one = _genotypes([(*site, row["other_allele"], row["effect_allele"], "0/1")])
+        biallelic = _score(engine, tmp_path, one, scoring, scoring_contract=STRICT)
+        assert biallelic.variants_matched == 2
+        assert biallelic.theoretical_mean is None
+        # The file's first row alone at that site gets its statistics.
+        alone = _score(engine, tmp_path, one, _scoring([row], [row["other_allele"]], freqs=[0.3]),
+                       scoring_contract=STRICT)
+        assert alone.theoretical_mean == pytest.approx(_hwe([row], [0.3])[0])
+
+    def test_a_mans_x_term_counts_one_copy(self, engine: str, tmp_path: Path, pgs30: pl.DataFrame) -> None:
+        x_row = pgs30.filter(pl.col("chr_name") == "X").head(1).to_dicts()[0]
+        rows = [*_autosomal(pgs30, 1), x_row]
+        scoring = _scoring(rows, [None, x_row["effect_allele"]], freqs=[0.3, 0.4])
+        geno = _genotypes([_het(rows[0])])
+        strict = _score(
+            engine, tmp_path, geno, scoring, scoring_contract=STRICT,
+            reference_restoration=_positions([x_row]), sample_karyotype=Karyotype.XY,
+        )
+        mean, sd = _hwe(rows, [0.3, 0.4], copies=[2, 1])
+        assert strict.theoretical_mean == pytest.approx(mean)
+        assert strict.theoretical_std == pytest.approx(sd)
+
+    def test_per_dosage_weights_get_none(self, engine: str, tmp_path: Path, pgs30: pl.DataFrame) -> None:
+        rows = _autosomal(pgs30, 2)
+        scoring = (
+            _scoring(rows, [None, None], freqs=[0.3, 0.4])
+            .drop("effect_weight")
+            .with_columns(
+                pl.lit(0.0).alias("dosage_0_weight"), pl.lit(0.1).alias("dosage_1_weight"),
+                pl.lit(0.3).alias("dosage_2_weight"),
+            )
+        )
+        strict = _score(engine, tmp_path, _genotypes([_het(rows[0])]), scoring, scoring_contract=STRICT)
+        assert strict.theoretical_mean is None and strict.percentile is None
 
 
 class TestCatalog:
@@ -387,6 +501,26 @@ class TestCatalog:
         assert enriched_strict.percentile is None
         assert enriched_strict.z_score is None
         assert enriched_strict.all_population_percentiles == ""
+
+
+    def test_partial_strict_score_keeps_its_matched_terms_percentile(self, tmp_path: Path, pgs30: pl.DataFrame) -> None:
+        """Enrichment keeps the A4 percentile, labelled, and adds no reference-panel one."""
+        catalog = PRSCatalog(cache_dir=resolve_cache_dir())
+        rows = _autosomal(pgs30, 3)
+        scoring = _scoring(rows, [None, None, None], freqs=[0.3, 0.4, 0.2])
+        strict = compute_prs(
+            vcf_path="", scoring_file=scoring, genotypes_lf=_genotypes([_het(rows[0])]).lazy(),
+            genotype_input_mode="variant_only", sample_karyotype=Karyotype.XX,
+            pgs_id="PGS000030", scoring_contract=STRICT,
+        )
+        assert strict.percentile_method == "theoretical_matched_terms"
+        enriched = enrich_prs_result(strict, catalog, catalog.best_performance().collect())
+        assert enriched.percentile == strict.percentile
+        assert enriched.percentile_method == "theoretical_matched_terms"
+        assert enriched.z_score == pytest.approx(strict.z_score)
+        assert enriched.all_population_percentiles == ""
+        assert enriched.percentile_reliable is False
+        assert "scored variants" in enriched.percentile_caveat
 
 
 def _anton_parquet() -> Path:

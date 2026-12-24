@@ -945,6 +945,134 @@ def strict_coverage_is_full(weight_mass_coverage: float | None) -> bool:
     return weight_mass_coverage is not None and weight_mass_coverage >= 1.0 - _FULL_COVERAGE_TOLERANCE
 
 
+MATCHED_TERMS_PERCENTILE_METHOD = "theoretical_matched_terms"
+"""``percentile_method`` of a strict score placed on a theoretical distribution
+recomputed over exactly its matched terms (just-dna-format D14: a reference the
+consumer recomputes over the matched terms, labelled with its basis and coverage)."""
+
+MATCHED_TERMS_BASIS = "matched_terms"
+"""``PRSResult.theoretical_basis`` of statistics summed over the matched terms only."""
+
+
+@dataclass
+class _MatchedTermSums:
+    """Additive sums of the matched-terms theoretical statistics (strict contract, A4).
+
+    A matched term is a row that contributed a dose: an observed call, or a
+    callable reference. Its expected dose is ``_dose_scale * _ploidy * f`` and its
+    variance ``_dose_scale^2 * _ploidy * f * (1 - f)`` (Hardy–Weinberg, independent
+    loci), so a man's non-PAR X, Y and MT terms count the copies the score counts.
+    ``shared_sites`` counts matched rows per site that the scoring file lists more
+    than once: two counted alleles at one site have dependent dosages.
+    """
+
+    mean: float = 0.0
+    variance: float = 0.0
+    n_with_frequency: int = 0
+    n_missing_frequency: int = 0
+    shared_sites: dict[str, int] = field(default_factory=dict)
+
+    def add(self, other: _MatchedTermSums) -> None:
+        self.mean += other.mean
+        self.variance += other.variance
+        self.n_with_frequency += other.n_with_frequency
+        self.n_missing_frequency += other.n_missing_frequency
+        for site, count in other.shared_sites.items():
+            self.shared_sites[site] = self.shared_sites.get(site, 0) + count
+
+
+def _matched_terms_statistics(
+    sums: _MatchedTermSums | None, *, pgs_id: str, dosage_weight: bool, has_frequency_column: bool,
+) -> tuple[float, float] | None:
+    """Mean and SD over the matched terms, or None (logged) when they would not be exact.
+
+    Withheld rather than approximated: per-dosage weights (no single beta), a file
+    without frequencies, no matched term, a matched non-zero-weight term without a
+    frequency in [0, 1] (the sum and its reference would cover different terms), and
+    two matched terms at one site (dependent dosages; the compiler withholds its
+    analytic reference there too, just-dna-compiler ``docs/CONSUMING.md``).
+    """
+    reason: str | None = None
+    if dosage_weight:
+        reason = "per_dosage_weights"
+    elif not has_frequency_column or sums is None:
+        reason = "no_allele_frequencies"
+    elif sums.n_missing_frequency > 0:
+        reason = "matched_term_without_frequency"
+    elif any(count > 1 for count in sums.shared_sites.values()):
+        reason = "matched_terms_share_a_site"
+    elif sums.n_with_frequency == 0:
+        reason = "no_matched_terms"
+    if reason is not None:
+        log_message(
+            message_type="prs:matched_terms_statistics_withheld",
+            pgs_id=pgs_id,
+            reason=reason,
+            n_missing_frequency=None if sums is None else sums.n_missing_frequency,
+        )
+        return None
+    assert sums is not None
+    return sums.mean, math.sqrt(sums.variance) if sums.variance > 0 else 0.0
+
+
+def _polars_matched_term_sums(joined: pl.LazyFrame, multi_row_sites: pl.DataFrame) -> _MatchedTermSums:
+    """:class:`_MatchedTermSums` of the polars engine's resolved rows."""
+    weight = pl.col("effect_weight")
+    freq = pl.col("allelefrequency_effect")
+    scale = pl.col("_dose_scale").cast(pl.Float64)
+    copies = pl.col("_ploidy").cast(pl.Float64)
+    matched = (
+        pl.col("resolved_dosage").is_not_null()
+        & pl.col("is_maf_filled").not_()
+        & weight.is_not_null()
+        & (weight != 0.0)
+    )
+    usable = freq.is_not_null() & (freq >= 0.0) & (freq <= 1.0)
+    row = joined.select(
+        pl.when(matched & usable).then(weight * scale * copies * freq).otherwise(0.0).sum().alias("mean"),
+        pl.when(matched & usable)
+        .then(weight.pow(2) * scale.pow(2) * copies * freq * (1.0 - freq))
+        .otherwise(0.0)
+        .sum()
+        .alias("variance"),
+        (matched & usable).cast(pl.Int64).sum().alias("n_with"),
+        (matched & usable.not_()).cast(pl.Int64).sum().alias("n_missing"),
+    ).collect()
+    shared: dict[str, int] = {}
+    if multi_row_sites.height:
+        counts = (
+            joined.filter(matched)
+            .join(
+                multi_row_sites.lazy(),
+                left_on=["chr_name_norm", "chr_pos_norm"],
+                right_on=["chrom", "pos"],
+                how="semi",
+            )
+            .group_by("chr_name_norm", "chr_pos_norm")
+            .agg(pl.len().alias("_n"))
+            .collect()
+        )
+        shared = {f"{c}:{p}": int(n) for c, p, n in counts.iter_rows()}
+    return _MatchedTermSums(
+        mean=float(row["mean"][0] or 0.0),
+        variance=float(row["variance"][0] or 0.0),
+        n_with_frequency=int(row["n_with"][0] or 0),
+        n_missing_frequency=int(row["n_missing"][0] or 0),
+        shared_sites=shared,
+    )
+
+
+def _multi_row_sites(scoring_norm: pl.LazyFrame) -> pl.DataFrame:
+    """Sites (``chrom``, ``pos``) the scoring file lists on more than one row."""
+    return (
+        scoring_norm.group_by("chr_name_norm", "chr_pos_norm")
+        .agg(pl.len().alias("_n"))
+        .filter(pl.col("_n") > 1)
+        .select(pl.col("chr_name_norm").alias("chrom"), pl.col("chr_pos_norm").alias("pos"))
+        .collect()
+    )
+
+
 def _callable_positions(reference_restoration: RestorationScope | None) -> pl.LazyFrame | None:
     """The strict contract's callable set: unique ``(chrom, pos)``, or None without one.
 
@@ -1425,18 +1553,28 @@ def compute_prs(
         reference_mean: float | None = None
         reference_std: float | None = None
 
-        stats = _compute_theoretical_stats(scoring_norm, schema_names)
-        # Until A4 sums the statistics over matched terms only, a partial strict sum
-        # carries no full-score statistic.
-        withhold_stats = strict and not strict_coverage_is_full(weight_mass_coverage)
-        if stats is not None and withhold_stats:
-            has_freqs = True
-            log_message(
-                message_type="prs:strict_partial_statistics_withheld",
-                pgs_id=pgs_id,
-                weight_mass_coverage=weight_mass_coverage,
+        theoretical_basis: str | None = None
+        if strict:
+            # Strict (A4): the statistics cover exactly the terms the sum covers.
+            has_freqs = has_maf_col
+            matched_stats = _matched_terms_statistics(
+                _polars_matched_term_sums(joined, _multi_row_sites(scoring_norm))
+                if has_maf_col and not dosage_weight else None,
+                pgs_id=pgs_id, dosage_weight=dosage_weight, has_frequency_column=has_maf_col,
             )
-        elif stats is not None:
+            if matched_stats is not None:
+                theoretical_mean, theoretical_std = matched_stats
+                theoretical_basis = MATCHED_TERMS_BASIS
+                if theoretical_std > 0:
+                    z_score = (prs_score - theoretical_mean) / theoretical_std
+                    percentile = round(_norm_cdf(z_score) * 100.0, 2)
+                    percentile_method = MATCHED_TERMS_PERCENTILE_METHOD
+                    reference_mean = theoretical_mean
+                    reference_std = theoretical_std
+            stats = None
+        else:
+            stats = _compute_theoretical_stats(scoring_norm, schema_names)
+        if stats is not None:
             mean, std, n_with_freq = stats
             has_freqs = True
             theoretical_mean = mean
@@ -1486,6 +1624,7 @@ def compute_prs(
             build_mismatch=build_mismatch,
             trait_reported=trait_reported,
             has_allele_frequencies=has_freqs,
+            theoretical_basis=theoretical_basis,
             model_flags=model_flags,
             **_karyotype_result_fields(karyotype, x_coding, variants_hemizygous, variants_counted_once),
             theoretical_mean=theoretical_mean,
@@ -1702,6 +1841,7 @@ class _DuckDbScoreAgg:
     variants_hemizygous: int = 0
     variants_counted_once: int = 0
     variants_callable_reference: int = 0
+    matched_terms: _MatchedTermSums | None = None
 
     def add(self, other: _DuckDbScoreAgg) -> None:
         self.prs_score += other.prs_score
@@ -1719,6 +1859,10 @@ class _DuckDbScoreAgg:
         self.variants_hemizygous += other.variants_hemizygous
         self.variants_counted_once += other.variants_counted_once
         self.variants_callable_reference += other.variants_callable_reference
+        if other.matched_terms is not None:
+            if self.matched_terms is None:
+                self.matched_terms = _MatchedTermSums()
+            self.matched_terms.add(other.matched_terms)
 
 
 def _scoring_weight_mass_total(scoring_norm: pl.LazyFrame, *, dosage_weight: bool) -> float:
@@ -1773,6 +1917,7 @@ def _scoring_theoretical_stats(
 
 
 _DUCKDB_SCORING_RELATION = "scoring_resolved"
+_DUCKDB_MULTI_ROW_SITES = "_prs_multi_row_sites"
 
 
 def _duckdb_universe_sql(
@@ -1857,7 +2002,34 @@ def _duckdb_score_registered(
     counter_sql: str,
     weighted_sql: str,
     variant_mass_sql: str,
+    matched_terms: bool = False,
+    multi_row_sites: bool = False,
 ) -> _DuckDbScoreAgg:
+    matched_sql = ""
+    if matched_terms:
+        matched = (
+            "resolved_dosage IS NOT NULL AND variants_maf_filled = 0"
+            " AND s.effect_weight IS NOT NULL AND s.effect_weight <> 0"
+        )
+        usable = (
+            "s.allelefrequency_effect IS NOT NULL"
+            " AND s.allelefrequency_effect >= 0 AND s.allelefrequency_effect <= 1"
+        )
+        shared = (
+            f"LIST(s.chr_name_norm || ':' || CAST(s.chr_pos_norm AS VARCHAR)) FILTER (WHERE {matched}"
+            f" AND EXISTS (SELECT 1 FROM {_DUCKDB_MULTI_ROW_SITES} d"
+            " WHERE d.chrom = s.chr_name_norm AND d.pos = s.chr_pos_norm))"
+            if multi_row_sites else "CAST([] AS VARCHAR[])"
+        )
+        matched_sql = f""",
+            COALESCE(SUM(CASE WHEN {matched} AND {usable}
+                THEN s.effect_weight * s._dose_scale * s._ploidy * s.allelefrequency_effect END), 0.0) AS mt_mean,
+            COALESCE(SUM(CASE WHEN {matched} AND {usable}
+                THEN s.effect_weight * s.effect_weight * s._dose_scale * s._dose_scale * s._ploidy
+                     * s.allelefrequency_effect * (1.0 - s.allelefrequency_effect) END), 0.0) AS mt_variance,
+            COALESCE(SUM(CASE WHEN {matched} AND {usable} THEN 1 ELSE 0 END), 0) AS mt_n_with,
+            COALESCE(SUM(CASE WHEN {matched} AND NOT ({usable}) THEN 1 ELSE 0 END), 0) AS mt_n_missing,
+            {shared} AS mt_shared"""
     row = conn.execute(f"""
         WITH resolved AS (
             SELECT
@@ -1883,11 +2055,24 @@ def _duckdb_score_registered(
             COALESCE(SUM(CASE WHEN resolved_dosage IS NOT NULL AND s._ploidy <> 2 THEN 1 ELSE 0 END), 0) AS variants_hemizygous,
             COALESCE(SUM(CASE WHEN resolved_dosage IS NOT NULL AND s._ploidy <> 2 AND s._dose_scale = 1 THEN 1 ELSE 0 END), 0)
                 AS variants_counted_once,
-            COALESCE(SUM(variants_callable_reference), 0) AS variants_callable_reference
+            COALESCE(SUM(variants_callable_reference), 0) AS variants_callable_reference{matched_sql}
         FROM resolved s
     """).fetchone()
     assert row is not None
+    sums: _MatchedTermSums | None = None
+    if matched_terms:
+        shared_sites: dict[str, int] = {}
+        for site in row[19] or []:
+            shared_sites[site] = shared_sites.get(site, 0) + 1
+        sums = _MatchedTermSums(
+            mean=float(row[15] or 0.0),
+            variance=float(row[16] or 0.0),
+            n_with_frequency=int(row[17]),
+            n_missing_frequency=int(row[18]),
+            shared_sites=shared_sites,
+        )
     return _DuckDbScoreAgg(
+        matched_terms=sums,
         prs_score=float(row[0]),
         observed_called=int(row[1]),
         variants_observed=int(row[2]),
@@ -2084,6 +2269,7 @@ def compute_prs_duckdb(
                 conn.register("genotypes_tbl", geno_mode_lf.collect().to_arrow())
                 geno_from = "genotypes_tbl"
         registered_callable = False
+        registered_sites = False
         try:
 
             has_maf_col_ddb = "allelefrequency_effect" in schema_names
@@ -2159,12 +2345,22 @@ def compute_prs_duckdb(
                     0 AS variants_callable_reference
                 """
 
+            # Strict (A4): sum the theoretical statistics over the matched terms.
+            matched_terms = strict and has_maf_col_ddb and not dosage_weight
+            multi_row_sites = False
+            if matched_terms:
+                sites = _multi_row_sites(scoring_norm)
+                if sites.height:
+                    conn.register(_DUCKDB_MULTI_ROW_SITES, sites.to_arrow())
+                    registered_sites = multi_row_sites = True
             score_kwargs = {
                 "join_sql": join_sql,
                 "resolved_dosage_sql": resolved_dosage_sql,
                 "counter_sql": counter_sql,
                 "weighted_sql": weighted_sql,
                 "variant_mass_sql": variant_mass_sql,
+                "matched_terms": matched_terms,
+                "multi_row_sites": multi_row_sites,
             }
             agg = _DuckDbScoreAgg()
             if variants_total == 0:
@@ -2200,8 +2396,11 @@ def compute_prs_duckdb(
         finally:
             if own_conn:
                 conn.close()
-            elif registered_callable:
-                conn.unregister(_DUCKDB_CALLABLE_SCOPE)
+            else:
+                if registered_callable:
+                    conn.unregister(_DUCKDB_CALLABLE_SCOPE)
+                if registered_sites:
+                    conn.unregister(_DUCKDB_MULTI_ROW_SITES)
 
         prs_score = agg.prs_score
         observed_called = agg.observed_called
@@ -2230,27 +2429,30 @@ def compute_prs_duckdb(
         z_score: float | None = None
         reference_mean: float | None = None
         reference_std: float | None = None
-        has_freqs, theoretical_mean, theoretical_std = _scoring_theoretical_stats(
-            scoring_norm, schema_names
-        )
+        theoretical_basis: str | None = None
+        if strict:
+            # Strict (A4): the statistics cover exactly the terms the sum covers.
+            has_freqs = has_maf_col_ddb
+            matched_stats = _matched_terms_statistics(
+                agg.matched_terms if matched_terms else None,
+                pgs_id=pgs_id, dosage_weight=dosage_weight, has_frequency_column=has_maf_col_ddb,
+            )
+            if matched_stats is not None:
+                theoretical_mean, theoretical_std = matched_stats
+                theoretical_basis = MATCHED_TERMS_BASIS
+        else:
+            has_freqs, theoretical_mean, theoretical_std = _scoring_theoretical_stats(
+                scoring_norm, schema_names
+            )
         weight_mass_coverage = (
             # Two float sums over the same rows can differ in the last digit.
             min(weight_mass_matched / weight_mass_total, 1.0) if weight_mass_total > 0 else None
         )
-        if strict and has_freqs and not strict_coverage_is_full(weight_mass_coverage):
-            # Until A4 sums the statistics over matched terms only, a partial strict
-            # sum carries no full-score statistic.
-            theoretical_mean = theoretical_std = None
-            log_message(
-                message_type="prs:strict_partial_statistics_withheld",
-                pgs_id=pgs_id,
-                weight_mass_coverage=weight_mass_coverage,
-            )
         if has_freqs and theoretical_mean is not None and theoretical_std is not None:
             if theoretical_std > 0:
                 z = (prs_score - theoretical_mean) / theoretical_std
                 percentile = round(_norm_cdf(z) * 100.0, 2)
-                percentile_method = "theoretical"
+                percentile_method = MATCHED_TERMS_PERCENTILE_METHOD if strict else "theoretical"
                 z_score = z
                 reference_mean = theoretical_mean
                 reference_std = theoretical_std
@@ -2293,6 +2495,7 @@ def compute_prs_duckdb(
             build_mismatch=build_mismatch,
             trait_reported=trait_reported,
             has_allele_frequencies=has_freqs,
+            theoretical_basis=theoretical_basis,
             model_flags=model_flags,
             **_karyotype_result_fields(karyotype, x_coding, variants_hemizygous, variants_counted_once),
             theoretical_mean=theoretical_mean,

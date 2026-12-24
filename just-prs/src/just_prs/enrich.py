@@ -13,7 +13,7 @@ import polars as pl
 
 from just_prs.absolute_risk import _norm_ppf
 from just_prs.models import EnrichedPRSResult, PRSResult
-from just_prs.prs import ScoringContract, strict_coverage_is_full
+from just_prs.prs import MATCHED_TERMS_PERCENTILE_METHOD, ScoringContract, strict_coverage_is_full
 from just_prs.prs_catalog import MIN_RELIABLE_WEIGHT_MASS_COVERAGE
 from just_prs.quality import (
     classify_model_quality,
@@ -107,11 +107,17 @@ def enrich_prs_result(
     percentile_allowed = _percentile_allowed(
         result.weight_mass_coverage, result.match_rate
     )
-    # A partial strict sum carries no full-score statistic (until A4 adds
-    # matched-terms statistics): no reference percentile, for any population.
+    # A partial strict sum carries no full-score statistic: no reference
+    # percentile, for any population. Its own percentile against a distribution
+    # recomputed over exactly its matched terms (A4) is kept, labelled as such.
     strict_partial = (
         result.scoring_contract == ScoringContract.STRICT
         and not strict_coverage_is_full(result.weight_mass_coverage)
+    )
+    matched_terms_percentile = (
+        strict_partial
+        and result.percentile is not None
+        and result.percentile_method == MATCHED_TERMS_PERCENTILE_METHOD
     )
     if strict_partial:
         percentile_allowed = False
@@ -128,7 +134,16 @@ def enrich_prs_result(
     ref_panel: str | None = None
     pct_reliable = True
     pct_caveat = ""
-    if not percentile_allowed:
+    if matched_terms_percentile:
+        coverage_pct = (result.weight_mass_coverage or 0.0) * 100
+        pct_reliable = False
+        pct_caveat = (
+            f"Strict scoring: the scored variants carry {coverage_pct:.0f}% of this score's "
+            "effect-weight mass. The percentile places the partial sum on a theoretical "
+            "distribution recomputed from the scoring file's allele frequencies over those "
+            "variants only; it is not a published or reference-panel population percentile."
+        )
+    elif not percentile_allowed:
         pct_value = None
         pct_method = "strict_partial_score" if strict_partial else "insufficient_coverage"
         z_val = None

@@ -834,7 +834,7 @@ def compute(
         result.computation_source = result.computation_source or "computed"
         results: list[PRSResult] = [result]
         if strict and not strict_coverage_is_full(result.weight_mass_coverage):
-            # A partial strict sum carries no full-score statistic (until A4).
+            # A partial strict sum carries no full-score statistic, so no 1000G percentile.
             console.print(
                 "[yellow]Strict: this score covers only part of its weight mass, so no "
                 "1000G percentile is given.[/yellow]"

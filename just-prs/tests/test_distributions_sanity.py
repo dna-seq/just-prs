@@ -315,7 +315,8 @@ class TestStoredDistributionsSanity:
     """Validate the on-disk distributions parquet for anomalies."""
 
     @pytest.fixture(scope="class")
-    def dist_df(self) -> pl.DataFrame:
+    @classmethod
+    def dist_df(cls) -> pl.DataFrame:
         return _load_distributions()
 
     def test_all_superpopulations_present(self, dist_df: pl.DataFrame) -> None:
@@ -405,7 +406,8 @@ class TestStoredScoresVsFreshScoring:
     SAMPLE_PGS_IDS = ["PGS000001", "PGS000977"]
 
     @pytest.fixture(scope="class")
-    def ref_dir(self) -> Path:
+    @classmethod
+    def ref_dir(cls) -> Path:
         return reference_panel_dir(CACHE_DIR, panel="1000g")
 
     @pytest.mark.parametrize("pgs_id", SAMPLE_PGS_IDS)
@@ -563,11 +565,13 @@ class TestPercentileWithRealDistributions:
     """Verify percentile computation using real reference distributions."""
 
     @pytest.fixture(scope="class")
-    def dist_lf(self) -> pl.LazyFrame:
+    @classmethod
+    def dist_lf(cls) -> pl.LazyFrame:
         return pl.scan_parquet(DIST_PATH)
 
     @pytest.fixture(scope="class")
-    def first_valid_pgs(self, dist_lf: pl.LazyFrame) -> tuple[str, float, float]:
+    @classmethod
+    def first_valid_pgs(cls, dist_lf: pl.LazyFrame) -> tuple[str, float, float]:
         """Find first PGS ID with a valid EUR distribution (finite, std > 0)."""
         rows = (
             dist_lf.filter(

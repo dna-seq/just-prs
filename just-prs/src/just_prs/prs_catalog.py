@@ -2345,84 +2345,56 @@ class PRSCatalog:
         reference_sex: str | None = None
         reference_x_coding: str | None = None
 
-        bracket: QuantileBracket | None = None
-        basis = PercentileMethod(statistics_basis)
-        if basis not in (PercentileMethod.PUBLISHED_STATISTICS, PercentileMethod.THEORETICAL):
-            raise ValueError(
-                f"statistics_basis must be 'published_statistics' or 'theoretical', not {basis!r}"
+        if quantiles is not None or (std is not None and std > 0):
+            return published_percentile(
+                prs_score,
+                mean=mean,
+                std=std,
+                quantiles=quantiles,
+                statistics_basis=statistics_basis,
+                weight_mass_coverage=weight_mass_coverage,
             )
-        if quantiles is not None:
-            bracket = quantile_bracket(prs_score, quantiles)
-            method = PercentileMethod.PUBLISHED_QUANTILES
-            if std is not None and std > 0:
-                z = (prs_score - mean) / std
-                ref_mean, ref_std = mean, std
-        elif std is not None and std > 0:
-            z = (prs_score - mean) / std
+        _statistics_basis(statistics_basis)
+        stats = None
+        if karyotype is not None or x_coding is not None:
+            by_sex = self.reference_distributions_by_sex(panel=panel)
+            if by_sex is not None:
+                reference_x_coding = XChromosomeCoding(x_coding or XChromosomeCoding.COPIES).value
+                # A score with no non-PAR X or Y rows has only the both-sexes curve.
+                for reference_sex in dict.fromkeys([reference_curve_sex(karyotype), "all"]):
+                    stats = ancestry_distribution_stats(
+                        pgs_id,
+                        ancestry,
+                        by_sex.filter(
+                            (pl.col("sex") == reference_sex) & (pl.col("x_coding") == reference_x_coding)
+                        ),
+                    )
+                    if stats is not None:
+                        break
+                if stats is None:
+                    reference_sex = reference_x_coding = None
+        if stats is None:
+            ref_lf = self.reference_distributions(panel=panel)
+            stats = ancestry_distribution_stats(pgs_id, ancestry, ref_lf)
+        if stats is None:
+            self._refresh_reference_distributions(panel=panel)
+            ref_lf = self.reference_distributions(panel=panel)
+            stats = ancestry_distribution_stats(pgs_id, ancestry, ref_lf)
+        if stats is not None:
+            ref_mean, ref_std = stats
+            z = (prs_score - ref_mean) / ref_std
             pct = round(_norm_cdf(z) * 100.0, 2)
-            method = basis
-            ref_mean, ref_std = mean, std
+            method = "reference_panel"
         else:
-            stats = None
-            if karyotype is not None or x_coding is not None:
-                by_sex = self.reference_distributions_by_sex(panel=panel)
-                if by_sex is not None:
-                    reference_x_coding = XChromosomeCoding(x_coding or XChromosomeCoding.COPIES).value
-                    # A score with no non-PAR X or Y rows has only the both-sexes curve.
-                    for reference_sex in dict.fromkeys([reference_curve_sex(karyotype), "all"]):
-                        stats = ancestry_distribution_stats(
-                            pgs_id,
-                            ancestry,
-                            by_sex.filter(
-                                (pl.col("sex") == reference_sex) & (pl.col("x_coding") == reference_x_coding)
-                            ),
-                        )
-                        if stats is not None:
-                            break
-                    if stats is None:
-                        reference_sex = reference_x_coding = None
-            if stats is None:
-                ref_lf = self.reference_distributions(panel=panel)
-                stats = ancestry_distribution_stats(pgs_id, ancestry, ref_lf)
-            if stats is None:
-                self._refresh_reference_distributions(panel=panel)
-                ref_lf = self.reference_distributions(panel=panel)
-                stats = ancestry_distribution_stats(pgs_id, ancestry, ref_lf)
-            if stats is not None:
-                ref_mean, ref_std = stats
-                z = (prs_score - ref_mean) / ref_std
-                pct = round(_norm_cdf(z) * 100.0, 2)
-                method = "reference_panel"
-            else:
-                best_df = self.best_performance(pgs_id=pgs_id).collect()
-                if best_df.height > 0:
-                    auroc = best_df.row(0, named=True).get("auroc_estimate")
-                    if auroc is not None and 0.5 < float(auroc) < 1.0:
-                        # AUROC describes discrimination, not the location or scale
-                        # of this raw score. It cannot supply population calibration.
-                        method = "auroc_approx"
+            best_df = self.best_performance(pgs_id=pgs_id).collect()
+            if best_df.height > 0:
+                auroc = best_df.row(0, named=True).get("auroc_estimate")
+                if auroc is not None and 0.5 < float(auroc) < 1.0:
+                    # AUROC describes discrimination, not the location or scale
+                    # of this raw score. It cannot supply population calibration.
+                    method = "auroc_approx"
 
-        published = method in (
-            PercentileMethod.PUBLISHED_STATISTICS, PercentileMethod.PUBLISHED_QUANTILES,
-        )
-        if (
-            published
-            and weight_mass_coverage is not None
-            and not strict_coverage_is_full(weight_mass_coverage)
-        ):
-            return PercentileResult(
-                method=method,
-                reference_mean=ref_mean,
-                reference_std=ref_std,
-                reliable=False,
-                caveat=(
-                    f"Only {weight_mass_coverage * 100:.1f}% of this score's effect-weight mass "
-                    "was matched in this genome. A published reference (mean, SD, quantiles) "
-                    "describes the full score, so it is withheld from this partial sum."
-                ),
-            )
-
-        reliable = pct is not None or bracket is not None
+        reliable = pct is not None
         caveat = "" if reliable else (
             "AUROC alone does not establish the raw-score population mean or SD; "
             "no calibrated population percentile is available."
@@ -2461,8 +2433,6 @@ class PRSCatalog:
         return PercentileResult(
             percentile=pct,
             method=method,
-            percentile_lower=bracket.lower if bracket is not None else None,
-            percentile_upper=bracket.upper if bracket is not None else None,
             z_score=z,
             reference_mean=ref_mean,
             reference_std=ref_std,
@@ -3051,6 +3021,98 @@ class PRSCatalog:
             "audit_error_count": audit_error_count,
             "audit_issues": audit_issues,
         }
+
+
+def _statistics_basis(statistics_basis: str) -> PercentileMethod:
+    basis = PercentileMethod(statistics_basis)
+    if basis not in (PercentileMethod.PUBLISHED_STATISTICS, PercentileMethod.THEORETICAL):
+        raise ValueError(
+            f"statistics_basis must be 'published_statistics' or 'theoretical', not {basis!r}"
+        )
+    return basis
+
+
+def published_percentile(
+    prs_score: float,
+    *,
+    mean: float = 0.0,
+    std: float | None = None,
+    quantiles: Sequence[tuple[float, float]] | None = None,
+    statistics_basis: str = PercentileMethod.PUBLISHED_STATISTICS,
+    weight_mass_coverage: float | None = None,
+) -> PercentileResult:
+    """Tiers 0 and 1 of :meth:`PRSCatalog.percentile_full`: a score against stated values.
+
+    Pure: it reads no catalog, so a module reader (A5) places a model's score against the
+    module's own published references without one. ``quantiles`` give a bracket
+    (``published_quantiles``), else ``std`` > 0 a normal CDF labelled by
+    ``statistics_basis``. A published reference describes the full score, so a
+    ``weight_mass_coverage`` below 1 (one part in 10⁹ tolerated) withholds it; a
+    ``theoretical`` one below ``MIN_RELIABLE_WEIGHT_MASS_COVERAGE`` is marked unreliable.
+    """
+    basis = _statistics_basis(statistics_basis)
+    pct: float | None = None
+    z: float | None = None
+    ref_mean: float | None = None
+    ref_std: float | None = None
+    bracket: QuantileBracket | None = None
+    if quantiles is not None:
+        bracket = quantile_bracket(prs_score, quantiles)
+        method = PercentileMethod.PUBLISHED_QUANTILES
+        if std is not None and std > 0:
+            z = (prs_score - mean) / std
+            ref_mean, ref_std = mean, std
+    elif std is not None and std > 0:
+        z = (prs_score - mean) / std
+        pct = round(_norm_cdf(z) * 100.0, 2)
+        method = basis
+        ref_mean, ref_std = mean, std
+    else:
+        raise ValueError("published_percentile needs quantiles or a positive std")
+
+    published = method in (
+        PercentileMethod.PUBLISHED_STATISTICS, PercentileMethod.PUBLISHED_QUANTILES,
+    )
+    if (
+        published
+        and weight_mass_coverage is not None
+        and not strict_coverage_is_full(weight_mass_coverage)
+    ):
+        return PercentileResult(
+            method=method,
+            reference_mean=ref_mean,
+            reference_std=ref_std,
+            reliable=False,
+            caveat=(
+                f"Only {weight_mass_coverage * 100:.1f}% of this score's effect-weight mass "
+                "was matched in this genome. A published reference (mean, SD, quantiles) "
+                "describes the full score, so it is withheld from this partial sum."
+            ),
+        )
+    reliable = True
+    caveat = ""
+    if (
+        pct is not None
+        and weight_mass_coverage is not None
+        and weight_mass_coverage < MIN_RELIABLE_WEIGHT_MASS_COVERAGE
+    ):
+        reliable = False
+        caveat = (
+            f"Only {weight_mass_coverage * 100:.0f}% of this score's effect-weight mass "
+            f"was matched in this genome (C_wt). The percentile is likely a low-coverage "
+            f"artifact, not an authoritative population position."
+        )
+    return PercentileResult(
+        percentile=pct,
+        method=method,
+        percentile_lower=bracket.lower if bracket is not None else None,
+        percentile_upper=bracket.upper if bracket is not None else None,
+        z_score=z,
+        reference_mean=ref_mean,
+        reference_std=ref_std,
+        reliable=reliable,
+        caveat=caveat,
+    )
 
 
 def _norm_cdf(x: float) -> float:

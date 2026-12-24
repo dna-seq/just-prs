@@ -56,9 +56,9 @@ uv run pytest tests/test_reference_plink2.py -v
 Scores with allele frequency data (PGS000004, PGS000005, PGS000006, PGS000010, PGS000011) are additionally validated for:
 
 - **Score agreement with PLINK2** — the raw PRS score matches PLINK2 within 5% relative difference
-- **Theoretical statistics** — mean and standard deviation computed from allele frequencies match manual row-by-row computation to within 1e-10
+- **Theoretical statistics** — mean and standard deviation sum over exactly the rows the score counted (B4): on the anton genome they match a row-by-row Hardy–Weinberg sum over the rows `extract_prs_contributions` reports as observed or restored hom-ref to within 1e-10, and differ from a sum over every row with a frequency
 - **Percentile consistency** — `percentile = Phi((score - mean) / std) * 100` is verified exactly
-- **Boundary correctness** — monomorphic sites (allele frequency 0.0 or 1.0) are excluded from the theoretical distribution
+- **Boundary correctness** — a fixed allele (frequency 1.0) adds its dose to the mean and no variance, a frequency of 0.0 adds nothing; a matched row with no frequency in [0, 1], two matched rows at one site, or per-dosage weights withhold the statistics rather than approximate them (`test_strict_contract.py`, both contracts)
 
 Scores without allele frequencies (PGS000001, PGS000002) are verified to return `None` for percentile, rather than producing spurious values.
 

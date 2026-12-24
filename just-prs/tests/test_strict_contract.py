@@ -347,10 +347,12 @@ class TestMatchedTermStatistics:
         assert strict.percentile_method == "theoretical_matched_terms"
         assert strict.theoretical_basis == "matched_terms"
         assert (strict.reference_mean, strict.reference_std) == (strict.theoretical_mean, strict.theoretical_std)
-        # The default still sums every row with a frequency, and says nothing new.
-        assert default.theoretical_mean == pytest.approx(_hwe(rows, self.FREQS)[0])
+        # The default sums its own matched terms (B4): r0 observed and r1 assumed
+        # hom-ref; the unscorable r2 and r3 move neither the sum nor the mean.
+        assert default.theoretical_mean == pytest.approx(mean)
+        assert default.theoretical_std == pytest.approx(sd)
         assert default.percentile_method == "theoretical"
-        assert default.theoretical_basis is None
+        assert default.theoretical_basis == "matched_terms"
 
     def test_equals_a_full_score_of_just_the_matched_rows(
         self, engine: str, tmp_path: Path, pgs30: pl.DataFrame, monkeypatch: pytest.MonkeyPatch
@@ -452,6 +454,73 @@ class TestMatchedTermStatistics:
         )
         strict = _score(engine, tmp_path, _genotypes([_het(rows[0])]), scoring, scoring_contract=STRICT)
         assert strict.theoretical_mean is None and strict.percentile is None
+
+
+@pytest.mark.parametrize("engine", ENGINES)
+class TestDefaultMatchedTermStatistics:
+    """B4: the default's theoretical mean/SD cover exactly the terms its sum covers too."""
+
+    FREQS = [0.3, 0.4, 0.2, 0.15]
+
+    def _case(self, pgs30: pl.DataFrame) -> tuple[list[dict], pl.LazyFrame, pl.DataFrame]:
+        rows = _autosomal(pgs30, 4)
+        # r0 observed, r1 absent with a known reference (assumed hom-ref), r2 and r3
+        # absent with no reference (unscorable unless frequency-filled).
+        scoring = _scoring(rows, [None, rows[1]["effect_allele"], None, None], freqs=self.FREQS)
+        return rows, scoring, _genotypes([_het(rows[0])])
+
+    def test_unscorable_rows_move_neither_sum_nor_mean(
+        self, engine: str, tmp_path: Path, pgs30: pl.DataFrame
+    ) -> None:
+        rows, scoring, geno = self._case(pgs30)
+        default = _score(engine, tmp_path, geno, scoring)
+        assert default.variants_unscorable_absent == 2
+        mean, sd = _hwe(rows[:2], self.FREQS[:2])
+        assert default.theoretical_mean == pytest.approx(mean)
+        assert default.theoretical_std == pytest.approx(sd)
+        assert default.z_score == pytest.approx((default.score - mean) / sd)
+        assert default.percentile_method == "theoretical"
+        assert default.theoretical_basis == "matched_terms"
+        # Ground truth: the full statistics of a file holding only the matched rows.
+        only_matched = _scoring(rows[:2], [None, rows[1]["effect_allele"]], freqs=self.FREQS[:2])
+        full = _score(engine, tmp_path, geno, only_matched)
+        for field in ("score", "theoretical_mean", "theoretical_std", "z_score", "percentile"):
+            assert getattr(default, field) == pytest.approx(getattr(full, field)), field
+
+    def test_a_frequency_filled_row_adds_its_mean_and_no_variance(
+        self, engine: str, tmp_path: Path, pgs30: pl.DataFrame
+    ) -> None:
+        rows, scoring, geno = self._case(pgs30)
+        unfilled = _score(engine, tmp_path, geno, scoring)
+        filled = _score(engine, tmp_path, geno, scoring, maf_fill=True)
+        assert filled.variants_maf_filled == 2
+        assert filled.theoretical_mean == pytest.approx(_hwe(rows, self.FREQS)[0])
+        assert filled.theoretical_std == pytest.approx(_hwe(rows[:2], self.FREQS[:2])[1])
+        # A filled row adds the same constant to the score and the mean: z stays put.
+        assert filled.score - unfilled.score == pytest.approx(filled.theoretical_mean - unfilled.theoretical_mean)
+        assert filled.z_score == pytest.approx(unfilled.z_score)
+
+    def test_a_matched_row_without_a_frequency_withholds_them(
+        self, engine: str, tmp_path: Path, pgs30: pl.DataFrame
+    ) -> None:
+        rows = _autosomal(pgs30, 3)
+        scoring = _scoring(rows, [None, None, None], freqs=[0.3, None, 0.2])
+        default = _score(engine, tmp_path, _genotypes([_het(rows[0]), _het(rows[1])]), scoring)
+        for field in ("theoretical_mean", "theoretical_std", "percentile", "percentile_method",
+                      "z_score", "theoretical_basis"):
+            assert getattr(default, field) is None, field
+        assert default.has_allele_frequencies is True
+
+    def test_a_mans_x_term_counts_one_copy(self, engine: str, tmp_path: Path, pgs30: pl.DataFrame) -> None:
+        x_row = pgs30.filter(pl.col("chr_name") == "X").head(1).to_dicts()[0]
+        rows = [*_autosomal(pgs30, 1), x_row]
+        scoring = _scoring(rows, [None, None], freqs=[0.3, 0.4])
+        geno = _genotypes([_het(rows[0]), (str(x_row["chr_name"]), int(x_row["chr_position"]),
+                                           x_row["other_allele"], x_row["effect_allele"], "1")])
+        default = _score(engine, tmp_path, geno, scoring, sample_karyotype=Karyotype.XY)
+        mean, sd = _hwe(rows, [0.3, 0.4], copies=[2, 1])
+        assert default.theoretical_mean == pytest.approx(mean)
+        assert default.theoretical_std == pytest.approx(sd)
 
 
 class TestCatalog:

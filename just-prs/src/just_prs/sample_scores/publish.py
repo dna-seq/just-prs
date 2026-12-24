@@ -306,6 +306,7 @@ def runtime_row_from_result(
         has_allele_frequencies=result.has_allele_frequencies,
         theoretical_mean=result.theoretical_mean,
         theoretical_std=result.theoretical_std,
+        theoretical_basis=result.theoretical_basis,
         score_algorithm_version=SCORE_ALGORITHM_VERSION,
         reference_universe_fingerprint=reference_universe_fp,
         sample_genotype_sha256=sample.genotype_sha256_v1,

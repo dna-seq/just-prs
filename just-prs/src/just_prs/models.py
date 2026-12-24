@@ -387,20 +387,28 @@ class PRSResult(BaseModel):
     )
     theoretical_mean: float | None = Field(
         default=None,
-        description="Theoretical population mean PRS computed from allele frequencies: sum(w_i * 2 * p_i)",
+        description=(
+            "Theoretical population mean of the score as computed: sum(w_i * copies_i * p_i) over the "
+            "terms the score summed (see theoretical_basis)"
+        ),
     )
     theoretical_std: float | None = Field(
         default=None,
-        description="Theoretical population SD of PRS: sqrt(sum(w_i^2 * 2 * p_i * (1-p_i)))",
+        description=(
+            "Theoretical population SD of the score as computed: sqrt(sum(w_i^2 * copies_i * p_i * (1-p_i))) "
+            "over the genotyped terms the score summed (a frequency-filled term adds no variance)"
+        ),
     )
     theoretical_basis: str | None = Field(
         default=None,
         description=(
-            "Which terms theoretical_mean/theoretical_std sum over. 'matched_terms' (strict "
-            "contract): exactly the terms that contributed a dose, each with its copies, at "
-            "the coverage weight_mass_coverage gives; the percentile method is then "
-            "'theoretical_matched_terms'. None: every row with a frequency in (0, 1), "
-            "matched or not (the default contract)"
+            "Which terms theoretical_mean/theoretical_std sum over. 'matched_terms' (both "
+            "contracts): exactly the terms that contributed a dose, each with its copies, at "
+            "the coverage weight_mass_coverage gives (default: observed calls, assumed hom-ref "
+            "and frequency-filled loci; strict: observed calls and callable reference). The "
+            "percentile method is 'theoretical' (default) or 'theoretical_matched_terms' "
+            "(strict). None: no statistics, or a precomputed result written before B4, whose "
+            "statistics summed every row with a frequency, matched or not"
         ),
     )
     percentile: float | None = Field(

@@ -13,8 +13,8 @@ from pathlib import Path
 import polars as pl
 import pytest
 
+from just_prs.contributions import extract_prs_contributions
 from just_prs.prs import (
-    _compute_theoretical_stats,
     _norm_cdf,
     _normalize_scoring_columns,
     _resolve_scoring,
@@ -27,92 +27,48 @@ PGS_IDS_WITHOUT_FREQ = ["PGS000001", "PGS000002"]
 
 
 class TestTheoreticalStats:
-    """Validate _compute_theoretical_stats on real scoring files."""
+    """B4: the default's statistics sum over exactly the rows its score sums.
 
-    def test_scores_with_freq_produce_stats(self, scoring_cache_dir: Path) -> None:
-        """All PGS IDs known to have allelefrequency_effect yield valid stats."""
-        for pgs_id in PGS_IDS_WITH_FREQ:
-            scoring_lf = _resolve_scoring(pgs_id, "GRCh38", scoring_cache_dir)
-            scoring_df = _normalize_scoring_columns(scoring_lf).collect()
+    Ground truth from the anton genome: the rows ``extract_prs_contributions``
+    reports as scored (observed, or absent with a known reference), joined back to
+    the scoring file for their frequencies, give the Hardy–Weinberg mean and SD by
+    hand. The rows it cannot score (absent, no reference) move neither.
+    """
 
-            assert "allelefrequency_effect" in scoring_df.columns, (
-                f"{pgs_id} should have allelefrequency_effect"
-            )
-
-            stats = _compute_theoretical_stats(scoring_df.lazy())
-            assert stats is not None, f"{pgs_id} should produce theoretical stats"
-
-            mean, std, n_with_freq = stats
-            assert math.isfinite(mean), f"{pgs_id}: mean not finite"
-            assert math.isfinite(std), f"{pgs_id}: std not finite"
-            assert std > 0, f"{pgs_id}: std should be positive"
-            assert n_with_freq > 0, f"{pgs_id}: should have variants with freq"
-            assert n_with_freq == scoring_df.height, (
-                f"{pgs_id}: all variants should have freq"
-            )
-
-    def test_scores_without_freq_return_none(self, scoring_cache_dir: Path) -> None:
-        """PGS IDs without allelefrequency_effect yield None stats."""
-        for pgs_id in PGS_IDS_WITHOUT_FREQ:
-            scoring_lf = _resolve_scoring(pgs_id, "GRCh38", scoring_cache_dir)
-            scoring_df = _normalize_scoring_columns(scoring_lf).collect()
-            stats = _compute_theoretical_stats(scoring_df.lazy())
-            assert stats is None, f"{pgs_id} should NOT produce theoretical stats"
-
-    def test_mean_equals_manual_computation(self, scoring_cache_dir: Path) -> None:
-        """Verify mean = sum(w_i * 2 * p_i) by computing manually row-by-row."""
-        scoring_lf = _resolve_scoring("PGS000010", "GRCh38", scoring_cache_dir)
-        scoring_df = _normalize_scoring_columns(scoring_lf).collect()
-
-        stats = _compute_theoretical_stats(scoring_df.lazy())
-        assert stats is not None
-        mean_from_fn, std_from_fn, _ = stats
-
-        weights = scoring_df["effect_weight"].to_list()
-        freqs = scoring_df["allelefrequency_effect"].to_list()
-
-        manual_mean = sum(w * 2.0 * p for w, p in zip(weights, freqs))
-        manual_var = sum(w * w * 2.0 * p * (1.0 - p) for w, p in zip(weights, freqs))
-        manual_std = math.sqrt(manual_var)
-
-        assert abs(mean_from_fn - manual_mean) < 1e-10, (
-            f"Mean mismatch: {mean_from_fn} vs {manual_mean}"
+    @pytest.mark.parametrize("pgs_id", ["PGS000010", "PGS000004"])
+    def test_statistics_sum_over_the_scored_rows(
+        self, pgs_id: str, vcf_path: Path, scoring_cache_dir: Path, tmp_path: Path
+    ) -> None:
+        result = compute_prs(
+            vcf_path=vcf_path, scoring_file=pgs_id, genome_build="GRCh38",
+            cache_dir=scoring_cache_dir, pgs_id=pgs_id,
         )
-        assert abs(std_from_fn - manual_std) < 1e-10, (
-            f"Std mismatch: {std_from_fn} vs {manual_std}"
+        contrib = extract_prs_contributions(
+            vcf_path, pgs_id, cache_dir=scoring_cache_dir, pgs_id=pgs_id,
+            output=tmp_path / "contributions.parquet",
         )
-
-    def test_std_is_positive_and_reasonable(self, scoring_cache_dir: Path) -> None:
-        """SD should be positive and not astronomically large."""
-        for pgs_id in PGS_IDS_WITH_FREQ:
-            scoring_lf = _resolve_scoring(pgs_id, "GRCh38", scoring_cache_dir)
-            scoring_df = _normalize_scoring_columns(scoring_lf).collect()
-            stats = _compute_theoretical_stats(scoring_df.lazy())
-            assert stats is not None
-            _, std, _ = stats
-            assert 0 < std < 100, f"{pgs_id}: SD={std} out of reasonable range"
-
-    def test_empty_freq_column_returns_none(self) -> None:
-        """DataFrame with allelefrequency_effect column but all nulls returns None."""
-        df = pl.DataFrame({
-            "effect_weight": [0.5, -0.3],
-            "allelefrequency_effect": [None, None],
-        })
-        assert _compute_theoretical_stats(df.lazy()) is None
-
-    def test_boundary_frequencies_excluded(self) -> None:
-        """Frequencies of exactly 0.0 or 1.0 are excluded (monomorphic sites)."""
-        df = pl.DataFrame({
-            "effect_weight": [0.5, -0.3, 0.1],
-            "allelefrequency_effect": [0.0, 1.0, 0.5],
-        })
-        stats = _compute_theoretical_stats(df.lazy())
-        assert stats is not None
-        mean, std, n = stats
-        assert n == 1, "Only the p=0.5 variant should be included"
-        assert abs(mean - 0.1 * 2.0 * 0.5) < 1e-10
-        expected_var = 0.1**2 * 2.0 * 0.5 * 0.5
-        assert abs(std - math.sqrt(expected_var)) < 1e-10
+        scored = (
+            contrib.contributions.filter(pl.col("status").is_in(["observed", "restored_hom_ref"]))
+            .select("chrom", "pos", "effect_weight")
+            .collect()
+        )
+        rows = _normalize_scoring_columns(_resolve_scoring(pgs_id, "GRCh38", scoring_cache_dir)).collect()
+        assert result.variants_unscorable_absent > 0, "the case needs rows the score cannot count"
+        assert scored.height == result.variants_matched
+        assert set(scored["chrom"]) - {str(c) for c in range(1, 23)} == set(), "autosomal case: two copies each"
+        matched = rows.join(
+            scored, left_on=["chr_name_norm", "chr_pos_norm", "effect_weight"],
+            right_on=["chrom", "pos", "effect_weight"], how="semi",
+        )
+        assert matched.height == scored.height
+        w, f = matched["effect_weight"], matched["allelefrequency_effect"]
+        mean = float((w * 2.0 * f).sum())
+        sd = math.sqrt(float((w * w * 2.0 * f * (1.0 - f)).sum()))
+        assert result.theoretical_basis == "matched_terms"
+        assert result.theoretical_mean == pytest.approx(mean, abs=1e-10)
+        assert result.theoretical_std == pytest.approx(sd, abs=1e-10)
+        every_row_mean = float((rows["effect_weight"] * 2.0 * rows["allelefrequency_effect"]).sum())
+        assert result.theoretical_mean != pytest.approx(every_row_mean), "unscored rows must not move the mean"
 
 
 class TestNormCdf:

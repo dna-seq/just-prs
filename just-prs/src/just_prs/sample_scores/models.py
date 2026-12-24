@@ -180,6 +180,9 @@ class RuntimeResultRow(BaseModel):
     has_allele_frequencies: bool = False
     theoretical_mean: float | None = None
     theoretical_std: float | None = None
+    # 'matched_terms' (B4): the statistics sum over the terms the score sums. Null in
+    # rows written before it, whose statistics summed every row with a frequency.
+    theoretical_basis: str | None = None
     score_algorithm_version: str = SCORE_ALGORITHM_VERSION
     reference_universe_fingerprint: str | None = None
     sample_genotype_sha256: str
@@ -220,6 +223,7 @@ class RuntimeResultRow(BaseModel):
             has_allele_frequencies=self.has_allele_frequencies,
             theoretical_mean=self.theoretical_mean,
             theoretical_std=self.theoretical_std,
+            theoretical_basis=self.theoretical_basis,
             computation_source=ComputationSource.PRECOMPUTED.value,
             precomputed_repo=repo_id,
             precomputed_revision=revision,

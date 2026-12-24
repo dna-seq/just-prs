@@ -35,7 +35,10 @@ PARTS_SUBDIR = "parts/runtime"
 CANARY_PARTS_SUBDIR = "parts/canary"
 QUARANTINE_DIRNAME = "_quarantine"
 META_SUFFIX = ".meta.json"
-PART_SCHEMA_VERSION = 1
+PART_SCHEMA_VERSION = 2
+"""2: rows carry ``theoretical_basis`` and their statistics sum over the matched terms
+(B4). A part of an older schema is stale, so the next run rescores it rather than
+publish two bases in one table."""
 
 RUNTIME_KEY = (
     "sample_id",
@@ -290,6 +293,12 @@ def discover_valid_parts(
             if meta is None:
                 _quarantine(parquet, cache_dir, kind=kind, reason="missing_or_invalid_sidecar")
                 discovery.quarantined.append(parquet.name)
+                continue
+            if meta.schema_version != PART_SCHEMA_VERSION:
+                # Rows of an older schema (before B4: statistics over every row with a
+                # frequency) are rescored, never mixed into one table with newer ones.
+                _quarantine(parquet, cache_dir, kind=kind, reason="old_part_schema")
+                discovery.stale.append(meta.checkpoint_key)
                 continue
             if expected_keys is not None and meta.checkpoint_key not in expected_keys:
                 discovery.stale.append(meta.checkpoint_key)

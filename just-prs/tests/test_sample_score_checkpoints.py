@@ -95,6 +95,18 @@ def test_truncated_part_is_quarantined_and_recomputed(tmp_path: Path) -> None:
     assert completed_pgs_for_profile(tmp_path, UNRESTORED_PROFILE_ID) == {"PGS000001"}
 
 
+def test_a_part_of_an_older_schema_is_rescored(tmp_path: Path) -> None:
+    """Parts written before B4 hold statistics over every row with a frequency: never reused."""
+    sample = _sample()
+    old = _meta(["PGS000001"], 1).model_copy(update={"schema_version": 1})
+    write_runtime_part([_runtime_row(sample)], tmp_path, old)
+    discovery = discover_valid_parts(tmp_path, [UNRESTORED_PROFILE_ID])
+    assert discovery.stale == [old.checkpoint_key]
+    assert completed_pgs_for_profile(tmp_path, UNRESTORED_PROFILE_ID) == set()
+    write_runtime_part([_runtime_row(sample)], tmp_path, _meta(["PGS000001"], 1))
+    assert completed_pgs_for_profile(tmp_path, UNRESTORED_PROFILE_ID) == {"PGS000001"}
+
+
 def test_compaction_is_deterministic(tmp_path: Path) -> None:
     sample = _sample()
     write_runtime_part([_runtime_row(sample, "PGS000001")], tmp_path, _meta(["PGS000001"], 1, key="a_n1"))

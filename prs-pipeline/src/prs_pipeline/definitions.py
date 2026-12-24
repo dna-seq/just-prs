@@ -76,12 +76,15 @@ _score_and_push_assets = dg.AssetSelection.assets(
     "raw_pgs_metadata", "cleaned_pgs_metadata",
     "gwas_studies", "trait_prevalence", "trait_heritability",
     "hf_pgs_catalog_risk_metadata", "hf_prs_percentiles",
+    # New scores get their strand flips (#16) in the run that scores their curves,
+    # so samples and curves never disagree on them.
+    "strand_flips", "hf_strand_flips",
 )
 
 score_and_push = dg.define_asset_job(
     name="score_and_push",
     selection=_score_and_push_assets | dg.AssetSelection.checks_for_assets(
-        "reference_scores", "hf_prs_percentiles", "cleaned_pgs_metadata",
+        "reference_scores", "hf_prs_percentiles", "cleaned_pgs_metadata", "strand_flips",
     ),
     description=(
         "Score all PGS IDs against the reference panel in a single batch, "

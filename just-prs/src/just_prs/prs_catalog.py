@@ -1723,26 +1723,22 @@ class PRSCatalog:
         """The published strand-flip table (#16) for a build, pulled from HF on a miss.
 
         ``<cache>/reference/strand_flips[_<build>].parquet`` (``hf.strand_flips_filename``),
-        gated on readability like the reference-allele universe. HF is asked at most once
-        per build and catalog instance, so a table that is not published yet costs one
-        request, not one per score. Returns None when it is unavailable: then nothing
-        flips, and an eliot message says so.
+        via ``hf.ensure_strand_flips``: pulled when missing or unreadable, and pulled
+        again when HF holds a newer one, asked at most once per
+        ``PRS_CATALOG_MAX_AGE_HOURS`` (the table grows with the catalog). HF is asked at
+        most once per build and catalog instance, so a table that is not published yet
+        costs one request, not one per score. Returns None when it is unavailable: then
+        nothing flips, and an eliot message says so.
         """
-        from just_prs.hf import pull_strand_flips, strand_flips_filename
+        from just_prs.hf import ensure_strand_flips, strand_flips_filename
 
         ref_dir = self._cache_dir / "reference"
         path = ref_dir / strand_flips_filename(genome_build)
-        if needs_pull(path) and genome_build not in self._strand_flips_checked:
+        if genome_build not in self._strand_flips_checked:
             self._strand_flips_checked.add(genome_build)
-            try:
-                pull_strand_flips(ref_dir, genome_build=genome_build)
-            except Exception as exc:
-                log_message(
-                    message_type="prs_catalog:strand_flips_pull_failed",
-                    genome_build=genome_build,
-                    error=str(exc),
-                )
-        if path.exists():
+            ref_dir.mkdir(parents=True, exist_ok=True)
+            ensure_strand_flips(ref_dir, genome_build, max_age_hours=_catalog_max_age_hours())
+        if not needs_pull(path):
             return path
         log_message(
             message_type="prs_catalog:strand_flips_unavailable",

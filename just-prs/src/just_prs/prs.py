@@ -1761,9 +1761,11 @@ def compute_prs_duckdb(
     ):
         scoring_lf = _resolve_scoring(scoring_file, genome_build, cache_dir)
         model_flags = _model_flags(scoring_file, scoring_lf, genome_build, cache_dir, pgs_id)
-        scoring_norm = apply_strand_flips(
-            _normalize_scoring_columns(scoring_lf), flips_for_score(strand_flips, pgs_id)
-        )
+        # Kept apart so a chunk is sliced before the flip join: a slice above that join
+        # is not pushed below it, so every chunk would read the file from row 0.
+        scoring_base = _normalize_scoring_columns(scoring_lf)
+        score_flips = flips_for_score(strand_flips, pgs_id)
+        scoring_norm = apply_strand_flips(scoring_base, score_flips)
 
         # Resolve the genotype input mode up front (cheap — schema + 1-row probe)
         # so reference restoration can be gated on variant_only before the scoring
@@ -1931,7 +1933,10 @@ def compute_prs_duckdb(
                 while offset < variants_total:
                     check_memory_pressure(pgs_id)
                     take = min(chunk_size, variants_total - offset)
-                    chunk_df = scoring_norm.slice(offset, take).collect()
+                    chunk_df = _add_ploidy_columns(
+                        apply_strand_flips(scoring_base.slice(offset, take), score_flips),
+                        karyotype, genome_build, x_coding,
+                    ).collect()
                     conn.register("scoring", chunk_df.to_arrow())
                     _duckdb_scoring_relation(conn, universe_sql=universe_sql)
                     agg.add(_duckdb_score_registered(conn, **score_kwargs))

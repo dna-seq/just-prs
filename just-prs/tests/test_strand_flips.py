@@ -713,3 +713,64 @@ class TestRemainingCallers:
         flipped = _result_cache_key(vcf, PGS, "GRCh38", "EUR", _scoring_cache_token(False, "flips-10-1"))
         assert flipped != historical
         assert flipped != _result_cache_key(vcf, PGS, "GRCh38", "EUR", _scoring_cache_token(False, "flips-10-2"))
+
+
+class TestTableFreshness:
+    """A host keeps its table and asks HF again only once per max age (real HF, #16)."""
+
+    def test_local_table_kept_and_stamped_while_hf_has_none_newer(self, tmp_path: Path) -> None:
+        from just_prs.hf import ensure_strand_flips, strand_flips_filename
+
+        ref_dir = tmp_path / "reference"
+        ref_dir.mkdir()
+        table = _flips(tmp_path, _scoring([SPECIMEN_ROW]), PANEL_CT)
+        local = ref_dir / strand_flips_filename("GRCh38")
+        table.write_parquet(local)
+        before = (local.read_bytes(), local.stat().st_mtime_ns)
+
+        assert ensure_strand_flips(ref_dir, "GRCh38", max_age_hours=24) == local
+        stamp = ref_dir / f".{local.name}.checked_at"
+        assert stamp.exists()
+        assert (local.read_bytes(), local.stat().st_mtime_ns) == before
+        # Within the period the stamp answers; an unreachable repo changes nothing either.
+        assert ensure_strand_flips(ref_dir, "GRCh38", max_age_hours=24, repo_id="just-dna-seq/no-such-repo") == local
+        assert ensure_strand_flips(ref_dir, "GRCh38", max_age_hours=0, repo_id="just-dna-seq/no-such-repo") == local
+        assert (local.read_bytes(), local.stat().st_mtime_ns) == before
+
+    def test_no_local_table_and_none_published_is_none(self, tmp_path: Path) -> None:
+        from just_prs.hf import ensure_strand_flips
+
+        assert ensure_strand_flips(tmp_path / "reference", "GRCh37", repo_id="just-dna-seq/no-such-repo") is None
+
+
+class TestChunkedDuckdb:
+    @pytest.mark.parametrize("chunk", ["1", "2", "1000"])
+    def test_chunked_join_flips_the_same_rows(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, chunk: str
+    ) -> None:
+        """Chunks are sliced before the flip join; every slice sees its own flipped rows."""
+        # Five rows; rows 2 and 4 are the reverse-strand specimen at two C>T sites.
+        rows = [
+            {"chr_name": "1", "chr_position": 1000, "effect_allele": "G", "other_allele": "A"},
+            {"chr_name": SITE[0], "chr_position": SITE[1], "effect_allele": "G"},
+            {"chr_name": "1", "chr_position": 3000, "effect_allele": "T", "other_allele": "C"},
+            {"chr_name": "2", "chr_position": 4000, "effect_allele": "G"},
+            {"chr_name": "1", "chr_position": 5000, "effect_allele": "A", "other_allele": "G"},
+        ]
+        scoring = _scoring(rows)
+        panel = [
+            ("1", 1000, "A", "G"), (SITE[0], SITE[1], "C", "T"), ("1", 3000, "C", "T"),
+            ("2", 4000, "C", "T"), ("1", 5000, "G", "A"),
+        ]
+        flips = _flips(tmp_path, scoring, panel)
+        assert flips.height == 2
+        geno = _genotypes([
+            ("1", 1000, "A", "G", "0/1"), (SITE[0], SITE[1], "C", "T", "0/0"),
+            ("1", 3000, "C", "T", "1/1"), ("2", 4000, "C", "T", "0/1"), ("1", 5000, "G", "A", "0/1"),
+        ])
+        monkeypatch.setenv("PRS_SCORING_JOIN_CHUNK_SIZE", chunk)
+        polars_result, duckdb_result = _both_engines(tmp_path, geno, scoring, strand_flips=flips)
+        # 1 (G of A/G het) + 2 (C/C, flipped G) + 2 (T/T) + 1 (flipped G → C in C/T het) + 1 (A of G/A het)
+        assert duckdb_result.score == polars_result.score == 7.0
+        assert duckdb_result.variants_strand_flipped == 2
+        assert duckdb_result.variants_matched == 5

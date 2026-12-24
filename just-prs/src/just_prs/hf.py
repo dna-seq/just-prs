@@ -702,6 +702,48 @@ def pull_strand_flips(
             return None
 
 
+def ensure_strand_flips(
+    local_dir: Path,
+    genome_build: str = "GRCh38",
+    *,
+    max_age_hours: float = 24.0,
+    repo_id: str = DEFAULT_HF_CATALOG_REPO,
+    token: str | None = None,
+) -> Path | None:
+    """The local strand-flip table (#16), pulled on a miss and kept current.
+
+    The table grows with the catalog: a host that pulled it once would score every
+    later score with no flips. So a readable local copy is checked against the
+    published file's last commit at most once per ``max_age_hours`` (``0`` = at every
+    call), and pulled again when that commit is newer. The check is stamped in
+    ``.<file>.checked_at`` beside it, touched on every check, so an offline host waits
+    a full period; the table itself is never touched, so its mtime stays the time it
+    was pulled. A failed check or pull keeps the local copy. Returns None only when no
+    readable table exists locally.
+    """
+    filename = strand_flips_filename(genome_build)
+    path = local_dir / filename
+    if needs_pull(path):
+        try:
+            pull_strand_flips(local_dir, repo_id=repo_id, token=token, genome_build=genome_build)
+        except Exception as exc:  # offline / not published: nothing flips
+            log_message(message_type="hf:strand_flips_pull_failed", genome_build=genome_build, error=str(exc))
+        return None if needs_pull(path) else path
+
+    stamp = local_dir / f".{filename}.checked_at"
+    if max_age_hours > 0 and stamp.exists() and time.time() - stamp.stat().st_mtime < max_age_hours * 3600:
+        return path
+    stamp.touch()
+    try:
+        published = published_file_time(f"{HF_REFERENCE_PREFIX}/{filename}", repo_id, token)
+        if published is not None and published > path.stat().st_mtime:
+            pull_strand_flips(local_dir, repo_id=repo_id, token=token, genome_build=genome_build)
+            log_message(message_type="hf:strand_flips_refreshed", genome_build=genome_build, published=published)
+    except Exception as exc:  # keep the local copy
+        log_message(message_type="hf:strand_flips_check_failed", genome_build=genome_build, error=str(exc))
+    return path
+
+
 HF_METADATA_PREFIX = "data/metadata"
 CURATION_FILES = (
     "score_annotations.parquet",
@@ -1795,10 +1837,22 @@ def published_cleaned_metadata_time(
     An installed catalog compares this with its local copy's mtime to decide
     whether the published list is newer than the one it holds.
     """
+    return published_file_time(f"{HF_DATA_PREFIX}/metadata/scores.parquet", repo_id, token)
+
+
+def published_file_time(
+    path_in_repo: str,
+    repo_id: str = DEFAULT_HF_CATALOG_REPO,
+    token: str | None = None,
+) -> float | None:
+    """Unix time of the last HF commit that changed one file of the dataset repo.
+
+    One API call, no download. ``None`` when the file is not in the repo.
+    """
     resolved_token = _resolve_token(token)
     infos = HfApi(token=resolved_token).get_paths_info(
         repo_id,
-        [f"{HF_DATA_PREFIX}/metadata/scores.parquet"],
+        [path_in_repo],
         repo_type="dataset",
         expand=True,
     )

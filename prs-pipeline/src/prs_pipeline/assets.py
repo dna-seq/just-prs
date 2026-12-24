@@ -32,6 +32,7 @@ import polars as pl
 from dagster import (
     AssetDep,
     AssetExecutionContext,
+    Failure,
     Output,
     SourceAsset,
     asset,
@@ -994,7 +995,8 @@ def strand_flips(
     """Build the catalog-wide strand-flip table for the pipeline's genome build."""
     from just_prs.hf import strand_flips_filename
     from just_prs.reference import _pvar_parquet_cache_path, _resolve_duckdb_memory_limit, parse_pvar
-    from just_prs.strand import build_strand_flip_table
+    from just_prs.scoring import ensure_scoring_file
+    from just_prs.strand import StrandFlipBuildStats, build_strand_flip_table
 
     cache_dir = cache_dir_resource.get_path()
     build = _pipeline_genome_build()
@@ -1026,8 +1028,8 @@ def strand_flips(
     except Exception as exc:  # offline catalog-list fetch must not block the build
         context.log.warning(f"Could not compute scoring-parquet coverage: {exc}")
 
-    with resource_tracker("strand_flips", context=context):
-        stats = build_strand_flip_table(
+    def _build() -> StrandFlipBuildStats:
+        return build_strand_flip_table(
             scores_dir,
             pvar_parquet,
             out_path,
@@ -1036,6 +1038,33 @@ def strand_flips(
             progress_every=progress_every,
             log=context.log.info,
         )
+
+    with resource_tracker("strand_flips", context=context):
+        stats = _build()
+        if stats.failed_ids:
+            # An unreadable scoring parquet leaves its score out of the table while the
+            # reference curves (which decide flips from the panel themselves) still flip
+            # it: samples and curves would disagree. Re-fetch those files once (a corrupt
+            # parquet is unlinked and rebuilt), rebuild, and refuse to publish a table
+            # that still misses one (robustness guarantees #3 and #4).
+            context.log.warning(
+                f"{len(stats.failed_ids)} scoring parquets unreadable; re-fetching and rebuilding: "
+                f"{stats.failed_ids[:20]}"
+            )
+            for pgs_id in stats.failed_ids:
+                try:
+                    ensure_scoring_file(pgs_id, scores_dir, build)
+                except Exception as exc:
+                    context.log.warning(f"{pgs_id}: re-fetch failed: {exc}")
+            stats = _build()
+        if stats.failed_ids:
+            raise Failure(
+                description=(
+                    f"Strand-flip table misses {len(stats.failed_ids)} scores whose scoring "
+                    f"parquets stay unreadable after a re-fetch: {stats.failed_ids[:50]}"
+                ),
+                metadata={"failed_ids": str(stats.failed_ids)},
+            )
 
     n_total = stats.n_files
     context.add_output_metadata({

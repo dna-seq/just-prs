@@ -201,11 +201,14 @@ StrandFlips = pl.DataFrame | pl.LazyFrame | Path
 
 
 def flips_for_score(strand_flips: StrandFlips | None, pgs_id: str | None) -> pl.DataFrame | None:
-    """The flip rows of one score, or None when there are none (or no table, or no PGS ID)."""
+    """The flip rows of one score, or None when there are none (or no table, or no PGS ID).
+
+    The table holds catalog IDs, upper case; a lowercase `pgs003429` finds the same rows.
+    """
     if strand_flips is None or not pgs_id:
         return None
     lf = pl.scan_parquet(strand_flips) if isinstance(strand_flips, Path) else strand_flips.lazy()
-    rows = lf.filter(pl.col("pgs_id") == pgs_id).collect()
+    rows = lf.filter(pl.col("pgs_id") == pgs_id.strip().upper()).collect()
     return rows if rows.height else None
 
 
@@ -441,6 +444,7 @@ def build_strand_flip_table(
                 )
         _flush()
 
+        merged = out_path.with_name(f".{out_path.name}.merged")
         tmp_out = out_path.with_name(f".{out_path.name}.tmp")
         if parts:
             part_glob = ", ".join(f"'{p}'" for p in parts)
@@ -448,12 +452,14 @@ def build_strand_flip_table(
                 COPY (
                     SELECT DISTINCT * FROM read_parquet([{part_glob}])
                     ORDER BY pgs_id, chrom, pos, effect_allele, other_allele
-                ) TO '{tmp_out}' (FORMAT PARQUET, COMPRESSION ZSTD)
+                ) TO '{merged}' (FORMAT PARQUET, COMPRESSION ZSTD)
             """)
-            table = _typed(pl.read_parquet(tmp_out))
+            table = _typed(pl.read_parquet(merged))
         else:
             table = empty_strand_flips()
+        # Typed into a second file, never over the one just read.
         table.write_parquet(tmp_out)
+        merged.unlink(missing_ok=True)
         tmp_out.replace(out_path)
     finally:
         con.close()

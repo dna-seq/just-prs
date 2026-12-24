@@ -816,10 +816,9 @@ def compute(
         alias_names = {name.casefold() for name in _load_aliases(cache_dir.parent if cache_dir == DEFAULT_CACHE_DIR else cache_dir)}
         lookup_alias = vcf.strip() if vcf.strip().casefold() in alias_names else None
         root_cache = cache_dir.parent if cache_dir == DEFAULT_CACHE_DIR else cache_dir
-        from just_prs.scoring import resolve_cache_dir as _resolve_cache_dir
-
-        # The published strand-flip table (#16); absent until published, then nothing flips.
-        flips_path = PRSCatalog(cache_dir=_resolve_cache_dir()).strand_flips_path(build)
+        # The published strand-flip table (#16), in the same cache the precomputed lookup
+        # fingerprints with; absent until published, then nothing flips.
+        flips_path = PRSCatalog(cache_dir=root_cache).strand_flips_path(build)
 
         def _lookup(pid: str) -> PRSResult | None:
             if policy is PrecomputedPolicy.OFF:
@@ -1100,7 +1099,9 @@ def contributions_cmd(
         sample_build=sample_build,
         strand_flips=(
             None if scoring_file is not None
-            else PRSCatalog(cache_dir=resolve_cache_dir()).strand_flips_path(build)
+            else PRSCatalog(
+                cache_dir=cache_dir.parent if cache_dir == DEFAULT_CACHE_DIR else cache_dir
+            ).strand_flips_path(build)
         ),
     )
     cutoff = result.cutoff

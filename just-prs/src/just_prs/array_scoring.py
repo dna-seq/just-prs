@@ -70,21 +70,15 @@ def _resolve_array_restoration(
 
 
 def _resolve_array_strand_flips(genome_build: str, cache_dir: Path) -> Path | None:
-    """The published strand-flip table (#16) for the scoring build, pulled on a miss.
-
-    Same lazy pull as the reference-allele universe: offline or unpublished degrades to
-    None, and then nothing flips.
-    """
-    from just_prs.hf import needs_pull, pull_strand_flips, strand_flips_filename
+    """The published strand-flip table (#16) for the scoring build, pulled and kept
+    current as ``PRSCatalog.strand_flips_path`` does; offline or unpublished is None,
+    and then nothing flips."""
+    from just_prs.hf import ensure_strand_flips
+    from just_prs.prs_catalog import _catalog_max_age_hours
 
     ref_dir = cache_dir / "reference"
-    candidate = ref_dir / strand_flips_filename(genome_build)
-    if needs_pull(candidate):
-        try:
-            pull_strand_flips(ref_dir, genome_build=genome_build)
-        except Exception as exc:  # offline / not published — nothing flips
-            log_message(message_type="array_scoring:no_strand_flips", reason=str(exc))
-    return candidate if candidate.exists() else None
+    ref_dir.mkdir(parents=True, exist_ok=True)
+    return ensure_strand_flips(ref_dir, genome_build, max_age_hours=_catalog_max_age_hours())
 
 
 def _lift_array_genotypes(

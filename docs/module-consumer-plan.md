@@ -123,7 +123,7 @@ metaprs_cad; the compiler's local build output, so no test reads them).
   risk for it is a later step, not A5.
 - **Out of A5:** the UI, a catalog of installed modules, registry download, callability derived from a gVCF's DP/GQ.
   A module path in, results out.
-- **CLI (after A5, 2026-12-24): `prs module score MODULE_DIR --vcf VCF`.** The command owns what `score_module` leaves
+- **CLI (after A5, 2026-12-24): `prs module score MODULE_DIR --vcf VCF`.** Built: `just_prs.module_cli`, tested in `test_module_reader.py` (`TestModuleCli`). The command owns what `score_module` leaves
   to its caller; the reader stays network-free.
   - The genome: a VCF (or alias) is normalized into `<cache>/normalized/` and reused while current; a normalized
     parquet is read as is. A header that names another build than GRCh38 is refused (lift the sample first), since

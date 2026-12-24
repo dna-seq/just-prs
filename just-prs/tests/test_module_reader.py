@@ -648,3 +648,69 @@ class TestAnUnplacedTerm:
         assert result.weight_mass_coverage == pytest.approx(1 - coefficient / total, abs=1e-12)
         assert (result.status, result.weight_coverage_floor, result.prs_result) == (
             ModuleScoreStatus.COVERAGE_BELOW_FLOOR, 1.0, None)
+
+
+# --- the CLI: prs module score -------------------------------------------------------------
+
+
+def _run_cli(*args: str):
+    from typer.testing import CliRunner
+
+    from just_prs.cli import app
+
+    return CliRunner().invoke(app, ["module", "score", *args])
+
+
+class TestModuleCli:
+    def test_the_json_is_the_readers_result_keyed_by_the_result_id(self, compiled: dict[str, Path], tmp_path: Path) -> None:
+        genome = _genome(tmp_path, "mc1r", ["16\t89919342\t.\tC\tCA\t50\tPASS\t.\tGT\t0/1"])
+        module = read_module(compiled["hirisplex"])
+        hair = module.models["hirisplex_hair"]
+        bed = tmp_path / "callable.bed"
+        # One base per hair position, as a BED writes it: [pos - 1, pos).
+        bed.write_text("".join(f"chr{c}\t{p - 1}\t{p}\n" for c, p in sorted({(t.chrom, t.pos) for t in hair.terms})))
+        out = tmp_path / "out.json"
+        run = _run_cli(str(compiled["hirisplex"]), "--vcf", str(genome), "--callable-positions", str(bed),
+                       "--model", "HIRISPLEX_Hair", "--no-strand-flips", "-o", str(out), "--cache-dir", str(tmp_path))
+        assert run.exit_code == 0, run.output
+        [direct] = score_module(module, genome, callable_positions=_positions(hair), models=["hirisplex_hair"])
+        assert direct.status is ModuleScoreStatus.COMPLETE
+        assert json.loads(out.read_text()) == {direct.result_id: direct.model_dump(mode="json")}
+
+    def test_a_bed_region_is_zero_based_and_half_open(self, compiled: dict[str, Path], tmp_path: Path) -> None:
+        from just_prs.module_cli import callable_positions
+
+        module = read_module(compiled["hirisplex"])
+        chrom, pos = "16", 89919342
+        cases = {
+            f"chr{chrom}\t{pos - 1}\t{pos}\n": [(chrom, pos)],   # the base itself
+            f"{chrom}\t{pos}\t{pos + 5}\n": [],                  # starts after it
+            f"{chrom}\t{pos - 10}\t{pos - 1}\n": [],             # ends before it
+        }
+        for i, (line, expected) in enumerate(cases.items()):
+            bed = tmp_path / f"r{i}.bed"
+            bed.write_text("# callable\n" + line)
+            got = callable_positions(bed, module)
+            assert list(zip(got["chrom"], got["pos"])) == expected, line
+        table = tmp_path / "positions.tsv"
+        table.write_text(f"chrom\tpos\nchr{chrom}\t{pos}\n1\t1\n")
+        got = callable_positions(table, module)
+        assert list(zip(got["chrom"], got["pos"])) == [(chrom, pos)]
+
+    def test_a_grch37_genome_is_refused(self, compiled: dict[str, Path], tmp_path: Path) -> None:
+        vcf = tmp_path / "grch37.vcf"
+        vcf.write_text(
+            "##fileformat=VCFv4.2\n##reference=GRCh37\n"
+            '##FORMAT=<ID=GT,Number=1,Type=String,Description="Genotype">\n'
+            "##contig=<ID=1,length=249250621>\n"
+            "#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\tsample\n"
+            "1\t10736490\t.\tC\tT\t50\tPASS\t.\tGT\t0/1\n"
+        )
+        run = _run_cli(str(compiled["hirisplex"]), "--vcf", str(vcf), "--no-strand-flips", "--cache-dir", str(tmp_path))
+        assert run.exit_code == 1
+        assert "GRCh37" in run.output and "Lift" in run.output
+
+    def test_a_folder_without_a_manifest_is_refused(self, tmp_path: Path) -> None:
+        genome = _genome(tmp_path, "mc1r", ["16\t89919342\t.\tC\tCA\t50\tPASS\t.\tGT\t0/1"])
+        run = _run_cli(str(tmp_path), "--vcf", str(genome), "--no-strand-flips", "--cache-dir", str(tmp_path))
+        assert run.exit_code == 1 and "manifest.json" in run.output

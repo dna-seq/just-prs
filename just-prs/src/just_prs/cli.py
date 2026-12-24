@@ -1817,6 +1817,10 @@ from just_prs.curation import app as curation_app  # noqa: E402
 
 app.add_typer(curation_app, name="curation")
 
+from just_prs.module_cli import app as module_app  # noqa: E402
+
+app.add_typer(module_app, name="module")
+
 
 @cache_app.command("report")
 def cache_report(

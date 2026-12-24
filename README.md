@@ -451,6 +451,14 @@ for result in score_module(module, "anton_normalized.parquet", ancestry="EUR"):
     print(result.model, result.status, result.prediction or result.prs_result)
 ```
 
+From the command line (a BED of callable regions, or a `chrom,pos` table, is the
+only way to say an absent locus was callable; without it only present calls count):
+
+```bash
+prs module score path/to/compiled/hirisplex --vcf sample.vcf.gz \
+  --callable-positions callable.bed --ancestry EUR -o results.json
+```
+
 Below a model's coverage floor there is no score; a multinomial model with one
 missing genotype gives no probabilities. Design and limits:
 [docs/module-consumer-plan.md](docs/module-consumer-plan.md).

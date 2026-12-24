@@ -50,6 +50,8 @@ If you need to verify or demonstrate any PRS functionality, do not hesitate to d
 
 `just-vcf[ancestry]>=0.1.0` is a core dependency. Set `JUST_VCF_CACHE_DIR` to override the reader spill directory (default `<cache>/just-vcf`). Spills contain genotype data.
 
+`just-dna-format>=0.13.1` is a core dependency (desk #993): the schema of just-dna annotation modules, which the module reader (A5, [docs/module-consumer-plan.md](docs/module-consumer-plan.md)) validates a module's model terms and score references against. Pure Python (pydantic, cryptography), so it installs on Windows.
+
 `pgenlib` is **optional** — it is only needed for reference panel operations (`.pgen` file reading, batch scoring). `duckdb` is a **core dependency** since `compute_prs_duckdb()` (the default UI engine) uses it for variant-matching joins and weighted-sum aggregation. The core PRS computation from VCF, scoring file parsing, `PRSCatalog`, quality assessment, and all UI components require `duckdb` but work without `pgenlib`.
 
 Install the `reference` extra when you need reference panel features:

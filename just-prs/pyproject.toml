@@ -25,7 +25,7 @@ dependencies = [
     "numpy>=2.5.2,<3.0",
     "pyyaml>=6.0.3",
     "filelock>=3.12",
-    "just-vcf[ancestry]>=0.1.0,<0.2",
+    "just-vcf[ancestry]>=0.2.1,<0.3",
     "just-dna-format>=0.13.1",
 ]
 

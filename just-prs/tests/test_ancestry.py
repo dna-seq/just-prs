@@ -220,6 +220,15 @@ def test_coherence_coherent(tmp_path):
     assert v.reliable is True
 
 
+def test_coherence_panel_mismatch_names_no_fallback(tmp_path):
+    """A population without a curve is a panel mismatch, and no other panel is named as used."""
+    cat = _catalog_with_dev(tmp_path, "South Asian", {"South Asian": 1.0})
+    v = cat.assess_ancestry_coherence("PGS000001", "SAS")
+    assert v.level == "panel_mismatch"
+    assert v.panel_ancestry is None
+    assert "do not include" in v.message
+
+
 def test_coherence_unknown_sample(tmp_path):
     cat = _catalog_with_dev(tmp_path, "European", {"European": 1.0})
     v = cat.assess_ancestry_coherence("PGS000001", None)

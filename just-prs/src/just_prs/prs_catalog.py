@@ -1592,7 +1592,10 @@ class PRSCatalog:
                 status = self.reference_data_status(pgs_id)
                 avail = {str(s) for s in status.get("available_superpopulations", [])}
                 if avail:
-                    panel_sp = sample_sp if sample_sp in avail else sorted(avail)[0]
+                    # No curve for the sample's population: name none. The percentile
+                    # is not computed from any one fallback panel, so naming the
+                    # alphabetically first population (AFR) would be false.
+                    panel_sp = sample_sp if sample_sp in avail else None
                     panel_mismatch = sample_sp not in avail
             except Exception:  # noqa: BLE001 - panel context is best-effort
                 panel_sp = None
@@ -1620,9 +1623,9 @@ class PRSCatalog:
             "dev_mismatch": "This polygenic score was developed mainly in a different "
             "genetic-ancestry population than your inferred ancestry, so its percentile "
             "may be less accurate for you.",
-            "panel_mismatch": "The reference distribution used for the percentile comes "
-            "from a different genetic-ancestry population than yours, so the percentile "
-            "may be less accurate for you.",
+            "panel_mismatch": "The reference distributions for this score do not include "
+            "your inferred genetic-ancestry population, so any percentile shown is measured "
+            "against another population and may be less accurate for you.",
             "both": "Both this score's development population and the reference "
             "distribution differ from your inferred genetic ancestry, so treat the "
             "percentile with caution.",

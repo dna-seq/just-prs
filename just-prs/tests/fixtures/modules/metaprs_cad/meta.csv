@@ -1,0 +1,2 @@
+members,trait_efo_id,trait_role,direction,conclusion,negatives,tier,age_of_action,age_of_action_confidence,flags,pmid,doi,sex,drug,phenotype,phenotype_id,link,versus,training_ancestry,weight_coverage_floor
+model_terms[model=metaprs_cad_supplement],,,,,,,,,,35195259,,,,coronary artery disease,,identity,,,

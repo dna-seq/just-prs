@@ -46,6 +46,7 @@ prs-pipeline = { workspace = true }
 [dependency-groups]
 dev = [
     "pytest>=9.1.1",
+    "just-dna-compiler==0.13.1",
 ]
 
 [tool.pytest.ini_options]

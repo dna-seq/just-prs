@@ -1,0 +1,16 @@
+schema_version: '1.0'
+module:
+  name: hirisplex
+  title: Eye and hair colour (HIrisPlex)
+  description: The published HIrisPlex prediction models for eye colour (6 SNPs, three classes), hair colour
+    (22 variants, four classes) and hair shade (20 variants, light or dark), from Walsh et al. 2014, Forensic Sci
+    Int Genet, PMID 24528593. Each model gives class probabilities, never a certainty. The HIrisPlex-S skin model
+    is not carried, because its parameters are not published.
+  report_title: Eye and hair colour
+  icon: eye
+  icon_set: fomantic
+  color: '#2185d0'
+defaults:
+  curator: ai-module-creator
+  method: literature-review
+genome_build: GRCh38

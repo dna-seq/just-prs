@@ -1,0 +1,15 @@
+schema_version: '1.0'
+module:
+  name: metaprs_cad
+  title: Coronary artery disease metaPRS, by two routes
+  description: The 540-variant metaPRS for coronary artery disease (Lu et al. 2022, Eur Heart J, PMID 35195259),
+    carried once as drafted from the paper's supplementary table and once as bound to its PGS Catalog entry
+    (PGS002262), so the two routes can be compared term by term.
+  report_title: Coronary artery disease metaPRS
+  icon: heartbeat
+  icon_set: fomantic
+  color: '#db2828'
+defaults:
+  curator: ai-module-creator
+  method: literature-review
+genome_build: GRCh38

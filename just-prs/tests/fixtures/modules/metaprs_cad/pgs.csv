@@ -1,0 +1,2 @@
+pgs_id,trait_efo_id,note,group,training_ancestry,training_cohort,match_rate_floor,research_tier,model,scoring_digest,weight_coverage_floor
+PGS002262,MONDO_0005010,"metaPRS_CAD, Lu 2022 Eur Heart J (PGP000289): the same score model_terms.csv drafts from the paper's Table S3",cardiometabolic,EAS,,,research_only,metaprs_cad_catalog,jdf1:97faf936a851a1e0fe86b92f526cba3fd53db1d8648f9e5cb9c65a75949a30e5,

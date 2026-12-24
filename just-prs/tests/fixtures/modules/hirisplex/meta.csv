@@ -1,0 +1,10 @@
+members,trait_efo_id,pmid,doi,phenotype,phenotype_id,link,versus,training_ancestry
+model_terms[model=hirisplex_eye],EFO_0003949,24528593,,blue,HP:0000635,multinomial_logit,,EUR
+model_terms[model=hirisplex_eye],EFO_0003949,24528593,,intermediate,,multinomial_logit,blue,EUR
+model_terms[model=hirisplex_eye],EFO_0003949,24528593,,brown,,multinomial_logit,blue,EUR
+model_terms[model=hirisplex_hair],EFO_0003924,24528593,,blond,HP:0002286,multinomial_logit,,EAS|EUR
+model_terms[model=hirisplex_hair],EFO_0003924,24528593,,brown,,multinomial_logit,blond,EAS|EUR
+model_terms[model=hirisplex_hair],EFO_0003924,24528593,,red,HP:0002297,multinomial_logit,blond,EAS|EUR
+model_terms[model=hirisplex_hair],EFO_0003924,24528593,,black,,multinomial_logit,blond,EAS|EUR
+model_terms[model=hirisplex_hair_shade],EFO_0003924,24528593,,light,,multinomial_logit,,EAS|EUR
+model_terms[model=hirisplex_hair_shade],EFO_0003924,24528593,,dark,,multinomial_logit,light,EAS|EUR

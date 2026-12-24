@@ -1,0 +1,426 @@
+"""A5: the module reader (docs/module-consumer-plan.md, "A5 design: the module reader").
+
+Fixtures are real compiled modules. ``fixtures/modules/`` holds just-dna-compiler
+tag v0.13.1's ``reference_examples/hirisplex`` and ``metaprs_cad`` as authored
+(YAML and CSV, MIT; their licensing.csv and README say where the numbers come
+from), compiled here by the compiler itself (a dev dependency), offline from the
+shipped ``resolution.csv``. A third module, ``metaprs_cad`` edited the way an
+author would (overrides of the bound score, frequencies, an ancestry, a floor and
+published references), is compiled the same way, so the override replay is checked
+against the compiler's own ``effective_signature`` for a score whose terms differ
+from the Catalog's.
+
+Ground truths: the manifest's hashes (the replay), HIrisPlex's printed probabilities
+(A6's test), the strict engine on the vendored Catalog CSV (the bound score), and an
+independent read of anton's genotypes (the multinomial doses).
+"""
+
+from __future__ import annotations
+
+import csv
+import json
+import shutil
+from pathlib import Path
+
+import polars as pl
+import pytest
+
+pytest.importorskip("just_dna_compiler")
+
+from just_prs.module_reader import (  # noqa: E402
+    ModelLink,
+    ModuleError,
+    ModuleScoreStatus,
+    read_module,
+    score_module,
+)
+from just_prs.multinomial import evaluate_multinomial  # noqa: E402
+from just_prs.prs import ScoringContract, compute_prs_duckdb, prepare_reference_universe  # noqa: E402
+from just_prs.scoring import resolve_cache_dir  # noqa: E402
+
+MODULES = Path(__file__).parent / "fixtures" / "modules"
+CATALOG_CSV = MODULES / "metaprs_cad" / "catalog_score_terms.csv"
+
+OVERRIDES = [
+    # (rsid, chrom, start, ref, alts, effect_allele, coefficient)
+    ("rs17035646", "1", "10736490", "", "", "A", "-0.05"),   # changed coefficient, placed
+    ("rs880315", "1", "10736809", "", "", "T", "0"),         # a zero deletes
+    ("rs12740374", "", "", "", "", "T", "-0.2"),             # rsID only, matched by rsID
+    ("rs7528419", "1", "109274570", "", "", "G", "0.0026"),  # restates the Catalog: redundant
+    ("", "22", "30000000", "A", "G", "G", "0.1"),            # a new key adds
+]
+EAS_QUANTILES = [(0.1, -0.3), (0.5, 0.1), (0.9, 0.5)]
+FLOOR = 0.3
+"""The edited local model's floor: below anton's present-call coverage of it (43.5%)."""
+
+
+def _edited_metaprs(dst: Path) -> Path:
+    """metaprs_cad with overrides, frequencies, an ancestry, a floor and score references."""
+    shutil.copytree(MODULES / "metaprs_cad", dst)
+    with (dst / "model_terms.csv").open() as f:
+        rows = list(csv.DictReader(f))
+    fields = list(rows[0])
+    for row in rows:
+        if row["model"] == "metaprs_cad_supplement":
+            row["effect_allele_frequency"] = "0.3"
+    for rsid, chrom, start, ref, alts, effect, coefficient in OVERRIDES:
+        rows.append(dict(zip(fields, ["metaprs_cad_catalog", "", rsid, chrom, start, ref, alts, "", effect, "", coefficient, ""])))
+    with (dst / "model_terms.csv").open("w", newline="") as f:
+        writer = csv.DictWriter(f, fields)
+        writer.writeheader()
+        writer.writerows(rows)
+    with (dst / "meta.csv").open() as f:
+        meta = list(csv.DictReader(f))
+    meta[0]["training_ancestry"] = "EAS"
+    meta[0]["weight_coverage_floor"] = str(FLOOR)
+    with (dst / "meta.csv").open("w", newline="") as f:
+        writer = csv.DictWriter(f, list(meta[0]))
+        writer.writeheader()
+        writer.writerows(meta)
+    with (dst / "score_references.csv").open("w", newline="") as f:
+        writer = csv.writer(f)
+        writer.writerow(["model", "ancestry", "cohort", "statistic", "level", "value", "pmid", "doi"])
+        for model in ("metaprs_cad_supplement", "metaprs_cad_catalog"):
+            writer.writerow([model, "EAS", "CKB", "mean", "", "0.1", "35195259", ""])
+            writer.writerow([model, "EAS", "CKB", "sd", "", "0.3", "35195259", ""])
+            for level, value in EAS_QUANTILES:
+                writer.writerow([model, "EAS", "CKB", "quantile", level, value, "35195259", ""])
+    return dst
+
+
+@pytest.fixture(scope="session")
+def compiled(tmp_path_factory: pytest.TempPathFactory) -> dict[str, Path]:
+    from just_dna_compiler.compiler.pipeline import compile_module
+
+    root = tmp_path_factory.mktemp("modules")
+    sources = {
+        "hirisplex": MODULES / "hirisplex",
+        "metaprs_cad": MODULES / "metaprs_cad",
+        "metaprs_edited": _edited_metaprs(root / "src" / "metaprs_edited"),
+    }
+    out: dict[str, Path] = {}
+    for name, spec in sources.items():
+        result = compile_module(spec, root / "out" / name)
+        assert result.success, result.errors
+        out[name] = result.output_dir
+    return out
+
+
+def _catalog_rows() -> pl.DataFrame:
+    return pl.read_csv(CATALOG_CSV, schema_overrides={"chrom": pl.Utf8})
+
+
+def _terms(model) -> set[tuple[str, int, str, float]]:
+    return {(t.chrom, t.pos, t.effect_allele, t.coefficient) for t in model.terms}
+
+
+# --- reading -------------------------------------------------------------------------------
+
+
+class TestReading:
+    def test_a_bound_model_with_no_overrides_is_the_catalog_score(self, compiled: dict[str, Path]) -> None:
+        model = read_module(compiled["metaprs_cad"]).models["metaprs_cad_catalog"]
+        base = _catalog_rows()
+        assert model.bound is not None and model.bound.catalog_identical
+        assert model.bound.pgs_id == "PGS002262"
+        assert _terms(model) == set(zip(base["chrom"], base["start"], base["effect_allele"], base["coefficient"]))
+        assert all(t.from_catalog for t in model.terms)
+        assert model.result_id == "module:metaprs_cad/metaprs_cad_catalog"
+
+    def test_overrides_replay_to_the_compilers_effective_terms(self, compiled: dict[str, Path]) -> None:
+        """The read succeeds only if the replay hashes to the manifest; the terms are checked by hand too."""
+        model = read_module(compiled["metaprs_edited"]).models["metaprs_cad_catalog"]
+        assert model.bound is not None
+        assert (model.bound.catalog_identical, model.bound.alteration) == (False, 4)
+        base = {(c, s, e): w for c, s, e, w in _catalog_rows().select("chrom", "start", "effect_allele", "coefficient").iter_rows()}
+        expected = dict(base)
+        del expected[("1", 10736809, "T")]
+        expected[("1", 10736490, "A")] = -0.05
+        expected[("1", 109274968, "T")] = -0.2
+        expected[("22", 30000000, "G")] = 0.1
+        assert {(t.chrom, t.pos, t.effect_allele): t.coefficient for t in model.terms} == expected
+        edited = {("1", 10736490), ("1", 109274968), ("22", 30000000), ("1", 109274570)}
+        assert {(t.chrom, t.pos) for t in model.terms if not t.from_catalog} == edited
+
+    def test_a_replay_that_disagrees_with_the_manifest_is_refused(self, compiled: dict[str, Path], tmp_path: Path) -> None:
+        copy = tmp_path / "m"
+        shutil.copytree(compiled["metaprs_edited"], copy)
+        manifest = json.loads((copy / "manifest.json").read_text())
+        manifest["scoring"]["bound_models"]["metaprs_cad_catalog"]["effective_signature"] = "sha256:" + "0" * 64
+        (copy / "manifest.json").write_text(json.dumps(manifest))
+        with pytest.raises(ModuleError, match="does not match the compiler's"):
+            read_module(copy)
+
+    def test_a_table_that_does_not_hash_to_the_manifest_is_refused(self, compiled: dict[str, Path], tmp_path: Path) -> None:
+        copy = tmp_path / "m"
+        shutil.copytree(compiled["metaprs_cad"], copy)
+        terms = pl.read_parquet(copy / "model_terms.parquet")
+        terms.with_columns(pl.col("coefficient") * 2).write_parquet(copy / "model_terms.parquet")
+        with pytest.raises(ModuleError, match="does not verify"):
+            read_module(copy)
+
+    def test_another_build_is_refused(self, compiled: dict[str, Path], tmp_path: Path) -> None:
+        copy = tmp_path / "m"
+        shutil.copytree(compiled["hirisplex"], copy)
+        manifest = json.loads((copy / "manifest.json").read_text())
+        manifest["genome_build"] = "GRCh37"
+        (copy / "manifest.json").write_text(json.dumps(manifest))
+        with pytest.raises(ModuleError, match="GRCh38 modules only"):
+            read_module(copy)
+
+    def test_a_local_model_takes_placement_and_alleles_from_resolution(self, compiled: dict[str, Path]) -> None:
+        """The supplement's terms are rsID-only as authored; the compile placed every one."""
+        model = read_module(compiled["metaprs_cad"]).models["metaprs_cad_supplement"]
+        assert model.link is ModelLink.IDENTITY and model.bound is None
+        assert len(model.terms) == 510 and all(t.placed and t.ref for t in model.terms)
+        resolution = pl.read_csv(MODULES / "metaprs_cad" / "resolution.csv", schema_overrides={"chrom": pl.Utf8})
+        places = {r: (c, s) for r, c, s in resolution.select("rsid", "chrom", "start").iter_rows()}
+        assert all(places[t.rsid] == (t.chrom, t.pos) for t in model.terms)
+        assert all(t.effect_allele not in t.other_alleles for t in model.terms)
+        assert (model.weight_coverage_floor, model.references, model.analytic) == (1.0, [], [])
+
+    def test_references_floor_and_ancestry(self, compiled: dict[str, Path]) -> None:
+        module = read_module(compiled["metaprs_edited"])
+        local, bound = module.models["metaprs_cad_supplement"], module.models["metaprs_cad_catalog"]
+        assert (local.weight_coverage_floor, local.training_ancestry) == (FLOOR, ["EAS"])
+        [ref] = local.references
+        assert (ref.ancestry, ref.cohort, ref.mean, ref.sd, ref.quantiles) == ("EAS", "CKB", 0.1, 0.3, EAS_QUANTILES)
+        [hwe] = local.analytic
+        assert (hwe.ancestry, hwe.basis) == ("EAS", "analytic_hwe")
+        assert hwe.mean == pytest.approx(sum(2 * 0.3 * t.coefficient for t in local.terms), abs=1e-9)
+        # Altered terms are not the published score's (D14): no published reference.
+        assert bound.references == []
+
+    def test_multinomial_models_reproduce_the_printed_probabilities(self, compiled: dict[str, Path]) -> None:
+        """Built by the reader, then every dose 0: HIrisPlex's workbook numbers (A6)."""
+        models = read_module(compiled["hirisplex"]).models
+        expected = {
+            "hirisplex_eye": {"blue": 0.858156, "intermediate": 0.080703, "brown": 0.061142},
+            "hirisplex_hair": {"blond": 0.742506, "brown": 0.217572, "red": 0.001905, "black": 0.038017},
+            "hirisplex_hair_shade": {"light": 0.949152, "dark": 0.050848},
+        }
+        assert set(models) == set(expected)
+        for handle, probabilities in expected.items():
+            model = models[handle]
+            assert model.link is ModelLink.MULTINOMIAL_LOGIT and model.multinomial is not None
+            zero = {t.term_key: 0 for t in model.terms}
+            got = evaluate_multinomial(model.multinomial, zero).probabilities
+            assert got == pytest.approx(probabilities, abs=1e-6)
+        eye = models["hirisplex_eye"].multinomial
+        assert eye.reference_class == "blue"
+        assert {c: e.intercept for c, e in eye.equations.items()} == {"intermediate": -2.3640093, "brown": -2.6415884}
+
+    def test_the_mc1r_insertion_is_placed_as_vcf_writes_it(self, compiled: dict[str, Path]) -> None:
+        hair = read_module(compiled["hirisplex"]).models["hirisplex_hair"]
+        [ins] = [t for t in hair.terms if t.rsid == "rs312262906"]
+        assert (ins.chrom, ins.pos, ins.ref, ins.effect_allele, ins.other_alleles) == ("16", 89919342, "C", "CA", ("C",))
+
+
+# --- scoring on a public genome ------------------------------------------------------------
+
+
+def _anton() -> Path:
+    from just_prs.normalize import VcfFilterConfig, normalize_vcf
+
+    test_dir = resolve_cache_dir() / "test-data"
+    vcf = test_dir / "antonkulaga.vcf"
+    if not vcf.exists():
+        pytest.skip(f"anton VCF not cached at {vcf}")
+    out = test_dir / "antonkulaga_pass_normalized.parquet"
+    if not out.exists() or out.stat().st_mtime < vcf.stat().st_mtime:
+        normalize_vcf(vcf, out, config=VcfFilterConfig(pass_filters=["PASS", "."]))
+    return out
+
+
+def _positions(model) -> pl.DataFrame:
+    rows = sorted({(t.chrom, t.pos) for t in model.terms if t.placed})
+    return pl.DataFrame({"chrom": [c for c, _ in rows], "pos": [p for _, p in rows]}, schema={"chrom": pl.Utf8, "pos": pl.Int64})
+
+
+def _universe():
+    path = resolve_cache_dir() / "reference" / "reference_allele_universe.parquet"
+    if not path.exists():
+        pytest.skip(f"GRCh38 reference-allele universe not cached at {path}")
+    return prepare_reference_universe(path, genome_build="GRCh38")
+
+
+def _catalog_frame() -> pl.LazyFrame:
+    return _catalog_rows().select(
+        pl.col("chrom").alias("hm_chr"), pl.col("start").alias("hm_pos"), "effect_allele", "other_allele",
+        pl.col("coefficient").alias("effect_weight"),
+    ).lazy()
+
+
+class TestIdentityScoring:
+    def test_a_bound_identical_model_scores_as_the_catalog_file(self, compiled: dict[str, Path]) -> None:
+        """Ground truth: the strict engine on the vendored Catalog CSV, same callable set and universe."""
+        anton = _anton()
+        module = read_module(compiled["metaprs_cad"])
+        model = module.models["metaprs_cad_catalog"]
+        positions, universe = _positions(model), _universe()
+        [result] = score_module(module, anton, callable_positions=positions, reference_universe=universe,
+                                ancestry="EAS", models=["metaprs_cad_catalog"])
+        truth = compute_prs_duckdb(vcf_path=anton, scoring_file=_catalog_frame(), genotypes_parquet=anton,
+                                   reference_restoration=positions, reference_universe=universe,
+                                   scoring_contract=ScoringContract.STRICT)
+        assert result.status is ModuleScoreStatus.SCORED
+        assert result.prs_result is not None
+        assert result.prs_result.score == pytest.approx(truth.score, abs=1e-12)
+        assert result.prs_result.variants_matched == truth.variants_matched == 540
+        assert result.prs_result.scoring_contract == "strict"
+        assert (result.result_id, result.bound_pgs_id, result.catalog_identical) == (
+            "module:metaprs_cad/metaprs_cad_catalog", "PGS002262", True)
+        assert result.missing_terms == []
+        # The module carries no published reference; nothing keyed on PGS002262 is attached.
+        assert result.references == []
+
+    def test_below_the_floor_there_is_no_score(self, compiled: dict[str, Path]) -> None:
+        """Without the universe the Catalog terms have no REF, so absent loci are missing."""
+        anton = _anton()
+        module = read_module(compiled["metaprs_cad"])
+        positions = _positions(module.models["metaprs_cad_catalog"])
+        [result] = score_module(module, anton, callable_positions=positions, models=["metaprs_cad_catalog"])
+        truth = compute_prs_duckdb(vcf_path=anton, scoring_file=_catalog_frame(), genotypes_parquet=anton,
+                                   reference_restoration=positions, scoring_contract=ScoringContract.STRICT)
+        assert truth.weight_mass_coverage < 1.0
+        assert result.status is ModuleScoreStatus.COVERAGE_BELOW_FLOOR
+        assert (result.prs_result, result.weight_coverage_floor) == (None, 1.0)
+        assert result.weight_mass_coverage == pytest.approx(truth.weight_mass_coverage, abs=1e-12)
+        assert len(result.missing_terms) == 540 - truth.variants_matched
+
+    def test_a_local_model_scores_from_its_own_references(self, compiled: dict[str, Path]) -> None:
+        anton = _anton()
+        module = read_module(compiled["metaprs_edited"])
+        model = module.models["metaprs_cad_supplement"]
+        [result] = score_module(module, anton, callable_positions=_positions(model), ancestry="EAS",
+                                models=["metaprs_cad_supplement"])
+        assert result.status is ModuleScoreStatus.SCORED and result.prs_result is not None
+        score = result.prs_result.score
+        by_basis = {r.basis: r.percentile for r in result.references}
+        # A cohort's quantiles and its mean/SD are one reference: the bracket (A7, never a
+        # normal CDF where quantiles are published), with the z-score from the mean/SD.
+        assert set(by_basis) == {"published_quantiles", "analytic_hwe"}
+        bracket = by_basis["published_quantiles"]
+        below = [lv for lv, value in EAS_QUANTILES if value < score]
+        above = [lv for lv, value in EAS_QUANTILES if value > score]
+        assert bracket.percentile is None
+        assert bracket.percentile_lower == pytest.approx(100 * max(below, default=0.0))
+        assert bracket.percentile_upper == pytest.approx(100 * min(above, default=1.0))
+        assert bracket.z_score == pytest.approx((score - 0.1) / 0.3)
+        [hwe] = model.analytic
+        assert by_basis["analytic_hwe"].z_score == pytest.approx((score - hwe.mean) / hwe.sd)
+        assert by_basis["analytic_hwe"].method == "theoretical"
+
+    def test_references_follow_the_samples_ancestry_only(self, compiled: dict[str, Path]) -> None:
+        anton = _anton()
+        module = read_module(compiled["metaprs_edited"])
+        positions = _positions(module.models["metaprs_cad_supplement"])
+        for ancestry in ("EUR", None):
+            [result] = score_module(module, anton, callable_positions=positions, ancestry=ancestry,
+                                    models=["metaprs_cad_supplement"])
+            assert result.status is ModuleScoreStatus.SCORED
+            assert result.references == []
+
+    def test_a_partial_sum_is_labelled_and_published_references_withheld(self, compiled: dict[str, Path]) -> None:
+        """No callable set: present calls only, between the floor and full coverage."""
+        anton = _anton()
+        module = read_module(compiled["metaprs_edited"])
+        [result] = score_module(module, anton, ancestry="EAS", models=["metaprs_cad_supplement"])
+        coverage = result.weight_mass_coverage
+        assert coverage is not None and FLOOR <= coverage < 1.0
+        assert result.status is ModuleScoreStatus.PARTIAL and result.prs_result is not None
+        assert result.prs_result.weight_mass_matched == pytest.approx(
+            coverage * sum(abs(t.coefficient) for t in module.models["metaprs_cad_supplement"].terms))
+        assert result.missing_terms
+        published = [r.percentile for r in result.references]
+        assert published and all(p.percentile is None and p.percentile_lower is None and not p.reliable for p in published)
+        # The analytic reference describes the full score: below it, none.
+        assert all(r.basis != "analytic_hwe" for r in result.references)
+
+    def test_an_altered_bound_model_gets_no_published_reference(self, compiled: dict[str, Path]) -> None:
+        anton = _anton()
+        module = read_module(compiled["metaprs_edited"])
+        model = module.models["metaprs_cad_catalog"]
+        [result] = score_module(module, anton, callable_positions=_positions(model), reference_universe=_universe(),
+                                ancestry="EAS", models=["metaprs_cad_catalog"])
+        assert result.catalog_identical is False
+        assert result.references == []
+        # Ground truth: the Catalog CSV with the five overrides applied by hand. The new key
+        # 22:30000000 states its own REF (A), so inside the set it is a callable A/A, dose 0.
+        base = _catalog_rows().select(
+            pl.col("chrom").alias("hm_chr"), pl.col("start").alias("hm_pos"), "effect_allele", "other_allele",
+            pl.col("coefficient").alias("effect_weight"), pl.lit(None, dtype=pl.Utf8).alias("reference_allele"),
+        )
+        edits = {(10736490, "A"): -0.05, (109274968, "T"): -0.2}
+        hand = base.filter(pl.col("hm_pos") != 10736809).with_columns(
+            pl.struct("hm_pos", "effect_allele")
+            .map_elements(lambda r: edits.get((r["hm_pos"], r["effect_allele"])), return_dtype=pl.Float64)
+            .fill_null(pl.col("effect_weight"))
+            .alias("effect_weight")
+        )
+        hand = pl.concat([hand, pl.DataFrame(
+            {"hm_chr": ["22"], "hm_pos": [30000000], "effect_allele": ["G"], "other_allele": ["A"],
+             "effect_weight": [0.1], "reference_allele": ["A"]},
+            schema=hand.schema,
+        )])
+        truth = compute_prs_duckdb(vcf_path=anton, scoring_file=hand.lazy(), genotypes_parquet=anton,
+                                   reference_restoration=_positions(model), reference_universe=_universe(),
+                                   scoring_contract=ScoringContract.STRICT)
+        assert result.status is ModuleScoreStatus.SCORED and result.prs_result is not None
+        assert result.prs_result.score == pytest.approx(truth.score, abs=1e-12)
+        assert result.prs_result.variants_matched == truth.variants_matched == 540
+
+
+def _independent_doses(model, anton: Path, callable_set: bool) -> dict[tuple[str, str], int | None]:
+    """Doses read straight from the genotypes: count the effect allele in the call."""
+    places = {(t.chrom, t.pos) for t in model.terms}
+    wanted = pl.DataFrame({"chrom": [c for c, _ in places], "pos": [p for _, p in places]},
+                          schema={"chrom": pl.Utf8, "pos": pl.Int64})
+    calls = (
+        pl.scan_parquet(anton)
+        .join(wanted.lazy(), on=["chrom", "pos"], how="semi")
+        .select("chrom", "pos", "ref", "alt", "genotype")
+        .collect()
+    )
+    by_place: dict[tuple[str, int], list] = {}
+    for row in calls.iter_rows(named=True):
+        by_place.setdefault((row["chrom"], row["pos"]), []).append(row)
+    doses: dict[tuple[str, str], int | None] = {}
+    for t in model.terms:
+        records = [r for r in by_place.get((t.chrom, t.pos), [])
+                   if t.effect_allele in [r["ref"], *r["alt"].split(",")] or set(t.other_alleles) & {r["ref"], *r["alt"].split(",")}]
+        if records:
+            assert len(records) == 1, (t, records)
+            doses[t.term_key] = sum(1 for a in records[0]["genotype"] if a == t.effect_allele)
+        elif callable_set:
+            doses[t.term_key] = 2 if t.effect_allele == t.ref else 0
+        else:
+            doses[t.term_key] = None
+    return doses
+
+
+class TestMultinomialScoring:
+    def test_probabilities_from_an_independent_read_of_the_genome(self, compiled: dict[str, Path]) -> None:
+        anton = _anton()
+        module = read_module(compiled["hirisplex"])
+        positions = pl.concat([_positions(m) for m in module.models.values()]).unique()
+        results = {r.model: r for r in score_module(module, anton, callable_positions=positions, ancestry="EUR")}
+        for handle, model in module.models.items():
+            result = results[handle]
+            truth = evaluate_multinomial(model.multinomial, _independent_doses(model, anton, callable_set=True))
+            assert result.status is ModuleScoreStatus.COMPLETE, result.missing_terms
+            assert result.prediction is not None and truth.complete
+            assert result.prediction.probabilities == pytest.approx(truth.probabilities, abs=1e-12)
+            assert result.prs_result is None and result.references == []
+
+    def test_without_a_callable_set_absent_loci_are_missing(self, compiled: dict[str, Path]) -> None:
+        anton = _anton()
+        module = read_module(compiled["hirisplex"])
+        for result in score_module(module, anton):
+            model = module.models[result.model]
+            truth = _independent_doses(model, anton, callable_set=False)
+            missing = sorted(key for key, dose in truth.items() if dose is None)
+            assert sorted(result.missing_terms) == missing
+            assert result.status is (ModuleScoreStatus.INCOMPLETE if missing else ModuleScoreStatus.COMPLETE)
+            if missing:
+                assert result.prediction is not None and result.prediction.probabilities is None

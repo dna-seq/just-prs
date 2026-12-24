@@ -1298,6 +1298,21 @@ wheels = [
 ]
 
 [[package]]
+name = "just-dna-compiler"
+version = "0.13.1"
+source = { registry = "https://pypi.org/simple" }
+dependencies = [
+    { name = "just-dna-format" },
+    { name = "polars" },
+    { name = "pyyaml" },
+    { name = "typer" },
+]
+sdist = { url = "https://files.pythonhosted.org/packages/76/ae/be4b99607b804dc22a34cc2c00f57b3ef52d6a4cd67702d6d0c80d61ef39/just_dna_compiler-0.13.1.tar.gz", hash = "sha256:e8990f8042b531c29cdcdafaefa8d51f98688521cb0b7cb1b8172c8a843bfed9", size = 362297, upload-time = "2026-12-24T07:44:09.059Z" }
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/ea/2a/61cacaa91d3190d4fc19856af91366b45376ef2c1db328ac42113b0856cb/just_dna_compiler-0.13.1-py3-none-any.whl", hash = "sha256:fc0dc44c409736776ff7cf4059763e492cec3b647b3fee6c9e7b649dcda92564", size = 390192, upload-time = "2026-12-24T07:44:07.794Z" },
+]
+
+[[package]]
 name = "just-dna-format"
 version = "0.13.1"
 source = { registry = "https://pypi.org/simple" }
@@ -1394,6 +1409,7 @@ dependencies = [
 
 [package.dev-dependencies]
 dev = [
+    { name = "just-dna-compiler" },
     { name = "pytest" },
 ]
 
@@ -1405,7 +1421,10 @@ requires-dist = [
 ]
 
 [package.metadata.requires-dev]
-dev = [{ name = "pytest", specifier = ">=9.1.1" }]
+dev = [
+    { name = "just-dna-compiler", specifier = "==0.13.1" },
+    { name = "pytest", specifier = ">=9.1.1" },
+]
 
 [[package]]
 name = "just-vcf"

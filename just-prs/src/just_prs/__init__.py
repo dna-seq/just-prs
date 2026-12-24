@@ -66,6 +66,14 @@ from just_prs.multinomial import (
     MultinomialTerm,
     evaluate_multinomial,
 )
+from just_prs.module_reader import (
+    Module,
+    ModuleError,
+    ModuleModelResult,
+    ModuleScoreStatus,
+    read_module,
+    score_module,
+)
 from just_prs.quality import (
     classify_combined_quality,
     classify_model_quality,

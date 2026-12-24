@@ -121,8 +121,25 @@ metaprs_cad; the compiler's local build output, so no test reads them).
   (`basis = analytic_hwe`) applies at full coverage and just-prs's matched-terms statistics (A4) below it. A bound
   model with `catalog_identical: true` scores the same terms as the Catalog file; inheriting the Catalog's curve and
   risk for it is a later step, not A5.
-- **Out of A5:** a CLI (`prs module score`), the UI, a catalog of installed modules, registry download. A module path
-  in, results out.
+- **Out of A5:** the UI, a catalog of installed modules, registry download, callability derived from a gVCF's DP/GQ.
+  A module path in, results out.
+- **CLI (after A5, 2026-12-24): `prs module score MODULE_DIR --vcf VCF`.** The command owns what `score_module` leaves
+  to its caller; the reader stays network-free.
+  - The genome: a VCF (or alias) is normalized into `<cache>/normalized/` and reused while current; a normalized
+    parquet is read as is. A header that names another build than GRCh38 is refused (lift the sample first), since
+    `score_module` passes no sample build and would match almost nothing.
+  - Callability: only `--callable-positions PATH`, a BED of callable regions (0-based, half-open, as GIAB, DRAGEN and
+    mosdepth write it; `.bed` or `.bed.gz`) or a table with `chrom` and `pos` (parquet, CSV, TSV). It is intersected
+    with the module's placed positions. Never a default and never a `wgs` shortcut: without the flag only present
+    calls count.
+  - The reference-allele universe is pulled only with a callable set (it changes nothing outside one); the published
+    strand-flip table is used when present (`--no-strand-flips` to skip; nothing flips while it is unpublished). Both
+    can be skipped, and the command says when either is unavailable.
+  - Ancestry: `--ancestry SUPERPOP` only; none by default, so no reference is placed (`prs ancestry infer` gives one).
+    No inference here, whose callers elsewhere fall back to EUR.
+  - `--model` (repeatable) is matched by the format's `key_text`, as handles are read.
+  - Output: a table per model (status, score or probabilities, coverage against its floor, missing terms, each placed
+    reference); `--output FILE` writes JSON keyed by `module:<module>/<model>`, never by a bound PGS ID.
 - **Tests:** the compiler publishes no compiled module yet (its S265, 2026-12-24). Its advice, taken: vendor
   `reference_examples/hirisplex/` and `reference_examples/metaprs_cad/` (authored text: YAML and CSV, no parquet)
   from just-dna-compiler tag v0.13.1 into `just-prs/tests/fixtures/modules/` (`data/` is gitignored), add

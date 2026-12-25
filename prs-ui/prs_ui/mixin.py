@@ -57,6 +57,7 @@ from just_prs.trait_summary import (
     resolve_row_percentile,
     risk_basis_label,
     summarize_heritability,
+    row_risk_withheld,
     summarize_trait_rows,
     trait_overall_signal,
 )
@@ -1195,6 +1196,17 @@ def _match_rate_tone(match_rate: float) -> str:
     if match_rate >= 25.0:
         return "warning"
     return "danger"
+
+
+#: Plain words for a withheld absolute risk and the odds ratio kept in its place (#19).
+NO_POPULATION_PREVALENCE_HINT = (
+    "No population prevalence for this trait, only a study's share of cases, "
+    "so no absolute figure is given"
+)
+ODDS_VS_AVERAGE_HINT = (
+    "Your odds of the trait divided by the odds of a person at the population average; "
+    "it needs no prevalence. 1.00x = average"
+)
 
 
 def _absolute_risk_tone(user_pct: float | None, risk_ratio: float | None) -> str:
@@ -2799,6 +2811,13 @@ def build_trait_summary_rows(
                 "tone": risk_tone,
                 "subtext": f"{risk_direction} · {risk_basis}",
             })
+        if stats.odds_vs_average is not None:
+            secondary_metrics.append({
+                "label": "Odds vs Average",
+                "value": f"{stats.odds_vs_average:.2f}x",
+                "tone": "neutral",
+                "subtext": ODDS_VS_AVERAGE_HINT,
+            })
         quality_dist = _quality_distribution(scoped_rows or rows)
         quality_text = _format_quality_distribution(quality_dist)
         if sum(quality_dist.values()) > 0:
@@ -3452,6 +3471,9 @@ def build_results_grid(
             if isinstance(item.get("value"), int | float)
         ]
         percentile_value = pct_num if isinstance(pct_num, float) else None
+        risk_withheld = row_risk_withheld(r)
+        odds_raw = r.get("odds_ratio_vs_average")
+        odds_vs_average = float(odds_raw) if risk_withheld and isinstance(odds_raw, int | float) else None
         chart_takeaway = _absolute_risk_takeaway(
             trait=str(r.get("trait") or ""),
             percentile=percentile_value,
@@ -3494,10 +3516,12 @@ def build_results_grid(
                     else "N/A"
                 ),
                 "tone": _absolute_risk_tone(absolute_risk_value, risk_ratio),
-                "subtext": _absolute_risk_label(
-                    absolute_risk_value,
-                    percentile_value,
-                    risk_ratio,
+                "subtext": (
+                    NO_POPULATION_PREVALENCE_HINT if risk_withheld else _absolute_risk_label(
+                        absolute_risk_value,
+                        percentile_value,
+                        risk_ratio,
+                    )
                 ),
             },
             {
@@ -3607,10 +3631,12 @@ def build_results_grid(
                     else "N/A"
                 ),
                 "tone": _absolute_risk_tone(absolute_risk_value, risk_ratio),
-                "subtext": _absolute_risk_label(
-                    absolute_risk_value,
-                    pct_num if isinstance(pct_num, float) else None,
-                    risk_ratio,
+                "subtext": (
+                    NO_POPULATION_PREVALENCE_HINT if risk_withheld else _absolute_risk_label(
+                        absolute_risk_value,
+                        pct_num if isinstance(pct_num, float) else None,
+                        risk_ratio,
+                    )
                 ),
             },
             {
@@ -3631,12 +3657,21 @@ def build_results_grid(
                 "tone": "neutral",
                 "subtext": "Baseline risk",
             },
-            {
-                "label": "Relative to average",
-                "value": f"{risk_ratio:.2f}x" if risk_ratio is not None else "N/A",
-                "tone": _absolute_risk_tone(absolute_risk_value, risk_ratio),
-                "subtext": "Ratio can be high even when absolute risk is low",
-            },
+            (
+                {
+                    "label": "Odds vs average",
+                    "value": f"{odds_vs_average:.2f}x",
+                    "tone": "neutral",
+                    "subtext": ODDS_VS_AVERAGE_HINT,
+                }
+                if odds_vs_average is not None
+                else {
+                    "label": "Relative to average",
+                    "value": f"{risk_ratio:.2f}x" if risk_ratio is not None else "N/A",
+                    "tone": _absolute_risk_tone(absolute_risk_value, risk_ratio),
+                    "subtext": "Ratio can be high even when absolute risk is low",
+                }
+            ),
             {
                 "label": "Population percentile spread",
                 "value": _format_percentile_spread(population_values),
@@ -4555,12 +4590,11 @@ class PRSComputeStateMixin(rx.State, mixin=True):
             )
 
         # --- Risk estimate ---
-        if best_risk and best_risk != "N/A":
+        if best_risk and not best_risk.startswith("N/A"):
             parts.append(
                 f"ABSOLUTE RISK ESTIMATE: The median across the selected models estimates your "
-                f"approximate absolute risk as {best_risk}, measured against the prevalence its data "
-                "source gives (a lifetime or point prevalence, or for some traits only a study's share "
-                "of cases, which follows how that study recruited). "
+                f"approximate absolute risk as {best_risk}, measured against a population prevalence "
+                "(lifetime or point). "
                 "This is a statistical estimate based on population data, not a personal diagnosis."
             )
 

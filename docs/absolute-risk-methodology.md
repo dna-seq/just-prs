@@ -25,7 +25,7 @@ An absolute risk is measured only against a **population** prevalence: `prevalen
 
 - `estimate_absolute_risk` and `PRSCatalog.absolute_risk` return `None`;
 - `estimate_all_absolute_risks` and `PRSCatalog.absolute_risk_bundle` return no estimates, `status` `withheld_no_population_prevalence`, the mapped h² values (`heritability_values`; h² needs no prevalence), and the **odds ratio against the average person** (`odds_ratio_vs_average`);
-- result rows show `N/A (no population prevalence)`, no risk ratio, and the odds ratio in the detail; a trait summary shows the same label and the median odds ratio (`1.30x odds`);
+- result rows show `N/A (no population prevalence)`, no risk ratio, and the odds ratio on its own card ("Odds vs average"; never under a risk label); a trait summary shows the same label, `risk_vs_average` `N/A`, and the median odds ratio as `TraitSummaryStats.odds_vs_average` (its own card, "Odds vs Average"); `prs compute` prints `abs_risk=N/A (no population prevalence)  odds_vs_avg=…x`;
 - the pipeline's `abs_risk_at_mean` and the sample-score integration's `absolute_risk` are null (`unavailable_reason` `no_population_prevalence`).
 
 The risk ratio (absolute risk / prevalence) is not kept, since it rests on the same prevalence: with a 35 % case share it can never exceed 2.9x. The odds ratio needs none. Under OR-per-SD it is `OR^z`; under the AUC model below the log odds are linear in the score with slope `d`, so it is `exp(d * z)` at any prevalence. h²-liability gives none (its threshold needs the prevalence). For a rare trait the odds ratio approaches the risk ratio a population prevalence would give.

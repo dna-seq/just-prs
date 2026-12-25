@@ -167,5 +167,24 @@ def test_trait_summary_says_why_and_keeps_median_odds() -> None:
     ]
     stats = summarize_trait_rows(rows, model_scope="usable", selected_ancestry="EUR", percentile_source="native")
     assert stats.absolute_risk == NO_POPULATION_PREVALENCE
-    assert stats.risk_vs_average == "1.30x odds"
+    assert stats.risk_vs_average == "N/A"
+    assert stats.odds_vs_average == pytest.approx(1.3)
     assert stats.user_risk_pct is None and stats.n_risk_models == 0
+
+
+def test_integration_risk_table_withholds_case_share() -> None:
+    from just_prs.sample_scores.integration.build import _estimate_risk_table
+
+    keys = pl.DataFrame({
+        "analysis_eligible": [True, True, True],
+        "z_score": [1.0, 1.0, 1.0],
+        "trait_prevalence": [0.35, 0.35, 0.35],
+        "or_per_sd": [OR_PER_SD] * 3,
+        "auroc": [None, None, None],
+        "prevalence_source": ["gwas_catalog_cohort", "gwas_catalog_cohort", "seed"],
+        "prevalence_type": ["cohort", None, "lifetime"],
+    }, schema_overrides={"auroc": pl.Float64})
+    out = _estimate_risk_table(keys, log=None, progress_every=0)
+    assert out["unavailable_reason"].to_list() == ["no_population_prevalence", "no_population_prevalence", None]
+    assert out["absolute_risk"].to_list()[:2] == [None, None]
+    assert out["absolute_risk"][2] == pytest.approx(0.4468, abs=1e-3)

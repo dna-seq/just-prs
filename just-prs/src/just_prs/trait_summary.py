@@ -586,6 +586,9 @@ class TraitSummaryStats:
     absolute_risk: str = NO_RISK_DATA_USABLE
     population_average: str = "N/A"
     risk_vs_average: str = "N/A"
+    odds_vs_average: float | None = None
+    """Median odds ratio against the average person over rows whose absolute risk was
+    withheld for want of a population prevalence (#19); never a risk ratio."""
     risk_agreement: str = ""
     user_risk_pct: float | None = None
     pop_avg_pct: float | None = None
@@ -809,6 +812,7 @@ def summarize_trait_rows(
     absolute_risk, population_average, risk_vs_average, user_risk, pop_avg, risk_agreement = (
         _aggregate_risk_fields(risk_rows, best_risk_row, scope)
     )
+    odds_vs_average: float | None = None
     if not risk_rows:
         withheld_rows = [row for row in risk_candidates if row_risk_withheld(row)]
         if withheld_rows:
@@ -817,9 +821,7 @@ def summarize_trait_rows(
                 value for row in withheld_rows
                 if (value := _finite_number(row.get("odds_ratio_vs_average"))) is not None
             ]
-            median_odds = _median(odds)
-            if median_odds is not None:
-                risk_vs_average = f"{median_odds:.2f}x odds"
+            odds_vs_average = _median(odds)
 
     h_text, h_detail, h_metrics = summarize_heritability(
         scoped_rows or rows,
@@ -892,6 +894,7 @@ def summarize_trait_rows(
         absolute_risk=absolute_risk,
         population_average=population_average,
         risk_vs_average=risk_vs_average,
+        odds_vs_average=odds_vs_average,
         risk_agreement=risk_agreement,
         user_risk_pct=user_risk,
         pop_avg_pct=pop_avg,

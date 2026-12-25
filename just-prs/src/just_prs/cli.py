@@ -3633,6 +3633,10 @@ def _compute_trait_results(
                 line += f"  risk={rd['risk_ratio']:.2f}x"
             if "absolute_risk" in rd:
                 line += f"  abs_risk={rd['absolute_risk']:.1%}"
+            elif rd.get("absolute_risk_status") == "withheld_no_population_prevalence":
+                line += "  abs_risk=N/A (no population prevalence)"
+                if "odds_ratio_vs_average" in rd:
+                    line += f"  odds_vs_avg={rd['odds_ratio_vs_average']:.2f}x"
             console.print(line)
         except Exception as exc:
             failed.append(pgs_id)

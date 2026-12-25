@@ -1429,7 +1429,7 @@ dev = [
 
 [[package]]
 name = "just-vcf"
-version = "0.2.1"
+version = "0.2.2"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "gtars" },
@@ -1440,9 +1440,9 @@ dependencies = [
     { name = "refget" },
     { name = "typer" },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/cc/75/662e9e6e7387758fc84a64d8847be3d2e79203f6f125d98395575ac297b2/just_vcf-0.2.1.tar.gz", hash = "sha256:ad08ef876b84938547a769e977085957a263235404daac7344d33a85a28e6865", size = 1267075, upload-time = "2026-12-24T04:19:56.487Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/5a/13/de1e1c8bfcdf4e3f4c9a6077f524979d6f65fbad2f2cbb5c3a30251c6570/just_vcf-0.2.2.tar.gz", hash = "sha256:e54c84d5284fac2c30db892e86c5477c484dc7bd11d272d0fae1e79312cc75e3", size = 1268335, upload-time = "2026-12-25T07:24:03.294Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/28/a5/5ef43e4e2e72448b025017343c4d360a4d5ae08a63c47f95e9fa90b1d9e8/just_vcf-0.2.1-py3-none-any.whl", hash = "sha256:3f59b66d2568102809ea8159e43531559ab16a83a07783637851ee65212f450e", size = 1318882, upload-time = "2026-12-24T04:19:53.891Z" },
+    { url = "https://files.pythonhosted.org/packages/c1/bd/7868da5438a0bd58284f95bb2d94698115d76a6c5c49523af0a4c5e516fe/just_vcf-0.2.2-py3-none-any.whl", hash = "sha256:a756cfce30ae08024e5a232ca6912cd78ada8c53fa0b4633396ad61d46a4644f", size = 1319992, upload-time = "2026-12-25T07:24:02.07Z" },
 ]
 
 [package.optional-dependencies]

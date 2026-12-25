@@ -40,6 +40,7 @@ _SCORES_COLUMN_RENAME: dict[str, str] = {
     "Publication (PMID)": "pmid",
     "FTP link": "ftp_link",
     "Release Date": "release_date",
+    "License/Terms of Use": "license",
 }
 
 _PERF_COLUMN_RENAME: dict[str, str] = {

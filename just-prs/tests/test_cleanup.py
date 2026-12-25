@@ -148,9 +148,20 @@ class TestCleanScores:
         expected_cols = {
             "pgs_id", "name", "trait_reported", "trait_efo", "trait_efo_id",
             "genome_build", "n_variants", "weight_type", "pgp_id", "pmid",
-            "ftp_link", "release_date",
+            "ftp_link", "release_date", "license",
         }
         assert set(cleaned.columns) == expected_cols
+
+    def test_license_kept_per_score(self, raw_scores_df: pl.DataFrame) -> None:
+        """Each score's own terms survive cleanup (#20): the sheet is not one licence."""
+        cleaned = clean_scores(raw_scores_df).collect()
+        raw = raw_scores_df.select(
+            pl.col("Polygenic Score (PGS) ID").alias("pgs_id"), pl.col("License/Terms of Use").alias("raw")
+        )
+        joined = cleaned.join(raw, on="pgs_id")
+        assert joined.height == raw_scores_df.height
+        assert joined.filter(pl.col("license").ne_missing(pl.col("raw"))).height == 0
+        assert joined["license"].n_unique() > 1
 
     def test_row_count_preserved(self, raw_scores_df: pl.DataFrame) -> None:
         cleaned = clean_scores(raw_scores_df).collect()

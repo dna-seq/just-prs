@@ -2801,7 +2801,7 @@ class PRSCatalog:
         Returns:
             AbsoluteRiskBundle with all available estimates.
         """
-        from just_prs.absolute_risk import estimate_all_absolute_risks
+        from just_prs.absolute_risk import WITHHELD_CAVEAT, estimate_all_absolute_risks, is_population_prevalence
         from just_prs.trait_summary import prefer_prevalence_row, sort_by_selected_ancestry
 
         efo_ids = self._risk_trait_ids(pgs_id, allow_network=allow_network)
@@ -2830,7 +2830,8 @@ class PRSCatalog:
             return AbsoluteRiskBundle()
 
         prevalence_source = prev_row.get("source", "")
-        prevalence_type = prev_row.get("prevalence_type", "lifetime")
+        # No default: a row that does not say what its prevalence is gets no absolute figure (#19).
+        prevalence_type = prev_row.get("prevalence_type")
         prev_confidence = prev_row.get("confidence", "moderate")
 
         or_estimate, auroc_estimate, effect_citation = self._risk_effect(pgs_id, allow_network=allow_network)
@@ -2875,8 +2876,8 @@ class PRSCatalog:
             )
 
         base_caveats: list[str] = []
-        if prevalence_source in ("gwas_catalog_cohort", "pgs_eval_cohort"):
-            base_caveats.append("Cohort case fraction used as prevalence proxy, not true population prevalence")
+        if not is_population_prevalence(prevalence_type):
+            base_caveats.append(WITHHELD_CAVEAT)
         base_caveats.append("This is an estimate, not a clinical diagnosis")
 
         bundle = estimate_all_absolute_risks(
@@ -2894,6 +2895,7 @@ class PRSCatalog:
         bundle.heritability_status = heritability_status
         bundle.heritability_detail = heritability_detail
         bundle.heritability_trait_ids = expanded_h2_ids
+        bundle.heritability_values = h2_estimates
         return bundle
 
     def absolute_risk(
@@ -2907,7 +2909,9 @@ class PRSCatalog:
 
         Joins scores -> best_performance -> prevalence and calls the risk
         estimator. Returns None if required data (prevalence, effect size)
-        is unavailable.
+        is unavailable, or the trait's prevalence is a study's share of cases
+        rather than a population prevalence (#19; ``absolute_risk_bundle``
+        says which, and still gives the odds ratio against the average person).
 
         Args:
             pgs_id: PGS Catalog Score ID.
@@ -2935,15 +2939,13 @@ class PRSCatalog:
             return None
 
         prevalence_source = prev_row.get("source", "")
-        prevalence_type = prev_row.get("prevalence_type", "lifetime")
+        # No default: a row that does not say what its prevalence is gets no absolute figure (#19).
+        prevalence_type = prev_row.get("prevalence_type")
         confidence = prev_row.get("confidence", "moderate")
 
         or_estimate, auroc_estimate, effect_citation = self._risk_effect(pgs_id, allow_network=allow_network)
 
-        caveats: list[str] = []
-        if prevalence_source in ("gwas_catalog_cohort", "pgs_eval_cohort"):
-            caveats.append("Cohort case fraction used as prevalence proxy, not true population prevalence")
-        caveats.append("This is an estimate, not a clinical diagnosis")
+        caveats = ["This is an estimate, not a clinical diagnosis"]
 
         return estimate_absolute_risk(
             z_score=z_score,

@@ -3504,8 +3504,18 @@ def _compute_trait_results(
             rd["risk_ratio"] = be.risk_ratio
             rd["population_prevalence"] = be.population_prevalence
             rd["risk_method"] = be.method_label
+        rd["absolute_risk_status"] = str(bundle.status)
+        if bundle.odds_ratio_vs_average is not None:
+            rd["odds_ratio_vs_average"] = bundle.odds_ratio_vs_average
 
         h2_estimates = [est for est in bundle.estimates if est.h2_value is not None]
+        if not h2_estimates and bundle.heritability_values:
+            # Absolute figures withheld (#19): h² needs no prevalence, so it is still shown.
+            rd["heritability"] = "; ".join(
+                f"{value.get('ancestry') or 'combined'} h²={float(value['h2_liability']):.3f} "
+                f"({value.get('source') or 'heritability table'})"
+                for value in bundle.heritability_values
+            )
         if h2_estimates:
             h_parts: list[str] = []
             h_metrics: list[dict[str, str]] = []

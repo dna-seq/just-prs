@@ -9,7 +9,7 @@ from pathlib import Path
 import numpy as np
 import polars as pl
 
-from just_prs.absolute_risk import estimate_absolute_risk
+from just_prs.absolute_risk import estimate_absolute_risk, is_population_prevalence
 from just_prs.canary_audit import excluded_pgs_ids
 from just_prs.ontology import normalize_trait_id
 from just_prs.quality import classify_model_quality, resolve_quality_key
@@ -592,6 +592,12 @@ def _estimate_risk_table(keys: pl.DataFrame, *, log: ProgressLog | None, progres
             ratios.append(None)
             methods.append(None)
             reasons.append("prevalence_unavailable")
+        elif not is_population_prevalence(row.get("prevalence_type")):
+            # #19: a study's case share is not a population prevalence; no figure.
+            abs_risk.append(None)
+            ratios.append(None)
+            methods.append(None)
+            reasons.append("no_population_prevalence")
         else:
             estimate = estimate_absolute_risk(
                 z_score=float(z),
@@ -599,7 +605,7 @@ def _estimate_risk_table(keys: pl.DataFrame, *, log: ProgressLog | None, progres
                 or_estimate=float(or_est) if or_est is not None else None,
                 auroc_estimate=float(auroc) if auroc is not None else None,
                 prevalence_source=str(row.get("prevalence_source") or ""),
-                prevalence_type=str(row.get("prevalence_type") or "lifetime"),
+                prevalence_type=row.get("prevalence_type"),
             )
             if estimate is None:
                 abs_risk.append(None)

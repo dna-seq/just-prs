@@ -1381,7 +1381,7 @@ def _enrich_with_absolute_risk(
     mean z-score (0.0) using whichever effect size is available (OR preferred,
     then AUROC). Requires trait_prevalence.parquet in metadata_dir.
     """
-    from just_prs.absolute_risk import estimate_absolute_risk
+    from just_prs.absolute_risk import estimate_absolute_risk, is_population_prevalence
 
     prevalence_path = metadata_dir / "trait_prevalence.parquet"
     if not prevalence_path.exists():
@@ -1405,7 +1405,7 @@ def _enrich_with_absolute_risk(
             prev_map[efo_id] = (
                 float(prev),
                 row.get("source", ""),
-                row.get("prevalence_type", "lifetime"),
+                row.get("prevalence_type"),  # no default: an unlabelled row gets no figure (#19)
                 row.get("confidence", "moderate"),
             )
 
@@ -1464,9 +1464,11 @@ def _enrich_with_absolute_risk(
     )
 
     n_with_risk = sum(1 for v in abs_risk_at_mean if v is not None)
+    n_withheld = sum(1 for prev in prev_map.values() if not is_population_prevalence(prev[2]))
     context.log.info(
         f"Absolute risk enrichment: {n_with_risk}/{enriched.height} rows "
-        f"have precomputed absolute risk at mean z-score."
+        f"have precomputed absolute risk at mean z-score; {n_withheld}/{len(prev_map)} prevalence "
+        f"rows are a study's case share, so their traits get none (#19)."
     )
     return enriched
 

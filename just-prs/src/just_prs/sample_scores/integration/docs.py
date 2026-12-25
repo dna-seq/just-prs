@@ -303,8 +303,11 @@ Examples: {missing}.
   the fraction of absolute model weight. Neither is ancestry.
 - Usable models require ≥50% match (`just_prs.trait_summary.is_usable_model`).
 - Absolute risk uses `just_prs.absolute_risk.estimate_absolute_risk` from a
-  selected-population z-score plus pinned prevalence and OR/AUROC. Missing
-  science is `N/A` / null, not zero. A risk ratio of 1 is the population average.
+  selected-population z-score plus pinned prevalence and OR/AUROC, only where
+  that prevalence is a population one (lifetime or point). A study's share of
+  cases (`prevalence_type` cohort) gives none: `unavailable_reason`
+  `no_population_prevalence`. Missing science is `N/A` / null, not zero. A risk
+  ratio of 1 is the population average.
 - h² is population-level SNP heritability: the fraction of trait variation
   statistically associated with genetic differences in a studied population. It
   is not an individual's “percent genetic,” causal fraction, or disease
@@ -366,7 +369,7 @@ a lookup result. Quarantined PGS IDs remain in `model_analysis` for audit.
 - **restoration** — hom-ref fill of absent WGS loci, not imputation
 - **broad ancestry** — AFR/AMR/EAS/EUR/SAS reference similarity
 - **nearest 1000G cohort** — CEU/IBS-style fine label inside that panel
-- **absolute risk** — lifetime/population probability from z + prevalence + effect
+- **absolute risk** — probability from z + a population prevalence (lifetime or point) + effect; none from a study's case share
 - **risk ratio** — absolute risk / population prevalence; 1 = average
 - **h²** — population SNP heritability, not an individual genetic percent
 - **ontology mapping** — EFO/MONDO/OBA/HP identifiers for the same or related trait

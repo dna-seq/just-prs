@@ -20,6 +20,8 @@ from collections.abc import Iterable
 from dataclasses import dataclass, field
 from typing import Any, Literal
 
+from just_prs.absolute_risk import NO_POPULATION_PREVALENCE
+from just_prs.models import AbsoluteRiskStatus
 from just_prs.score_direction import (
     CurationStatus,
     axis_percentile,
@@ -36,6 +38,9 @@ PercentileSource = Literal["native", "selected"]
 
 USABLE_MATCH_RATE_PERCENT = 50.0
 NO_RISK_DATA_USABLE = "N/A (no usable model with risk data)"
+# Shown where every in-scope row's absolute risk was withheld for want of a population
+# prevalence (#19); takes precedence over NO_RISK_DATA_USABLE, since such rows had data.
+_WITHHELD_STATUS = AbsoluteRiskStatus.WITHHELD_NO_POPULATION_PREVALENCE.value
 NO_MAPPED_H2 = "No mapped h²"
 COMBINED_POPULATION_LABEL = "Combined population"
 
@@ -345,6 +350,14 @@ def row_has_absolute_risk(row: dict[str, Any]) -> bool:
     if not text or text.upper() == "N/A" or text.startswith("N/A ("):
         return False
     return parse_percentile(text) is not None or _finite_number(text) is not None
+
+
+def row_risk_withheld(row: dict[str, Any]) -> bool:
+    """True when the row's absolute risk was withheld: its prevalence is a study's case share (#19)."""
+    if str(row.get("absolute_risk_status") or "") == _WITHHELD_STATUS:
+        return True
+    text = str(row.get("absolute_risk") or row.get("absolute_risk_text") or "").strip()
+    return text == NO_POPULATION_PREVALENCE
 
 
 def pick_best_model(rows: list[dict[str, Any]]) -> dict[str, Any] | None:
@@ -796,6 +809,17 @@ def summarize_trait_rows(
     absolute_risk, population_average, risk_vs_average, user_risk, pop_avg, risk_agreement = (
         _aggregate_risk_fields(risk_rows, best_risk_row, scope)
     )
+    if not risk_rows:
+        withheld_rows = [row for row in risk_candidates if row_risk_withheld(row)]
+        if withheld_rows:
+            absolute_risk = NO_POPULATION_PREVALENCE
+            odds = [
+                value for row in withheld_rows
+                if (value := _finite_number(row.get("odds_ratio_vs_average"))) is not None
+            ]
+            median_odds = _median(odds)
+            if median_odds is not None:
+                risk_vs_average = f"{median_odds:.2f}x odds"
 
     h_text, h_detail, h_metrics = summarize_heritability(
         scoped_rows or rows,

@@ -60,7 +60,7 @@ def seed_catalog(root: Path, n: int = 6) -> CountingCatalog:
         pl.DataFrame({
             "pgs_id": ids, "pgp_id": ["PGP000001"] * n, "or_estimate": [1.2] * n,
         }).write_parquet(meta / f"{name}.parquet")
-    pl.DataFrame({"efo_id": ["EFO_000001"], "prevalence": [0.1]}).write_parquet(meta / "trait_prevalence.parquet")
+    pl.DataFrame({"efo_id": ["EFO_000001"], "prevalence": [0.1], "prevalence_type": ["lifetime"]}).write_parquet(meta / "trait_prevalence.parquet")
     pl.DataFrame({"efo_id": ["EFO_000001"], "h2_liability": [0.2]}).write_parquet(meta / "trait_heritability.parquet")
     mappings = catalog.raw_metadata_dir / "heritability"
     mappings.mkdir(parents=True, exist_ok=True)
@@ -216,7 +216,7 @@ def test_matched_risk_lookups_and_invalidation(catalog: CountingCatalog) -> None
     meta = catalog.metadata_dir
     pl.DataFrame({
         "efo_id": ["OBA_000001"] * 2, "sex": ["male", "female"],
-        "prevalence": [0.1, 0.3], "ancestry": ["EUR", "AFR"],
+        "prevalence": [0.1, 0.3], "ancestry": ["EUR", "AFR"], "prevalence_type": ["lifetime"] * 2,
     }).write_parquet(meta / "trait_prevalence.parquet")
     pl.DataFrame({
         "efo_id": ["OBA_000001"], "h2_liability": [0.2], "ancestry": ["EUR"],
@@ -232,7 +232,7 @@ def test_matched_risk_lookups_and_invalidation(catalog: CountingCatalog) -> None
             assert catalog.absolute_risk_bundle(f"PGS{i:06}", 1.0, selected_ancestry="AFR") == expected
     assert not any(getattr(entry.code, "co_name", "") == "collect" for entry in profile.getstats())
 
-    pl.DataFrame({"efo_id": ["OBA_000001"], "prevalence": [0.4]}).write_parquet(meta / "trait_prevalence.parquet")
+    pl.DataFrame({"efo_id": ["OBA_000001"], "prevalence": [0.4], "prevalence_type": ["lifetime"]}).write_parquet(meta / "trait_prevalence.parquet")
     catalog.refresh_curation(force=True)
     updated = catalog.absolute_risk("PGS000000", 1.0)
     assert updated is not None and updated.population_prevalence == 0.4

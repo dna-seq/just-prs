@@ -11,8 +11,8 @@ from typing import TYPE_CHECKING, Any
 
 import polars as pl
 
-from just_prs.absolute_risk import _norm_ppf
-from just_prs.models import EnrichedPRSResult, PRSResult
+from just_prs.absolute_risk import NO_POPULATION_PREVALENCE, WITHHELD_CAVEAT, _norm_ppf
+from just_prs.models import AbsoluteRiskStatus, EnrichedPRSResult, PRSResult
 from just_prs.prs import MATCHED_TERMS_PERCENTILE_METHOD, ScoringContract, strict_coverage_is_full
 from just_prs.prs_catalog import MIN_RELIABLE_WEIGHT_MASS_COVERAGE
 from just_prs.quality import (
@@ -384,6 +384,8 @@ def enrich_prs_result(
         risk_agreement=abs_risk["risk_agreement"],
         risk_estimates_by_method=abs_risk["risk_estimates_by_method"],
         risk_estimate_methods=abs_risk["risk_estimate_methods"],
+        absolute_risk_status=abs_risk["absolute_risk_status"],
+        odds_ratio_vs_average=abs_risk["odds_ratio_vs_average"],
         **curated,
     )
 
@@ -525,6 +527,9 @@ def _build_risk_hint(
     return hint
 
 
+_ODDS_METHOD_LABELS = {"or_per_sd": "OR per SD", "auc_bivariate": "AUROC model"}
+
+
 def _enrich_absolute_risk(
     catalog: PRSCatalog,
     pgs_id: str,
@@ -545,6 +550,8 @@ def _enrich_absolute_risk(
         "risk_agreement": "",
         "risk_estimates_by_method": {},
         "risk_estimate_methods": [],
+        "absolute_risk_status": AbsoluteRiskStatus.UNAVAILABLE.value,
+        "odds_ratio_vs_average": None,
     }
     if z_score is None:
         return out
@@ -556,9 +563,33 @@ def _enrich_absolute_risk(
     # --- Heritability ---
     from just_prs.trait_summary import sort_by_selected_ancestry
 
+    out["absolute_risk_status"] = str(bundle.status)
+    out["odds_ratio_vs_average"] = bundle.odds_ratio_vs_average
     h2_estimates = [est for est in bundle.estimates if est.h2_value is not None]
     heritability_metrics: list[dict[str, str]] = []
-    if h2_estimates:
+    if not h2_estimates and bundle.heritability_values:
+        # Absolute figures withheld (#19): the h² values need no prevalence, so they stay.
+        h_parts_withheld = [
+            "h² means population-level heritability: the fraction of trait variation "
+            "statistically associated with genetic differences in a studied population, "
+            "not an individual causal percentage."
+        ]
+        for value in bundle.heritability_values:
+            ancestry = value.get("ancestry")
+            h2_val = float(value["h2_liability"])
+            source_label = str(value.get("source") or "heritability table")
+            heritability_metrics.append({
+                "population": SUPERPOPULATION_LABELS.get(ancestry, ancestry) if ancestry else "Combined population",
+                "h2": f"{h2_val:.3f}",
+                "source": source_label,
+                "risk": NO_POPULATION_PREVALENCE,
+                "ratio": "N/A",
+                "confidence": str(value.get("confidence") or ""),
+            })
+            h_parts_withheld.append(f"{(ancestry + ' ') if ancestry else ''}h²={h2_val:.3f} ({source_label})")
+        h_parts_withheld.append("No h²-liability risk: the trait has no population prevalence.")
+        out["heritability_detail"] = " | ".join(h_parts_withheld)
+    elif h2_estimates:
         h_parts: list[str] = []
         h_detail_parts = [
             "h² means population-level heritability: the fraction of trait variation "
@@ -664,6 +695,20 @@ def _enrich_absolute_risk(
         out["risk_estimates_by_method"] = estimates_by_method
         out["risk_estimate_methods"] = methods
 
+    elif bundle.status == AbsoluteRiskStatus.WITHHELD_NO_POPULATION_PREVALENCE:
+        # #19: the only prevalence is a study's share of cases. No absolute figure,
+        # no risk ratio against it; the odds ratio against the average person stays.
+        out["absolute_risk_text"] = NO_POPULATION_PREVALENCE
+        detail_parts = [WITHHELD_CAVEAT + f" (source: {bundle.prevalence_source or 'unknown'})"]
+        if bundle.odds_ratio_vs_average is not None:
+            method_label = _ODDS_METHOD_LABELS.get(bundle.odds_ratio_method or "", bundle.odds_ratio_method or "")
+            out["absolute_risk_method"] = method_label
+            detail_parts.append(
+                f"Odds vs the average person: {bundle.odds_ratio_vs_average:.2f}x ({method_label}); "
+                "this needs no prevalence"
+            )
+        out["absolute_risk_detail"] = " | ".join(detail_parts)
+
     elif bundle.estimates:
         abs_risk_legacy = catalog.absolute_risk(pgs_id, z_score)
         if abs_risk_legacy is not None:
@@ -705,6 +750,8 @@ def apply_absolute_risk_to_row(
     out["heritability"] = risk.get("heritability") or "N/A"
     out["heritability_detail"] = risk.get("heritability_detail") or ""
     out["heritability_metrics"] = list(risk.get("heritability_metrics") or [])
+    out["absolute_risk_status"] = risk.get("absolute_risk_status") or AbsoluteRiskStatus.UNAVAILABLE.value
+    out["odds_ratio_vs_average"] = risk.get("odds_ratio_vs_average")
     if user_pct is not None and pop_pct is not None:
         out["absolute_risk"] = text or f"{user_pct:.1f}% (pop. avg: {pop_pct:.1f}%)"
         out["population_prevalence"] = float(pop_pct) / 100.0

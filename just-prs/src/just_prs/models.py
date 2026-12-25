@@ -2,6 +2,7 @@
 
 from dataclasses import dataclass
 from enum import StrEnum
+from typing import Any
 
 from pydantic import BaseModel, Field
 
@@ -25,6 +26,18 @@ class PercentileMethod(StrEnum):
     AUROC_APPROX = "auroc_approx"
     """Only an AUROC: no calibrated percentile."""
     UNAVAILABLE = "unavailable"
+
+
+class AbsoluteRiskStatus(StrEnum):
+    """Whether an ``AbsoluteRiskBundle`` holds absolute figures (``AbsoluteRiskBundle.status``)."""
+
+    ESTIMATED = "estimated"
+    """Absolute risks measured against a population prevalence (lifetime or point)."""
+    WITHHELD_NO_POPULATION_PREVALENCE = "withheld_no_population_prevalence"
+    """The only prevalence is a study's share of cases (``prevalence_type`` cohort, or none given):
+    it follows how the study recruited, so no absolute figure is given (#19)."""
+    UNAVAILABLE = "unavailable"
+    """No prevalence row, or no effect size and no h² to estimate from."""
 
 
 class PublicationInfo(BaseModel):
@@ -204,6 +217,35 @@ class AbsoluteRiskBundle(BaseModel):
         default_factory=list,
         description="Trait IDs considered during h² lookup after ontology expansion",
     )
+    heritability_values: list[dict[str, Any]] = Field(
+        default_factory=list,
+        description=(
+            "Mapped h² values found for the trait (h2_liability, ancestry, source, confidence, "
+            "source_detail), kept even when the absolute risk is withheld: h² needs no prevalence"
+        ),
+    )
+    status: str = Field(
+        default="unavailable",
+        description=(
+            "AbsoluteRiskStatus: 'estimated' (estimates hold absolute risks), "
+            "'withheld_no_population_prevalence' (the only prevalence is a study's share of cases, "
+            "so no absolute figure is given; odds_ratio_vs_average may still be set), or 'unavailable'"
+        ),
+    )
+    odds_ratio_vs_average: float | None = Field(
+        default=None,
+        description=(
+            "Odds of the trait at this z-score against the odds of a person at the population mean "
+            "(z = 0): OR per SD ** z, or exp(d * z) with d from the AUROC. Needs no prevalence"
+        ),
+    )
+    odds_ratio_method: str | None = Field(
+        default=None, description="Where odds_ratio_vs_average came from: 'or_per_sd' or 'auc_bivariate'",
+    )
+    prevalence_type: str | None = Field(
+        default=None, description="Type of the prevalence row looked up: 'lifetime', 'point', 'cohort' or None",
+    )
+    prevalence_source: str | None = Field(default=None, description="Source of the prevalence row looked up")
 
 
 class PercentileResult(BaseModel):
@@ -603,6 +645,10 @@ class EnrichedPRSResult(BaseModel):
     risk_ratio_value: float | None = None
     absolute_risk_method: str = ""
     absolute_risk_detail: str = ""
+    absolute_risk_status: str = "unavailable"
+    """``AbsoluteRiskStatus``: a withheld figure shows ``NO_POPULATION_PREVALENCE`` (#19)."""
+    odds_ratio_vs_average: float | None = None
+    """Odds at this z-score against the odds at the population mean; needs no prevalence."""
 
     # Heritability
     heritability: str = "N/A"

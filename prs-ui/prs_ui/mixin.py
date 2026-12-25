@@ -694,6 +694,8 @@ def _enriched_to_row_dict(enriched: Any) -> dict[str, Any]:
         "risk_ratio_value": enriched.risk_ratio_value,
         "absolute_risk_method": enriched.absolute_risk_method,
         "absolute_risk_detail": enriched.absolute_risk_detail,
+        "absolute_risk_status": enriched.absolute_risk_status,
+        "odds_ratio_vs_average": enriched.odds_ratio_vs_average,
         "heritability": enriched.heritability,
         "heritability_detail": enriched.heritability_detail,
         "heritability_metrics": enriched.heritability_metrics,

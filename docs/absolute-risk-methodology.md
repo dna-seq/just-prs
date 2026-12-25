@@ -1,6 +1,6 @@
 # Absolute Risk Estimation from Polygenic Risk Scores
 
-This document describes how `just-prs` converts a PRS percentile (e.g. "70th percentile for Type 2 Diabetes") into an estimated absolute disease risk (e.g. "~15% lifetime probability").
+This document describes how `just-prs` converts a PRS percentile (e.g. "70th percentile for Type 2 Diabetes") into an estimated absolute disease risk (e.g. "~15% lifetime probability"), and when it declines to.
 
 ## Overview
 
@@ -18,6 +18,19 @@ PRS z-score  +  Prevalence  +  Effect size  →  Absolute risk
  computation     sourcing      performance
                                metrics
 ```
+
+## When no absolute figure is given (#19)
+
+An absolute risk is measured only against a **population** prevalence: `prevalence_type` `lifetime` or `point`. A `cohort` prevalence (Tiers 2 and 3 below) is a study's share of cases, which follows how the study recruited: a case-control GWAS often holds 30-50 % cases. Against such a share a +1 SD person with OR 1.5 per SD and a 35 % case share would read 44.7 %, a figure about the study, not the person. So `just_prs.absolute_risk.is_population_prevalence` is the one gate, failing closed (a row whose type is `cohort`, empty or missing gets no figure):
+
+- `estimate_absolute_risk` and `PRSCatalog.absolute_risk` return `None`;
+- `estimate_all_absolute_risks` and `PRSCatalog.absolute_risk_bundle` return no estimates, `status` `withheld_no_population_prevalence`, the mapped h² values (`heritability_values`; h² needs no prevalence), and the **odds ratio against the average person** (`odds_ratio_vs_average`);
+- result rows show `N/A (no population prevalence)`, no risk ratio, and the odds ratio in the detail; a trait summary shows the same label and the median odds ratio (`1.30x odds`);
+- the pipeline's `abs_risk_at_mean` and the sample-score integration's `absolute_risk` are null (`unavailable_reason` `no_population_prevalence`).
+
+The risk ratio (absolute risk / prevalence) is not kept, since it rests on the same prevalence: with a 35 % case share it can never exceed 2.9x. The odds ratio needs none. Under OR-per-SD it is `OR^z`; under the AUC model below the log odds are linear in the score with slope `d`, so it is `exp(d * z)` at any prevalence. h²-liability gives none (its threshold needs the prevalence). For a rare trait the odds ratio approaches the risk ratio a population prevalence would give.
+
+As of 2026-12-25 every row of the published `trait_prevalence.parquet` (3,087: 2,768 Tier 2, 319 Tier 3) is a cohort share, and the Tier 1 seed file is not in the repository, so no absolute figure is shown for any trait until a curated table of population prevalences (with source, age and sex) is published.
 
 ## Mathematical Models
 
@@ -248,7 +261,7 @@ The PRS results table shows absolute risk alongside the percentile, including:
 
 ### Known biases in prevalence data
 
-- **Tier 2 and 3 prevalence (case-control cohort fractions) are ascertainment-biased.** GWAS and PGS evaluation studies intentionally recruit cases at higher rates than in the general population. These fractions should NOT be interpreted as population prevalence — they are a last-resort proxy flagged with `confidence: low`.
+- **Tier 2 and 3 prevalence (case-control cohort fractions) are ascertainment-biased.** GWAS and PGS evaluation studies intentionally recruit cases at higher rates than in the general population. These fractions are not population prevalence, so no absolute risk is computed from them (see "When no absolute figure is given"); they still carry `confidence: low` in the table.
 
 - **Tier 1 prevalence is population-averaged.** It does not account for age-specific or ancestry-specific variation. A 25-year-old and a 65-year-old with the same PRS percentile have very different absolute risks for age-related diseases.
 

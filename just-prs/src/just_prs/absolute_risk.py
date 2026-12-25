@@ -14,7 +14,55 @@ diverge.
 
 import math
 
-from just_prs.models import AbsoluteRisk, AbsoluteRiskBundle, AbsoluteRiskEstimate
+from just_prs.models import AbsoluteRisk, AbsoluteRiskBundle, AbsoluteRiskEstimate, AbsoluteRiskStatus
+
+#: Prevalence types an absolute risk may be measured against (#19). A ``cohort``
+#: prevalence is a study's share of cases, which follows how the study recruited
+#: (a case-control GWAS often holds 30-50 % cases), not how common the trait is.
+POPULATION_PREVALENCE_TYPES: frozenset[str] = frozenset({"lifetime", "point"})
+
+#: What a result shows in place of an absolute figure it withholds.
+NO_POPULATION_PREVALENCE = "N/A (no population prevalence)"
+
+#: Caveat carried by a bundle whose absolute figures were withheld.
+WITHHELD_CAVEAT = (
+    "Absolute risk withheld: the only prevalence for this trait is a study's share of cases, "
+    "which follows how the study recruited, not how common the trait is in the population"
+)
+
+
+def is_population_prevalence(prevalence_type: str | None) -> bool:
+    """True when an absolute risk may be measured against a prevalence of this type.
+
+    The one gate for absolute figures (#19): only ``lifetime`` and ``point``
+    pass. It fails closed: ``cohort``, an empty value and ``None`` (a prevalence
+    row that does not say what it is) do not.
+    """
+    return (prevalence_type or "").strip().lower() in POPULATION_PREVALENCE_TYPES
+
+
+def odds_ratio_vs_average(
+    z_score: float,
+    or_per_sd: float | None = None,
+    auroc: float | None = None,
+) -> tuple[float, str] | None:
+    """Odds at *z_score* against the odds at the population mean (z = 0), with its method.
+
+    Needs no prevalence, so it survives where the absolute figure is withheld.
+    OR per SD gives ``OR ** z``. Under the AUROC model (equal-variance normal
+    scores in cases and controls, d = sqrt(2) * Phi^-1(AUROC)) the log odds are
+    linear in the score with slope d, so the ratio is ``exp(d * z)``, the same
+    ratio ``estimate_absolute_risk_auc`` implies at any prevalence. Returns None
+    without a usable effect size. h² gives none: the liability model needs the
+    prevalence for the threshold.
+    """
+    if or_per_sd is not None and or_per_sd > 0:
+        return or_per_sd ** z_score, "or_per_sd"
+    if auroc is not None and 0.5 < auroc < 1.0:
+        d = math.sqrt(2.0) * _norm_ppf(auroc)
+        if d > 0:
+            return math.exp(d * z_score), "auc_bivariate"
+    return None
 
 #: Absolute risk is asymptotic — a logistic/liability model can approach but
 #: never reach either certainty or impossibility, so a PRS estimate of a literal
@@ -233,7 +281,7 @@ def estimate_absolute_risk(
     or_estimate: float | None = None,
     auroc_estimate: float | None = None,
     prevalence_source: str = "",
-    prevalence_type: str = "lifetime",
+    prevalence_type: str | None = "lifetime",
     confidence: str = "moderate",
     effect_size_citation: str | None = None,
     caveats: list[str] | None = None,
@@ -255,8 +303,11 @@ def estimate_absolute_risk(
         caveats: Additional warnings.
 
     Returns:
-        AbsoluteRisk or None if neither OR nor AUROC is available.
+        AbsoluteRisk, or None if neither OR nor AUROC is available or the
+        prevalence is not a population prevalence (``is_population_prevalence``).
     """
+    if not is_population_prevalence(prevalence_type):
+        return None
     if prevalence <= 0 or prevalence >= 1.0:
         if prevalence == 1.0:
             return None
@@ -427,7 +478,7 @@ def estimate_all_absolute_risks(
     auroc_estimate: float | None = None,
     h2_estimates: list[dict] | None = None,
     prevalence_source: str = "",
-    prevalence_type: str = "lifetime",
+    prevalence_type: str | None = "lifetime",
     confidence: str = "moderate",
     effect_size_citation: str | None = None,
     caveats: list[str] | None = None,
@@ -454,9 +505,22 @@ def estimate_all_absolute_risks(
 
     Returns:
         AbsoluteRiskBundle with all estimates, a best pick, and agreement info.
+        A prevalence that is not a population prevalence
+        (``is_population_prevalence``) gives no estimates, status
+        ``withheld_no_population_prevalence``, and still the odds ratio against
+        the average person.
     """
+    odds = odds_ratio_vs_average(z_score, or_per_sd=or_estimate, auroc=auroc_estimate)
+    context = {
+        "odds_ratio_vs_average": round(odds[0], 6) if odds is not None else None,
+        "odds_ratio_method": odds[1] if odds is not None else None,
+        "prevalence_type": prevalence_type,
+        "prevalence_source": prevalence_source,
+    }
+    if not is_population_prevalence(prevalence_type):
+        return AbsoluteRiskBundle(status=AbsoluteRiskStatus.WITHHELD_NO_POPULATION_PREVALENCE, **context)
     if prevalence <= 0 or prevalence >= 1.0:
-        return AbsoluteRiskBundle()
+        return AbsoluteRiskBundle(**context)
 
     estimates: list[AbsoluteRiskEstimate] = []
 
@@ -506,7 +570,7 @@ def estimate_all_absolute_risks(
             estimates.append(h2_est)
 
     if not estimates:
-        return AbsoluteRiskBundle()
+        return AbsoluteRiskBundle(**context)
 
     best: AbsoluteRiskEstimate | None = None
     for est in estimates:
@@ -528,4 +592,6 @@ def estimate_all_absolute_risks(
         best_estimate=best,
         agreement=agreement,
         spread_pp=spread,
+        status=AbsoluteRiskStatus.ESTIMATED,
+        **context,
     )

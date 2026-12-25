@@ -136,3 +136,23 @@ not sgkit's own code. **To investigate before adopting:**
 to the offline pipeline env (or an extra) and first pin down the source + blast radius of
 the numpy downgrade. For the ancestry MVP, build via the existing plink2 binary or ingest
 the PGS Catalog published PCA instead.
+
+## Ancestry-continuous score standardisation (GenoPred-style)
+
+**Status:** deferred / to-investigate (2026-12-25). Proposed by just-vcf's pm. A
+person between reference groups (admixed, or a population 1000G lacks) is now placed
+on one superpopulation's curve, picked by a hard call. GenoPred instead models a
+score's mean and variance as functions of the ancestry PCs over every reference
+person, predicts both for the person from their own PC coordinates, and standardises
+by those, so the reference moves continuously with ancestry.
+
+- **In place upstream:** just-vcf exposes `pc_coords`, `pc_errors` and
+  `load_pca_panel`.
+- **Needed here:** each reference person's score per PGS ID. The rebuild host has
+  them (`reference_scores/{panel}/{pgs_id}/scores.parquet`, `iid` + score), but they
+  are not published, so installs could not use the method without a new HF table
+  (one row per person and score: ~3,200 × 7,000 for 1000G).
+- **Open:** the regression form (GenoPred fits the mean and the log variance
+  linearly on the PCs), whose PCs (1000G or HGDP+1KG, and how many), how a
+  projection's error (`pc_errors`) widens the result, and how it sits beside the
+  per-sex curves and the coherence verdict.

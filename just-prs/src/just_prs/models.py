@@ -131,7 +131,7 @@ class ReferenceDistribution(BaseModel):
 class AbsoluteRisk(BaseModel):
     """Absolute disease risk estimate derived from PRS z-score and prevalence."""
 
-    absolute_risk: float = Field(description="Estimated absolute risk (e.g. 0.18 = 18% lifetime risk)")
+    absolute_risk: float = Field(description="Estimated absolute risk on the scale of population_prevalence (lifetime, point or a cohort case share, as prevalence_type says; e.g. 0.18 = 18%)")
     population_prevalence: float = Field(description="Population baseline prevalence (e.g. 0.11 = 11%)")
     risk_ratio: float = Field(description="Risk ratio vs population average (e.g. 1.64x)")
     method: str = Field(description="Estimation method: 'or_per_sd' or 'auc_bivariate'")

@@ -4556,7 +4556,9 @@ class PRSComputeStateMixin(rx.State, mixin=True):
         if best_risk and best_risk != "N/A":
             parts.append(
                 f"ABSOLUTE RISK ESTIMATE: The median across the selected models estimates your "
-                f"approximate lifetime risk as {best_risk}. "
+                f"approximate absolute risk as {best_risk}, measured against the prevalence its data "
+                "source gives (a lifetime or point prevalence, or for some traits only a study's share "
+                "of cases, which follows how that study recruited). "
                 "This is a statistical estimate based on population data, not a personal diagnosis."
             )
 

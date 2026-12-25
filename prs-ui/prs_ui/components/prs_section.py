@@ -552,8 +552,10 @@ def _prs_disclaimers(state: type[rx.State]) -> rx.Component:
                     color="gray",
                 ),
                 rx.text(
-                    "Absolute Risk estimates translate PRS percentile into approximate "
-                    "lifetime disease probability. Multiple methods may be available "
+                    "Absolute Risk estimates translate PRS percentile into an approximate "
+                    "probability of the condition, measured against the prevalence its "
+                    "source gives (lifetime, point, or for some traits only a study's "
+                    "share of cases). Multiple methods may be available "
                     "(OR per SD, AUROC model, h²-liability). The Agreement column "
                     "shows how well different methods converge.",
                     size="1",

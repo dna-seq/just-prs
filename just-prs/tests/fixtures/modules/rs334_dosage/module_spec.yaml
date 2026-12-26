@@ -1,0 +1,12 @@
+schema_version: '1.0'
+module:
+  name: rs334_dosage
+  title: Observed distribution of A allele dosage at rs334
+  description: A one-term identity score counting copies of A at GRCh38 11:5227002.
+    Its reference statistics come from gnomAD v4.1 joint genotype counts.
+  report_title: A allele dosage at rs334
+defaults:
+  curator: ai-module-creator
+  method: literature-review
+genome_build: GRCh38
+species: 9606

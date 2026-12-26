@@ -122,9 +122,11 @@ metaprs_cad; the compiler's local build output, so no test reads them).
   model with `catalog_identical: true` scores the same terms as the Catalog file; inheriting the Catalog's curve and
   risk for it is a later step, not A5.
 - **When the format ships its replay:** just-dna-format plans a public effective-terms replay for 0.15 (the compiler's
-  RM680, estimate, 2026-12-24); the reader then calls it instead of its own replay, keeping the hash gate. Its 0.13.2
-  patch adds two reference examples (a bound model with overrides, one with score_references; RM681), which can
-  replace this repository's hand-edited copies; no compiled archive is published, so the fixture keeps compiling.
+  RM680, estimate, 2026-12-24); the reader then calls it instead of its own replay, keeping the hash gate. Its 0.14.2
+  added two reference examples for readers (RM681): `metaprs_cad_override`, a bound model with one replaced term, and
+  `rs334_dosage`, a one-term model with a published distribution. Both are vendored and tested (2026-12-26); the
+  hand-edited copy stays, since it covers more (a deletion, an rsID-only edit, a restatement, a new locus, a floor,
+  frequencies, an ancestry). No compiled archive is published, so the fixture keeps compiling.
 - **Out of A5:** the UI, a catalog of installed modules, registry download, callability derived from a gVCF's DP/GQ.
   A module path in, results out.
 - **CLI (after A5, 2026-12-24): `prs module score MODULE_DIR --vcf VCF`.** Built: `just_prs.module_cli`, tested in `test_module_reader.py` (`TestModuleCli`). The command owns what `score_module` leaves
@@ -149,8 +151,8 @@ metaprs_cad; the compiler's local build output, so no test reads them).
     reference); `--output FILE` writes JSON keyed by `module:<module>/<model>`, never by a bound PGS ID.
 - **Tests:** the compiler publishes no compiled module yet (its S265, 2026-12-24). Its advice, taken: vendor
   `reference_examples/hirisplex/` and `reference_examples/metaprs_cad/` (authored text: YAML and CSV, no parquet)
-  from just-dna-compiler tag v0.13.1 into `just-prs/tests/fixtures/modules/` (`data/` is gitignored), add
-  `just-dna-compiler==0.13.1` to the dev group (polars, pyyaml, typer), and compile them in a session fixture. hirisplex checks the
+  from just-dna-compiler tag v0.13.1 (refreshed from v0.14.2 on 2026-12-26, with its two reader examples) into
+  `just-prs/tests/fixtures/modules/` (`data/` is gitignored), add `just-dna-compiler==0.13.1` (0.14.2 since) to the dev group (polars, pyyaml, typer), and compile them in a session fixture. hirisplex checks the
   multinomial path against A6's printed probabilities; metaprs_cad checks an identity model and a bound model with no
   overrides (`catalog_identical: true`, effective terms = base, `effective_signature` reproduced). No example has
   overrides or score references until the compiler's RM681, so the test builds one: a copy of metaprs_cad with five
@@ -173,6 +175,11 @@ metaprs_cad; the compiler's local build output, so no test reads them).
   handle spelled in another case in one table (an override row's `METAPRS_CAD_Catalog` beside `pgs.csv`'s
   `metaprs_cad_catalog`) is the same model: the compiler groups rows by the format's `key_text` (case folded) and the
   reader now does too; before, the hash gate refused such a module.
+- **Open: a cohort that states no ancestry.** The compiler's `rs334_dosage` example (0.14.2) publishes mean, SD and
+  quantiles of gnomAD's pooled joint cohort with `ancestry` blank; the format gives a blank no meaning. The reader places
+  references of exactly the sample's ancestry, so a pooled one matches nobody (pinned by
+  `test_a_pooled_reference_is_placed_for_no_ancestry`). Asked on [desk #1341](https://github.com/fogbank-isles/desk/issues/1341):
+  keep (default), place for everyone labelled pooled, or only where the sample's ancestry has none.
 - **Open: an SNV record with neither of a row's alleles, under strict.** The engines score an SNV row from any SNV
   record at its position and count the effect base (`vcf.allele_compatible_expr`), so with no flip row an A/G row
   against a C>T call is observed with dose 0 under both contracts. The reference scorer and the PGS Catalog

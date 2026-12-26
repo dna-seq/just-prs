@@ -62,7 +62,7 @@ The transcription was checked by reproducing published probabilities, never by a
 implementation of the model:
 
 - **The workbook's own all-zero genotype**: all three models reproduce its printed probabilities to
-  twelve decimals (eye 0.858156 / 0.080703 / 0.061142; hair 0.742506 / 0.217572 / 0.001905 / 0.038017;
+  twelve decimals (eye 0.858155 / 0.080703 / 0.061142; hair 0.742506 / 0.217572 / 0.001905 / 0.038017;
   shade 0.949152 / 0.050848).
 - **Walsh 2014's 119-person test set** (Supplementary Table 4): for 118 of 119 people some genotype
   of the six eye variants reproduces all three printed probabilities to within 1e-5. The 119th is off

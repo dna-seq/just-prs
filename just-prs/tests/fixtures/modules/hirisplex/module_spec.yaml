@@ -14,3 +14,4 @@ defaults:
   curator: ai-module-creator
   method: literature-review
 genome_build: GRCh38
+species: 9606

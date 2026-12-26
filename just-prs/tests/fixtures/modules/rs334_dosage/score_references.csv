@@ -1,0 +1,5 @@
+model,cohort,statistic,level,value
+rs334_dosage,gnomAD v4.1 joint,mean,,0.00530469065284202
+rs334_dosage,gnomAD v4.1 joint,sd,,0.07332045885147011
+rs334_dosage,gnomAD v4.1 joint,quantile,0.5,0
+rs334_dosage,gnomAD v4.1 joint,quantile,0.999,1

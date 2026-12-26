@@ -1,12 +1,12 @@
 {
-  "module_hash": "sha256:24b61b6654f340057da98a82ab341b441c01f34f91372850caf8ef6726328aea",
-  "signature": "sha256:8b5b424b5dee438b0d8d3024bbab84654fa2012d8da471758a9a9f66d4aadcb1",
+  "module_hash": "sha256:0b41fbb2d9c1883c0bc334b3a21783b50b592883e88f8572f83403a39ef088a1",
+  "signature": "sha256:7e5c938be9d670028dae40f0533c310ea04eb69a58b229dedb28b4169730a4ad",
   "difficulty": 20,
-  "nonce": 1292921,
-  "producer": "just-dna-enricher 0.12.0",
-  "produced_at": "2026-12-15T20:01:06Z",
+  "nonce": 176051,
+  "producer": "just-dna-enricher 0.13.0",
+  "produced_at": "2026-12-24T04:46:48Z",
   "closure": {
-    "closed_at": "2026-12-15T20:08:08Z",
+    "closed_at": "2026-12-24T04:47:02Z",
     "closed_by": null,
     "signature": null
   },
@@ -15,31 +15,33 @@
       "check": "clinical_significance",
       "subjects": 0,
       "findings": 0,
-      "skipped": null,
+      "skipped": "nothing_to_check",
       "detail": null,
       "source": "clinvar",
-      "release": "clinvar_2026-11-29",
-      "checked_at": "2026-12-15T20:01:06Z",
-      "producer": "just-dna-enricher 0.12.0",
+      "release": null,
+      "checked_at": "2026-12-24T04:46:48Z",
+      "producer": "just-dna-enricher 0.13.0",
       "checked_source": "authored",
       "witness_source": "clinvar",
       "independence": "independent",
-      "undecided": null
+      "undecided": null,
+      "drafted_copies": null
     },
     {
       "check": "dataset_currency",
-      "subjects": 0,
-      "findings": 0,
-      "skipped": "unsupported",
-      "detail": "1 recorded release(s) unchecked (unsupported): ensembl ensembl-variation-2026_07_13-vep116.0",
+      "subjects": 2,
+      "findings": 2,
+      "skipped": null,
+      "detail": "2 recorded release(s) have been superseded: clinvar clinvar_2026-12-08 → clinvar_2026-12-21, clinvar_gkm clinvar_gkm_2026-11-29 → clinvar_gkm_2026-12-20; 1 recorded release(s) unchecked (unsupported): ensembl/resolution ensembl-variation-2026_07_13-vep116.0",
       "source": null,
       "release": null,
-      "checked_at": "2026-12-15T20:01:06Z",
-      "producer": "just-dna-enricher 0.12.0",
+      "checked_at": "2026-12-24T04:46:48Z",
+      "producer": "just-dna-enricher 0.13.0",
       "checked_source": "recorded_source",
       "witness_source": "recorded_source",
       "independence": "self_consistent",
-      "undecided": null
+      "undecided": null,
+      "drafted_copies": null
     },
     {
       "check": "evidence_status_currency",
@@ -49,12 +51,13 @@
       "detail": "this module records no citation drafted from CIViC's API, so there is no recorded curation status to re-ask about",
       "source": "civic",
       "release": null,
-      "checked_at": "2026-12-15T20:01:06Z",
-      "producer": "just-dna-enricher 0.12.0",
+      "checked_at": "2026-12-24T04:46:48Z",
+      "producer": "just-dna-enricher 0.13.0",
       "checked_source": "civic",
       "witness_source": "civic",
       "independence": "self_consistent",
-      "undecided": null
+      "undecided": null,
+      "drafted_copies": null
     },
     {
       "check": "genome_build_agreement",
@@ -64,27 +67,29 @@
       "detail": "no authored ref disagreed with the reference, so no row needed a build diagnosis",
       "source": "ensembl-grch37",
       "release": null,
-      "checked_at": "2026-12-15T20:01:06Z",
-      "producer": "just-dna-enricher 0.12.0",
+      "checked_at": "2026-12-24T04:46:48Z",
+      "producer": "just-dna-enricher 0.13.0",
       "checked_source": "authored",
       "witness_source": "ensembl-grch37",
       "independence": "independent",
-      "undecided": null
+      "undecided": null,
+      "drafted_copies": null
     },
     {
       "check": "placement_agreement",
-      "subjects": 0,
+      "subjects": 18,
       "findings": 0,
-      "skipped": "nothing_to_check",
-      "detail": "no placement this run made was also placed by a witness asked about it, so none was compared — recorded rows are compared only under --rederive",
+      "skipped": null,
+      "detail": "5 of 23 placed rsID(s) had one witness only — no independent second authority placed them (rs1393350, rs2378249, rs2402130, rs28777, rs4959270)",
       "source": null,
       "release": null,
-      "checked_at": "2026-12-15T20:01:06Z",
-      "producer": "just-dna-enricher 0.12.0",
+      "checked_at": "2026-12-24T04:44:37Z",
+      "producer": "just-dna-enricher 0.13.0",
       "checked_source": "reporting_source",
-      "witness_source": "clinvar+clinvar_gkm+dbsnp+ensembl",
+      "witness_source": "clinvar+clinvar_gkm",
       "independence": "independent",
-      "undecided": null
+      "undecided": 0,
+      "drafted_copies": null
     },
     {
       "check": "published_refutation",
@@ -94,12 +99,13 @@
       "detail": "no authored direction sits beside a published refutation (basis accepted)",
       "source": "civic",
       "release": "civic_01-Nov-2026",
-      "checked_at": "2026-12-15T20:01:06Z",
-      "producer": "just-dna-enricher 0.12.0",
+      "checked_at": "2026-12-24T04:46:48Z",
+      "producer": "just-dna-enricher 0.13.0",
       "checked_source": "authored",
       "witness_source": "civic",
       "independence": "independent",
-      "undecided": null
+      "undecided": null,
+      "drafted_copies": null
     },
     {
       "check": "reference_allele",
@@ -107,14 +113,15 @@
       "findings": 0,
       "skipped": null,
       "detail": null,
-      "source": "seqrepo",
+      "source": "fasta",
       "release": null,
-      "checked_at": "2026-12-15T20:01:06Z",
-      "producer": "just-dna-enricher 0.12.0",
+      "checked_at": "2026-12-24T04:46:48Z",
+      "producer": "just-dna-enricher 0.13.0",
       "checked_source": "authored",
-      "witness_source": "seqrepo",
+      "witness_source": "fasta",
       "independence": "independent",
-      "undecided": null
+      "undecided": null,
+      "drafted_copies": null
     },
     {
       "check": "rsid_coordinate_agreement",
@@ -124,27 +131,29 @@
       "detail": "no authored pair could be compared: the injected Ensembl snapshot carries no record for 1 of them (rs312262906), and absent from this snapshot is not absent from Ensembl",
       "source": "ensembl",
       "release": null,
-      "checked_at": "2026-12-15T20:01:06Z",
-      "producer": "just-dna-enricher 0.12.0",
+      "checked_at": "2026-12-24T04:46:48Z",
+      "producer": "just-dna-enricher 0.13.0",
       "checked_source": "authored",
       "witness_source": "ensembl",
       "independence": "independent",
-      "undecided": 0
+      "undecided": 0,
+      "drafted_copies": null
     },
     {
       "check": "rsid_currency",
       "subjects": 24,
       "findings": 1,
       "skipped": null,
-      "detail": null,
+      "detail": "1 merged: rs312262906 → rs796296176",
       "source": "dbsnp",
       "release": null,
-      "checked_at": "2026-12-15T20:01:06Z",
-      "producer": "just-dna-enricher 0.12.0",
+      "checked_at": "2026-12-24T04:46:48Z",
+      "producer": "just-dna-enricher 0.13.0",
       "checked_source": "authored",
       "witness_source": "dbsnp",
       "independence": "independent",
-      "undecided": null
+      "undecided": null,
+      "drafted_copies": null
     }
   ]
 }

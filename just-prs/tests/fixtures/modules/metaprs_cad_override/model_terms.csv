@@ -1,0 +1,2 @@
+model,phenotype,rsid,chrom,start,ref,alts,gene,effect_allele,covariate,coefficient,effect_allele_frequency
+metaprs_cad_catalog,,rs10757274,,,,,,G,,0.1712,

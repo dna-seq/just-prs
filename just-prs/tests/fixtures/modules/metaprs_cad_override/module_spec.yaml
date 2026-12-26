@@ -1,0 +1,12 @@
+schema_version: '1.0'
+module:
+  name: metaprs_cad_override
+  title: Coronary artery disease metaPRS with one coefficient replaced
+  description: PGS002262 with the weight for rs10757274 taken from the transcription of Lu et al.
+    (2022, PMID 35195259), Table S3. A reader fixture for replaying a bound model's override.
+  report_title: Modified coronary artery disease metaPRS
+defaults:
+  curator: ai-module-creator
+  method: literature-review
+genome_build: GRCh38
+species: 9606

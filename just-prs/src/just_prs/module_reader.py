@@ -12,7 +12,7 @@ format's own row models, and nothing the format exports is reimplemented. Design
 * A **bound** model (``pgs.parquet`` binds a PGS Catalog score to a model) has as
   its effective terms the Catalog base in ``catalog_score_terms.parquet`` with the
   module's overrides applied. The format exports no function for that, so the
-  reader replays the compiler's rule (just-dna-compiler 0.13.1,
+  reader replays the compiler's rule (just-dna-compiler 0.13.1 to 0.14.2,
   ``catalog_scores._effective_terms``) and **refuses the module unless the replay
   hashes to the manifest's** ``effective_signature`` and the base to its
   ``scoring_digest``. The hash is the gate: a replay that drifted from the compiler
@@ -518,7 +518,7 @@ def _replacement(edit: Any, base: _EffectiveTerm | None, counted: str) -> _Effec
 def effective_terms(base: Sequence[Any], edits: Sequence[Any]) -> tuple[list[_EffectiveTerm], set[int]]:
     """A bound score's effective terms: the Catalog base with the module's overrides applied.
 
-    A replay of just-dna-compiler 0.13.1 ``catalog_scores._effective_terms`` (COMPILER.md, bound-score
+    A replay of just-dna-compiler ``catalog_scores._effective_terms`` (0.13.1 to 0.14.2) (COMPILER.md, bound-score
     overrides): an override matches a base term by placed position, else by canonical rsID; one effect
     allele at a site is replaced, several must name one; a zero coefficient deletes; a new key adds; a
     second edit of one term is refused. Every edit is matched against the pristine base before any is

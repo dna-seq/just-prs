@@ -1,7 +1,8 @@
 """A5: the module reader (docs/module-consumer-plan.md, "A5 design: the module reader").
 
 Fixtures are real compiled modules. ``fixtures/modules/`` holds just-dna-compiler
-tag v0.13.1's ``reference_examples/hirisplex`` and ``metaprs_cad`` as authored
+tag v0.14.2's ``reference_examples/hirisplex``, ``metaprs_cad``, ``metaprs_cad_override``
+and ``rs334_dosage`` as authored
 (YAML and CSV, MIT; their licensing.csv and README say where the numbers come
 from), compiled here by the compiler itself (a dev dependency), offline from the
 shipped ``resolution.csv``. A third module, ``metaprs_cad`` edited the way an
@@ -122,6 +123,8 @@ def compiled(tmp_path_factory: pytest.TempPathFactory) -> dict[str, Path]:
     sources = {
         "hirisplex": MODULES / "hirisplex",
         "metaprs_cad": MODULES / "metaprs_cad",
+        "metaprs_cad_override": MODULES / "metaprs_cad_override",
+        "rs334_dosage": MODULES / "rs334_dosage",
         "metaprs_edited": _edited_metaprs(root / "src" / "metaprs_edited"),
         "metaprs_unplaced": _unplaced_metaprs(root / "src" / "metaprs_unplaced"),
         "metaprs_mixed_case": _mixed_case_metaprs(root / "src" / "metaprs_mixed_case"),
@@ -471,6 +474,8 @@ class TestMultinomialScoring:
 _VCF_HEADER = """##fileformat=VCFv4.2
 ##FORMAT=<ID=GT,Number=1,Type=String,Description="Genotype">
 ##contig=<ID=1,length=248956422>
+##contig=<ID=9,length=138394717>
+##contig=<ID=11,length=135086622>
 ##contig=<ID=16,length=90338345>
 #CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\tsample
 """
@@ -735,3 +740,91 @@ class TestModuleCli:
         genome = _genome(tmp_path, "mc1r", ["16\t89919342\t.\tC\tCA\t50\tPASS\t.\tGT\t0/1"])
         run = _run_cli(str(tmp_path), "--vcf", str(genome), "--no-strand-flips", "--cache-dir", str(tmp_path))
         assert run.exit_code == 1 and "manifest.json" in run.output
+
+
+# --- the compiler's reference examples for score readers (RM681, just-dna-compiler 0.14.2) ---
+
+
+OVERRIDE_SITE = ("9", 22096056)
+"""rs10757274: the one term metaprs_cad_override replaces (Catalog G 0.171, override G 0.1712)."""
+RS334_SITE = ("11", 5227002)
+
+
+def _manifest_binding(path: Path) -> dict:
+    return json.loads((path / "manifest.json").read_text())["scoring"]["bound_models"]["metaprs_cad_catalog"]
+
+
+class TestReferenceExamples:
+    """The two examples the compiler added for readers like this one (its RM681): a bound model
+    whose local row shares the Catalog binding's handle, and a model with a published score
+    distribution (mean, SD and quantiles of one pooled cohort, no ancestry)."""
+
+    def test_the_bound_override_replaces_one_catalog_term(self, compiled: dict[str, Path]) -> None:
+        model = read_module(compiled["metaprs_cad_override"]).models["metaprs_cad_catalog"]
+        assert model.bound is not None
+        assert (model.bound.catalog_identical, model.bound.alteration) == (False, 1)
+        # The Catalog base is the same score; only the effective terms moved.
+        original, edited = _manifest_binding(compiled["metaprs_cad"]), _manifest_binding(compiled["metaprs_cad_override"])
+        assert original["scoring_digest"] == edited["scoring_digest"]
+        assert original["effective_signature"] != edited["effective_signature"]
+        base = {(c, s, e): w for c, s, e, w in _catalog_rows().select("chrom", "start", "effect_allele", "coefficient").iter_rows()}
+        assert base[(*OVERRIDE_SITE, "G")] == 0.171
+        expected = {**base, (*OVERRIDE_SITE, "G"): 0.1712}
+        assert {(t.chrom, t.pos, t.effect_allele): t.coefficient for t in model.terms} == expected
+        assert {(t.chrom, t.pos) for t in model.terms if not t.from_catalog} == {OVERRIDE_SITE}
+
+    def test_each_copy_counts_once_at_the_replacement_weight(self, compiled: dict[str, Path], tmp_path: Path) -> None:
+        """Ground truth: the same genome under the unedited module. Every other term scores alike,
+        so the two scores differ by two copies times the change of weight."""
+        chrom, pos = OVERRIDE_SITE
+        genome = _genome(tmp_path, "override", [f"{chrom}\t{pos}\t.\tA\tG\t50\tPASS\t.\tGT\t1/1"])
+        universe, _ = _synthetic_universe(_catalog_rows())
+        scores = {}
+        for name in ("metaprs_cad", "metaprs_cad_override"):
+            module = read_module(compiled[name])
+            model = module.models["metaprs_cad_catalog"]
+            [result] = score_module(module, genome, callable_positions=_positions(model), reference_universe=universe,
+                                    ancestry="EAS", models=["metaprs_cad_catalog"])
+            assert result.status is ModuleScoreStatus.SCORED and result.prs_result is not None
+            assert result.prs_result.variants_matched == 540
+            assert result.references == []
+            scores[name] = (result.prs_result.score, result.catalog_identical)
+        assert scores["metaprs_cad"][1] is True and scores["metaprs_cad_override"][1] is False
+        assert scores["metaprs_cad_override"][0] - scores["metaprs_cad"][0] == pytest.approx(2 * (0.1712 - 0.171), abs=1e-12)
+
+    def test_a_pooled_cohorts_distribution_is_read_whole(self, compiled: dict[str, Path]) -> None:
+        model = read_module(compiled["rs334_dosage"]).models["rs334_dosage"]
+        assert model.link is ModelLink.IDENTITY and model.bound is None
+        [term] = model.terms
+        assert ((term.chrom, term.pos), term.ref, term.effect_allele, term.coefficient) == (RS334_SITE, "T", "A", 1.0)
+        refs = pl.read_csv(MODULES / "rs334_dosage" / "score_references.csv")
+        stat = {s: v for s, v in refs.filter(pl.col("level").is_null()).select("statistic", "value").iter_rows()}
+        [ref] = model.references
+        assert (ref.ancestry, ref.cohort) == (None, "gnomAD v4.1 joint")
+        assert (ref.mean, ref.sd) == (stat["mean"], stat["sd"])
+        assert ref.quantiles == [(0.5, 0.0), (0.999, 1.0)]
+
+    def test_the_dosage_quantiles_bracket_each_copy_count(self, compiled: dict[str, Path]) -> None:
+        """A discrete score sits on its quantiles: bounded by the neighbouring levels (A7)."""
+        from just_prs.prs_catalog import published_percentile
+
+        [ref] = read_module(compiled["rs334_dosage"]).models["rs334_dosage"].references
+        brackets = {}
+        for dose in (0.0, 1.0, 2.0):
+            pct = published_percentile(dose, mean=ref.mean, std=ref.sd, quantiles=ref.quantiles, weight_mass_coverage=1.0)
+            assert pct.percentile is None
+            assert pct.z_score == pytest.approx((dose - ref.mean) / ref.sd)
+            brackets[dose] = (pct.percentile_lower, pct.percentile_upper)
+        assert brackets == {0.0: (0.0, 99.9), 1.0: (50.0, 100.0), 2.0: (99.9, 100.0)}
+
+    @pytest.mark.parametrize("ancestry", ["AFR", "EUR", None])
+    def test_a_pooled_reference_is_placed_for_no_ancestry(self, compiled: dict[str, Path], tmp_path: Path, ancestry: str | None) -> None:
+        """References are of exactly the sample's ancestry; a cohort that states none matches no
+        sample. The rule held while the person decides on a pooled cohort (desk question)."""
+        chrom, pos = RS334_SITE
+        genome = _genome(tmp_path, "rs334", [f"{chrom}\t{pos}\t.\tT\tA\t50\tPASS\t.\tGT\t0/1"])
+        module = read_module(compiled["rs334_dosage"])
+        [result] = score_module(module, genome, ancestry=ancestry)
+        assert result.status is ModuleScoreStatus.SCORED and result.prs_result is not None
+        assert (result.prs_result.score, result.weight_mass_coverage) == (1.0, 1.0)
+        assert result.references == []

@@ -175,11 +175,11 @@ metaprs_cad; the compiler's local build output, so no test reads them).
   handle spelled in another case in one table (an override row's `METAPRS_CAD_Catalog` beside `pgs.csv`'s
   `metaprs_cad_catalog`) is the same model: the compiler groups rows by the format's `key_text` (case folded) and the
   reader now does too; before, the hash gate refused such a module.
-- **Open: a cohort that states no ancestry.** The compiler's `rs334_dosage` example (0.14.2) publishes mean, SD and
-  quantiles of gnomAD's pooled joint cohort with `ancestry` blank; the format gives a blank no meaning. The reader places
-  references of exactly the sample's ancestry, so a pooled one matches nobody (pinned by
-  `test_a_pooled_reference_is_placed_for_no_ancestry`). Asked on [desk #1341](https://github.com/fogbank-isles/desk/issues/1341):
-  keep (default), place for everyone labelled pooled, or only where the sample's ancestry has none.
+- **Settled: a cohort that states no ancestry matches no sample** (2026-12-27). The compiler's `rs334_dosage` example
+  (0.14.2) publishes mean, SD and quantiles of gnomAD's pooled joint cohort with `ancestry` blank. just-dna-format 0.14.4
+  (RM732 part 1) states that a blank `ancestry` is not one superpopulation and matches no sample, as the reader already
+  does (pinned by `test_a_pooled_reference_is_placed_for_no_ancestry`). [Desk #1341](https://github.com/fogbank-isles/desk/issues/1341)
+  withdrawn as decided there; placing a person on a pooled cohort would be a change to the format.
 - **Open: an SNV record with neither of a row's alleles, under strict.** The engines score an SNV row from any SNV
   record at its position and count the effect base (`vcf.allele_compatible_expr`), so with no flip row an A/G row
   against a C>T call is observed with dose 0 under both contracts. The reference scorer and the PGS Catalog

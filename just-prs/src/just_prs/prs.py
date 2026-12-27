@@ -14,6 +14,7 @@ from pathlib import Path
 import duckdb
 import polars as pl
 from eliot import log_message, start_action
+from pydantic import BaseModel, Field
 
 
 class PRSEngine(str, enum.Enum):
@@ -435,17 +436,65 @@ def _scoring_header(
     return read_scoring_header(path)
 
 
-def _model_flags(
+class FormulaStatus(enum.StrEnum):
+    """Whether the engines compute a scoring file's formula as the file defines it (#23)."""
+
+    #: ``sum(effect_weight * dosage)``, or per-dosage weights, is the file's own formula.
+    EXACT = "exact"
+    #: The file defines another formula; the score is the additive sum, an approximation.
+    APPROXIMATED = "approximated"
+
+
+#: Flags whose formula no engine implements: a score carrying one is approximated.
+APPROXIMATED_FLAGS: frozenset[ScoringModelFlag] = frozenset(ScoringModelFlag)
+
+
+class ScoringFormula(BaseModel):
+    """A scoring file's formula family, read from the file alone (#23)."""
+
+    flags: list[str] = Field(default_factory=list)
+    status: FormulaStatus = FormulaStatus.EXACT
+    #: Rows whose formula the engines do not implement: rows marked by a flagged
+    #: ``is_*`` column, or every row when the flag is the whole file's (ratio
+    #: weights, ignored per-dosage weights).
+    unsupported_terms: int = 0
+
+
+def scoring_formula(
+    scoring_lf: pl.LazyFrame,
+    header: dict[str, str] | None = None,
+) -> ScoringFormula:
+    """The formula family of a scoring file: its flags, status and unsupported row count."""
+    flags = scoring_model_flags(scoring_lf, header)
+    unsupported = [f for f in flags if f in APPROXIMATED_FLAGS]
+    if not unsupported:
+        return ScoringFormula(flags=[str(f) for f in flags])
+    file_wide = {ScoringModelFlag.RATIO_WEIGHTS, ScoringModelFlag.DOSAGE_WEIGHTS_IGNORED}
+    if any(f in file_wide for f in unsupported):
+        count = int(scoring_lf.select(pl.len()).collect().item())
+    else:
+        columns = [c for c, f in _FLAG_COLUMNS.items() if f in unsupported]
+        marked = pl.any_horizontal(
+            pl.col(c).cast(pl.Utf8).str.to_lowercase().is_in(["true", "1"]).fill_null(False) for c in columns
+        )
+        count = int(scoring_lf.select(marked.cast(pl.Int64).sum()).collect().item() or 0)
+    return ScoringFormula(flags=[str(f) for f in flags], status=FormulaStatus.APPROXIMATED, unsupported_terms=count)
+
+
+def _scoring_formula(
     scoring_file: Path | pl.LazyFrame | str,
     scoring_lf: pl.LazyFrame,
     genome_build: str,
     cache_dir: Path,
     pgs_id: str,
-) -> list[str]:
-    flags = scoring_model_flags(scoring_lf, _scoring_header(scoring_file, genome_build, cache_dir))
-    if flags:
-        log_message(message_type="prs:scored_additively_despite_model_flags", pgs_id=pgs_id, flags=list(flags))
-    return [str(f) for f in flags]
+) -> ScoringFormula:
+    formula = scoring_formula(scoring_lf, _scoring_header(scoring_file, genome_build, cache_dir))
+    if formula.status == FormulaStatus.APPROXIMATED:
+        log_message(
+            message_type="prs:scored_additively_despite_model_flags", pgs_id=pgs_id,
+            flags=formula.flags, unsupported_terms=formula.unsupported_terms,
+        )
+    return formula
 
 
 DOSAGE_WEIGHT_COLUMNS = ("dosage_0_weight", "dosage_1_weight", "dosage_2_weight")
@@ -929,6 +978,7 @@ class _MatchedTermSums:
 
 def _matched_terms_statistics(
     sums: _MatchedTermSums | None, *, pgs_id: str, dosage_weight: bool, has_frequency_column: bool,
+    approximated_strict: bool = False,
 ) -> tuple[float, float] | None:
     """Mean and SD over the matched terms, or None (logged) when they would not be exact.
 
@@ -936,10 +986,15 @@ def _matched_terms_statistics(
     without frequencies, no matched term, a matched non-zero-weight term without a
     frequency in [0, 1] (the sum and its reference would cover different terms), and
     two matched terms at one site (dependent dosages; the compiler withholds its
-    analytic reference there too, just-dna-compiler ``docs/CONSUMING.md``).
+    analytic reference there too, just-dna-compiler ``docs/CONSUMING.md``), and under
+    strict a file whose formula the engines only approximate (#23).
     """
     reason: str | None = None
-    if dosage_weight:
+    if approximated_strict:
+        # Strict scores a model as the file defines it or claims no scale for it (#23):
+        # an approximated formula's additive sum has no distribution of the original score.
+        reason = "formula_approximated"
+    elif dosage_weight:
         reason = "per_dosage_weights"
     elif not has_frequency_column or sums is None:
         reason = "no_allele_frequencies"
@@ -1297,7 +1352,8 @@ def compute_prs(
         else:
             genotypes_lf = _normalize_genotype_columns(genotypes_lf)
         scoring_lf = _resolve_scoring(scoring_file, genome_build, cache_dir)
-        model_flags = _model_flags(scoring_file, scoring_lf, genome_build, cache_dir, pgs_id)
+        formula = _scoring_formula(scoring_file, scoring_lf, genome_build, cache_dir, pgs_id)
+        model_flags = formula.flags
         scoring_norm = apply_strand_flips(
             _normalize_scoring_columns(scoring_lf), flips_for_score(strand_flips, pgs_id)
         )
@@ -1520,7 +1576,9 @@ def compute_prs(
         has_freqs = has_maf_col
         matched_stats = _matched_terms_statistics(
             _polars_matched_term_sums(agg, joined, _multi_row_sites(scoring_norm)) if stats_on else None,
-            pgs_id=pgs_id, dosage_weight=dosage_weight, has_frequency_column=has_maf_col,
+            pgs_id=pgs_id, dosage_weight=dosage_weight,
+            approximated_strict=strict and formula.status == FormulaStatus.APPROXIMATED,
+            has_frequency_column=has_maf_col,
         )
         if matched_stats is not None:
             theoretical_mean, theoretical_std = matched_stats
@@ -1570,6 +1628,8 @@ def compute_prs(
             has_allele_frequencies=has_freqs,
             theoretical_basis=theoretical_basis,
             model_flags=model_flags,
+            formula_status=formula.status.value,
+            formula_unsupported_terms=formula.unsupported_terms,
             **_karyotype_result_fields(karyotype, x_coding, variants_hemizygous, variants_counted_once),
             theoretical_mean=theoretical_mean,
             theoretical_std=theoretical_std,
@@ -2083,7 +2143,8 @@ def compute_prs_duckdb(
         genome_build=genome_build,
     ):
         scoring_lf = _resolve_scoring(scoring_file, genome_build, cache_dir)
-        model_flags = _model_flags(scoring_file, scoring_lf, genome_build, cache_dir, pgs_id)
+        formula = _scoring_formula(scoring_file, scoring_lf, genome_build, cache_dir, pgs_id)
+        model_flags = formula.flags
         # Kept apart so a chunk is sliced before the flip join: a slice above that join
         # is not pushed below it, so every chunk would read the file from row 0.
         scoring_base = _normalize_scoring_columns(scoring_lf)
@@ -2342,7 +2403,9 @@ def compute_prs_duckdb(
         has_freqs = has_maf_col_ddb
         matched_stats = _matched_terms_statistics(
             agg.matched_terms if matched_terms else None,
-            pgs_id=pgs_id, dosage_weight=dosage_weight, has_frequency_column=has_maf_col_ddb,
+            pgs_id=pgs_id, dosage_weight=dosage_weight,
+            approximated_strict=strict and formula.status == FormulaStatus.APPROXIMATED,
+            has_frequency_column=has_maf_col_ddb,
         )
         if matched_stats is not None:
             theoretical_mean, theoretical_std = matched_stats
@@ -2400,6 +2463,8 @@ def compute_prs_duckdb(
             has_allele_frequencies=has_freqs,
             theoretical_basis=theoretical_basis,
             model_flags=model_flags,
+            formula_status=formula.status.value,
+            formula_unsupported_terms=formula.unsupported_terms,
             **_karyotype_result_fields(karyotype, x_coding, variants_hemizygous, variants_counted_once),
             theoretical_mean=theoretical_mean,
             theoretical_std=theoretical_std,

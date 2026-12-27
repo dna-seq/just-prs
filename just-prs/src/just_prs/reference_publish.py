@@ -28,6 +28,11 @@ MATCHED_ROWS_INDEX_COLUMNS: dict[str, pl.DataType] = {
     "sha256": pl.Utf8,
     "bytes": pl.Int64,
     "n_rows": pl.Int64,
+    # #23: whether the manifest's rows sum to the file's own score ('exact') or an
+    # additive approximation of it ('approximated'), from the quality row.
+    "formula_status": pl.Utf8,
+    "formula_flags": pl.Utf8,
+    "formula_unsupported_terms": pl.Int64,
 }
 
 
@@ -76,7 +81,9 @@ def collect_matched_rows(
         )
     quality = {
         row["pgs_id"]: row
-        for row in quality_df.select(sorted(needed)).unique("pgs_id", keep="last").iter_rows(named=True)
+        for row in quality_df.select(
+            sorted(needed) + [c for c in ("formula_status", "formula_flags", "formula_unsupported_terms") if c in quality_df.columns]
+        ).unique("pgs_id", keep="last").iter_rows(named=True)
     }
     scores_dir = cache_dir / "reference_scores" / panel
     problems: list[str] = []
@@ -102,6 +109,9 @@ def collect_matched_rows(
                     "sha256": digest,
                     "bytes": path.stat().st_size,
                     "n_rows": pl.scan_parquet(path).select(pl.len()).collect().item(),
+                    "formula_status": row.get("formula_status"),
+                    "formula_flags": row.get("formula_flags"),
+                    "formula_unsupported_terms": row.get("formula_unsupported_terms"),
                     "local_path": str(path),
                 })
         if log is not None and (done % progress_every == 0 or done == len(wanted)):
@@ -194,6 +204,12 @@ Each row of `data/{{panel}}_quality.parquet` names:
 - `scoring_file_sha256`: SHA-256 of the parquet just-prs parsed that file into.
 - `just_prs_version`, `just_prs_commit`, `scores_version` (`REFERENCE_SCORES_VERSION`).
 - `matched_rows_version` and `matched_rows_sha256`: the manifest, byte for byte as published here.
+- `formula_status`: `exact` when the curve is the scoring file's own formula, `approximated`
+  when the file defines another one (recessive, dominant, interaction, haplotype or diplotype
+  rows, `formula_flags` naming which, or ratio-scale weights) and the curve is the additive sum
+  of its weights, with `formula_unsupported_terms` the rows not computed as the file defines
+  them. Null where the scoring file was not at hand. A curve marked `approximated` is not the
+  original score's distribution.
 
 To check that a scoring file you hold is the one a curve was computed from:
 

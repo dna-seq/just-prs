@@ -181,6 +181,11 @@ class ScoringOutcome(BaseModel):
     scores_version: int | None = None
     matched_rows_version: int | None = None
     matched_rows_sha256: str | None = None
+    # The scoring file's formula (#23): whether the curve is the file's own score
+    # or an additive approximation of it. Read from the scoring file, not the panel.
+    formula_status: str | None = None
+    formula_flags: str | None = None
+    formula_unsupported_terms: int | None = None
 
 
 QUALITY_DF_SCHEMA: dict[str, pl.DataType] = {
@@ -204,7 +209,51 @@ QUALITY_DF_SCHEMA: dict[str, pl.DataType] = {
     "scores_version": pl.Int32,
     "matched_rows_version": pl.Int32,
     "matched_rows_sha256": pl.Utf8,
+    # Formula family (#23): 'exact' or 'approximated', the flags (comma-joined) and
+    # the rows the additive sum does not compute as the file defines them.
+    "formula_status": pl.Utf8,
+    "formula_flags": pl.Utf8,
+    "formula_unsupported_terms": pl.Int64,
 }
+
+#: Quality columns read from the scoring file itself (#23), filled by
+#: ``with_formula_columns`` for every row whose scoring parquet is cached.
+FORMULA_QUALITY_COLUMNS = ("formula_status", "formula_flags", "formula_unsupported_terms")
+
+
+def with_formula_columns(quality_df: pl.DataFrame, cache_dir: Path, genome_build: str) -> pl.DataFrame:
+    """Fill each row's formula family from its cached scoring parquet (#23).
+
+    A curve is the additive sum the reference scorer computes, so a score whose
+    file defines another formula (recessive, dominant, interaction, haplotype,
+    diplotype rows, ratio-scale weights, ignored per-dosage weights) gets
+    ``formula_status`` 'approximated'. A row whose scoring parquet is not cached or
+    not readable keeps nulls: unknown, never assumed exact.
+    """
+    from just_prs.prs import scoring_formula
+    from just_prs.scoring import parquet_cache_is_readable, read_scoring_header, scoring_parquet_path
+
+    if quality_df.height == 0:
+        return quality_df
+    status: list[str | None] = []
+    flags: list[str | None] = []
+    unsupported: list[int | None] = []
+    for pgs_id in quality_df["pgs_id"].to_list():
+        path = scoring_parquet_path(pgs_id, cache_dir / "scores", genome_build)
+        if not parquet_cache_is_readable(path):
+            status.append(None)
+            flags.append(None)
+            unsupported.append(None)
+            continue
+        formula = scoring_formula(pl.scan_parquet(path), read_scoring_header(path))
+        status.append(formula.status.value)
+        flags.append(",".join(formula.flags))
+        unsupported.append(formula.unsupported_terms)
+    return quality_df.with_columns(
+        pl.Series("formula_status", status, dtype=pl.Utf8),
+        pl.Series("formula_flags", flags, dtype=pl.Utf8),
+        pl.Series("formula_unsupported_terms", unsupported, dtype=pl.Int64),
+    )
 
 #: Columns of a per-PGS ``scores.parquet`` copied into its ``ScoringOutcome``.
 _OUTCOME_PROVENANCE_FIELDS = (
@@ -2741,6 +2790,7 @@ def backfill_reference_quality_metadata(
     quality_df = pl.DataFrame(quality_rows, schema=QUALITY_DF_SCHEMA) if quality_rows else pl.DataFrame(
         schema=QUALITY_DF_SCHEMA
     )
+    quality_df = with_formula_columns(quality_df, cache_dir, genome_build)
     if existing_distributions is not None:
         distributions_df = existing_distributions
     elif dist_parts:
@@ -3304,6 +3354,7 @@ def compute_reference_prs_batch(
         quality_df = pl.DataFrame(quality_rows, schema=QUALITY_DF_SCHEMA) if quality_rows else pl.DataFrame(
             schema=QUALITY_DF_SCHEMA
         )
+        quality_df = with_formula_columns(quality_df, cache_dir, genome_build)
 
         if dist_parts:
             distributions_df = pl.concat(dist_parts, how="diagonal_relaxed")

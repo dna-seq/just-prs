@@ -466,6 +466,24 @@ class PRSResult(BaseModel):
             "additive score. The score is still sum(effect_weight * dosage)"
         ),
     )
+    formula_status: str | None = Field(
+        default=None,
+        description=(
+            "FormulaStatus (#23): 'exact' when the engines compute the scoring file's formula "
+            "as it defines it, 'approximated' when the file defines another formula (a flagged "
+            "model) and the score is the additive sum. Under the strict contract an approximated "
+            "score gets no theoretical statistics and no reference percentile. None: a result "
+            "written before #23"
+        ),
+    )
+    formula_unsupported_terms: int | None = Field(
+        default=None,
+        description=(
+            "Scoring rows whose formula the engines do not implement: rows marked by a flagged "
+            "is_* column, or every row when the flag covers the whole file (ratio weights, "
+            "ignored per-dosage weights). 0 for an exact formula"
+        ),
+    )
     theoretical_mean: float | None = Field(
         default=None,
         description=(

@@ -13,7 +13,12 @@ import polars as pl
 
 from just_prs.absolute_risk import NO_POPULATION_PREVALENCE, WITHHELD_CAVEAT, _norm_ppf
 from just_prs.models import AbsoluteRiskStatus, EnrichedPRSResult, PRSResult
-from just_prs.prs import MATCHED_TERMS_PERCENTILE_METHOD, ScoringContract, strict_coverage_is_full
+from just_prs.prs import (
+    MATCHED_TERMS_PERCENTILE_METHOD,
+    FormulaStatus,
+    ScoringContract,
+    strict_coverage_is_full,
+)
 from just_prs.prs_catalog import MIN_RELIABLE_WEIGHT_MASS_COVERAGE
 from just_prs.quality import (
     classify_model_quality,
@@ -119,7 +124,13 @@ def enrich_prs_result(
         and result.percentile is not None
         and result.percentile_method == MATCHED_TERMS_PERCENTILE_METHOD
     )
-    if strict_partial:
+    # Strict scores a model as its file defines it, or claims no scale (#23): an
+    # approximated formula's additive sum gets no reference percentile either.
+    strict_unsupported = (
+        result.scoring_contract == ScoringContract.STRICT
+        and result.formula_status == FormulaStatus.APPROXIMATED
+    )
+    if strict_partial or strict_unsupported:
         percentile_allowed = False
 
     # --- Percentile resolution: result's own (theoretical) → catalog reference panel ---
@@ -145,11 +156,22 @@ def enrich_prs_result(
         )
     elif not percentile_allowed:
         pct_value = None
-        pct_method = "strict_partial_score" if strict_partial else "insufficient_coverage"
+        pct_method = (
+            "strict_unsupported_formula" if strict_unsupported
+            else "strict_partial_score" if strict_partial
+            else "insufficient_coverage"
+        )
         z_val = None
         ref_mean = None
         ref_std = None
-        if strict_partial:
+        if strict_unsupported:
+            pct_reliable = False
+            pct_caveat = (
+                "Strict scoring: this scoring file defines a formula the engines do not compute "
+                f"({', '.join(result.model_flags)}); its additive sum is an approximation and has "
+                "no population percentile."
+            )
+        elif strict_partial:
             pct_reliable = False
             pct_caveat = (
                 "Strict scoring: observed calls and callable-reference loci carry only part "

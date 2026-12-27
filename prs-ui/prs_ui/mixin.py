@@ -3350,6 +3350,7 @@ def build_results_grid(
             "auroc_approx": "No calibration",
             "insufficient_coverage": "Insufficient coverage",
             "strict_partial_score": "Strict partial score",
+            "strict_unsupported_formula": "Strict: formula not computed",
             "": "unavailable",
         }.get(method_raw, method_raw)
 

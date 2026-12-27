@@ -1799,13 +1799,26 @@ def public_sample_runtime_results(
     from just_prs.prs_catalog import PRSCatalog
 
     cache_dir = cache_dir_resource.get_path()
-    samples, requested_ids, limit, _skip, _retry, _repair, _every = _public_sample_run_args(cache_dir)
+    samples, requested_ids, limit, _skip, _retry, _repair, every = _public_sample_run_args(cache_dir)
     with resource_tracker("public_sample_runtime_results", context=context):
         expected_keys = expected_checkpoint_keys(
             samples, cache_dir, pgs_ids=requested_ids, limit=limit
         )
         catalog = PRSCatalog(cache_dir=cache_dir)
         expected_pgs_ids = _catalog_pgs_ids(catalog, "GRCh38", requested_ids, limit)
+        from just_prs.sample_scores.digests import DEFAULT_DIGEST_BUDGET_MINUTES, fill_scoring_digests
+
+        # B3: the logical digest is cached per scoring file and filled under a budget
+        # (days of one core for the whole catalog); compaction joins what is cached.
+        digest_stats = fill_scoring_digests(
+            cache_dir,
+            expected_pgs_ids,
+            budget_minutes=float(
+                os.environ.get("PRS_SAMPLE_SCORE_DIGEST_BUDGET_MINUTES", DEFAULT_DIGEST_BUDGET_MINUTES)
+            ),
+            progress_every=every,
+            log=context.log.info,
+        )
         dest = compact_public_sample_runtime(
             cache_dir,
             expected_keys=expected_keys,
@@ -1835,6 +1848,7 @@ def public_sample_runtime_results(
         "n_samples": report.n_samples,
         "n_pgs_ids": report.n_pgs_ids,
         "runtime_results_path": str(dest),
+        **{f"digests_{key}": value for key, value in digest_stats.items()},
     })
     return Output(str(dest))
 

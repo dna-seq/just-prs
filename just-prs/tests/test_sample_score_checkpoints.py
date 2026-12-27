@@ -207,3 +207,33 @@ def test_reopen_failed_parts_keeps_ok_and_retries_failed(tmp_path: Path) -> None
         "PGS000001",
         "PGS000004",
     }
+
+
+def test_compaction_adds_the_digest_columns_from_the_cache(tmp_path: Path) -> None:
+    """B3: parts keep their schema; compaction adds the file fingerprint's clear name and the
+    logical digest cached for that file, null where none is cached. Row count is unchanged."""
+    from just_prs.sample_scores.checkpoints import write_parquet_atomic
+    from just_prs.sample_scores.digests import DIGEST_SCHEMA, scoring_digests_path
+
+    sample = _sample()
+    write_runtime_part([_runtime_row(sample, "PGS000001")], tmp_path, _meta(["PGS000001"], 1, key="a_n1"))
+    write_runtime_part([_runtime_row(sample, "PGS000002")], tmp_path, _meta(["PGS000002"], 1, key="b_n1"))
+    part_columns = set(pl.read_parquet_schema(_meta(["PGS000001"], 1, key="a_n1").expected_path(tmp_path)))
+    assert {"scoring_file_fingerprint", "scoring_digest"}.isdisjoint(part_columns)
+    write_parquet_atomic(
+        pl.DataFrame(
+            [
+                {"pgs_id": "PGS000001", "scoring_build": "GRCh38", "scoring_file_fingerprint": "fp1",
+                 "scoring_digest": "jdf1:" + "a" * 64, "digest_status": "computed", "n_terms": 3},
+                {"pgs_id": "PGS000002", "scoring_build": "GRCh38", "scoring_file_fingerprint": "other",
+                 "scoring_digest": "jdf1:" + "b" * 64, "digest_status": "computed", "n_terms": 3},
+            ],
+            schema=DIGEST_SCHEMA,
+        ),
+        scoring_digests_path(tmp_path),
+    )
+    rows = pl.read_parquet(compact_runtime_parts(tmp_path)).sort("pgs_id")
+    assert rows.height == 2
+    assert rows["scoring_file_fingerprint"].to_list() == rows["scoring_fingerprint"].to_list() == ["fp1", "fp1"]
+    # PGS000002's cached digest is for another file version: its row stays without one.
+    assert rows["scoring_digest"].to_list() == ["jdf1:" + "a" * 64, None]

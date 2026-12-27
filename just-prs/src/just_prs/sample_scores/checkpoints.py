@@ -508,12 +508,22 @@ def compact_runtime_parts(
     target = dest if dest is not None else sample_scores_dir(cache_dir) / RUNTIME_RESULTS_FILENAME
     if not paths:
         empty = pl.DataFrame({col: [] for col in RUNTIME_RESULT_COLUMNS})
+        if kind == "runtime":
+            empty = empty.with_columns(
+                pl.lit(None, pl.Utf8).alias("scoring_file_fingerprint"),
+                pl.lit(None, pl.Utf8).alias("scoring_digest"),
+            )
         return write_parquet_atomic(empty, target)
     # Lazy concat with relaxed schema so all-ok parts (error=null) unify
     # with failed parts (error=utf8). sink once.
     combined = pl.concat([pl.scan_parquet(path) for path in paths], how="diagonal_relaxed")
     if expected_pgs_ids is not None:
         combined = combined.filter(pl.col("pgs_id").is_in(list(expected_pgs_ids)))
+    if kind == "runtime":
+        # B3: additive columns, from the digest cache only; parts never carry them.
+        from just_prs.sample_scores.digests import attach_scoring_digests
+
+        combined = attach_scoring_digests(combined, cache_dir)
     tmp = target.with_name(target.name + ".tmp")
     target.parent.mkdir(parents=True, exist_ok=True)
     if tmp.exists():

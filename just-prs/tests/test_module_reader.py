@@ -1,7 +1,7 @@
 """A5: the module reader (docs/module-consumer-plan.md, "A5 design: the module reader").
 
 Fixtures are real compiled modules. ``fixtures/modules/`` holds just-dna-compiler
-tag v0.14.2's ``reference_examples/hirisplex``, ``metaprs_cad``, ``metaprs_cad_override``
+tag v0.14.2's (unchanged at v0.15.0) ``reference_examples/hirisplex``, ``metaprs_cad``, ``metaprs_cad_override``
 and ``rs334_dosage`` as authored
 (YAML and CSV, MIT; their licensing.csv and README say where the numbers come
 from), compiled here by the compiler itself (a dev dependency), offline from the
@@ -742,7 +742,7 @@ class TestModuleCli:
         assert run.exit_code == 1 and "manifest.json" in run.output
 
 
-# --- the compiler's reference examples for score readers (RM681, just-dna-compiler 0.14.2) ---
+# --- the compiler's reference examples for score readers (RM681, just-dna-compiler 0.14.2; compiled by 0.15.0) ---
 
 
 OVERRIDE_SITE = ("9", 22096056)

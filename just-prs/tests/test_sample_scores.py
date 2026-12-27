@@ -441,3 +441,32 @@ def test_lookup_hits_both_profiles_when_fingerprints_match(tmp_path: Path) -> No
     )
     assert hit_off is not None and hit_off.score == 0.25
     assert hit_on is not None and hit_on.score == 0.5
+
+
+def test_fingerprint_of_a_formula_score_moves_and_no_other(tmp_path: Path) -> None:
+    """A result summed additively before #23 misses; every other score keeps its digest."""
+    from just_prs.sample_scores.fingerprints import _models_formula, scoring_file_fingerprint
+
+    rows = {"hm_chr": ["1"], "hm_pos": [10], "effect_allele": ["A"], "effect_weight": [0.1]}
+    plain = tmp_path / "plain" / "PGS000001_hmPOS_GRCh38.parquet"
+    flagged_false = tmp_path / "false" / "PGS000001_hmPOS_GRCh38.parquet"
+    formula = tmp_path / "formula" / "PGS000001_hmPOS_GRCh38.parquet"
+    for path, extra in ((plain, {}), (flagged_false, {"is_recessive": ["False"]}), (formula, {"is_recessive": ["True"]})):
+        path.parent.mkdir()
+        pl.DataFrame({**rows, **extra}).write_parquet(path)
+    assert not _models_formula(plain)
+    assert not _models_formula(flagged_false)
+    assert _models_formula(formula)
+
+    import hashlib
+
+    def bytes_only(path: Path) -> str:
+        digest = hashlib.sha256()
+        digest.update(b"scoring_file_fingerprint_v1\n")
+        digest.update(path.name.encode() + b"\n")
+        digest.update(path.read_bytes())
+        return digest.hexdigest()
+
+    assert scoring_file_fingerprint(plain) == bytes_only(plain)
+    assert scoring_file_fingerprint(flagged_false) == bytes_only(flagged_false)
+    assert scoring_file_fingerprint(formula) != bytes_only(formula)

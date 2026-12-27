@@ -221,3 +221,81 @@ def test_cached_score_without_its_manifest_is_stale(tmp_path: Path, panel_dir: P
     assert not _cached_scores_current(cached)
     scores.drop("matched_rows_version").write_parquet(cached)
     assert not _cached_scores_current(cached)
+
+
+# Dominant / recessive rows (#23): the row's dose is assembled over its records as the
+# additive sum counts it, then PLINK2 --score's formula applies: min(d, 1) / max(d - 1, 0).
+# Effect-allele copies per sample are read off RECORDS above, never from the code.
+@pytest.mark.parametrize(("rows", "expected"), [
+    # 1:400 C>G, G copies [2, 1, 0, 0].
+    ([_row("1", 400, "G", is_recessive="True")], [1, 0, 0, 0]),
+    ([_row("1", 400, "G", is_dominant="True")], [1, 1, 0, 0]),
+    # The REF of a split site, A copies [2, 1, 1, 0] = 2 - C - T over two records.
+    ([_row("1", 100, "A", 2.0, is_recessive="True")], [2, 0, 0, 0]),
+    ([_row("1", 100, "A", 2.0, is_dominant="True")], [2, 2, 2, 0]),
+    # Mixed with an additive row (1:200 G copies [2, 1, 0, 2]).
+    ([_row("1", 400, "G", is_recessive="True"), _row("1", 200, "G", 0.5, is_recessive="False")], [2, 0.5, 0, 1]),
+    # Marked both: undefined, summed additively.
+    ([_row("1", 400, "G", is_dominant="True", is_recessive="True")], [2, 1, 0, 0]),
+])
+def test_dominant_and_recessive_rows(
+    tmp_path: Path, panel_dir: Path, rows: list[dict[str, object]], expected: list[float],
+) -> None:
+    rows = [{"is_dominant": "False", "is_recessive": "False", **r} for r in rows]
+    scores = _score(tmp_path, panel_dir, rows)
+    assert scores["score"].to_list() == pytest.approx(expected)
+    # Diploid rows: every coding agrees.
+    assert scores["score_copies"].to_list() == pytest.approx(expected)
+    assert scores["score_dosage_compensation"].to_list() == pytest.approx(expected)
+    assert scores["variants_matched"].unique().to_list() == [len(rows)]
+    modelled = sum(
+        1 for r in rows if (r["is_dominant"] == "True") != (r["is_recessive"] == "True")
+    )
+    assert scores["formula_terms_modelled"].unique().to_list() == [modelled]
+
+
+def test_formula_row_off_the_diploid_genome_adds_nothing(tmp_path: Path, panel_dir: Path) -> None:
+    """A man's non-PAR X has one copy: a recessive row there has no formula and adds 0 in every coding."""
+    rows = [
+        _row("X", 5_000_000, "A", is_recessive="True"),
+        _row("1", 400, "G", is_recessive="False"),
+    ]
+    scores = _score(tmp_path, panel_dir, rows)
+    additive_only = [2, 1, 0, 0]
+    assert scores["score"].to_list() == pytest.approx(additive_only)
+    assert scores["score_copies"].to_list() == pytest.approx(additive_only)
+    assert scores["score_dosage_compensation"].to_list() == pytest.approx(additive_only)
+
+
+def test_additive_era_curve_of_a_formula_score_is_stale(tmp_path: Path, panel_dir: Path) -> None:
+    """Only a score with dominant / recessive rows is rescored; no global version bump (#23)."""
+    from just_prs.reference import _cached_scores_current
+
+    formula_rows = [_row("1", 400, "G", is_recessive="True")]
+    plain_rows = [_row("1", 400, "G", is_recessive="False")]
+    scores = _score(tmp_path, panel_dir, formula_rows)
+    cached = tmp_path / "out" / "scores.parquet"
+    formula_file = _scoring_file(tmp_path, formula_rows).rename(tmp_path / "formula.parquet")
+    plain_file = _scoring_file(tmp_path, plain_rows).rename(tmp_path / "plain.parquet")
+    scores.write_parquet(cached)
+    assert _cached_scores_current(cached, formula_file)
+    # Written before #23: no formula_terms_modelled.
+    scores.drop("formula_terms_modelled").write_parquet(cached)
+    assert not _cached_scores_current(cached, formula_file)
+    assert _cached_scores_current(cached, plain_file)
+    assert _cached_scores_current(cached)
+
+
+@pytest.mark.parametrize("chunk", ["1", "1000"])
+def test_split_site_formula_row_across_join_chunks(
+    tmp_path: Path, panel_dir: Path, monkeypatch: pytest.MonkeyPatch, chunk: str,
+) -> None:
+    """The split-site row's records are assembled whatever the scoring join's chunking."""
+    monkeypatch.setenv("PRS_SCORING_JOIN_CHUNK_SIZE", chunk)
+    rows = [
+        {"is_dominant": "False", "is_recessive": "False", **_row("1", 400, "G")},
+        {"is_dominant": "False", "is_recessive": "True", **_row("1", 100, "A", 2.0)},
+    ]
+    scores = _score(tmp_path, panel_dir, rows)
+    # additive 1:400 G [2, 1, 0, 0] + recessive A copies [2, 1, 1, 0] -> [2, 0, 0, 0]
+    assert scores["score"].to_list() == pytest.approx([4, 1, 0, 0])

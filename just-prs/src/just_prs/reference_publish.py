@@ -33,6 +33,9 @@ MATCHED_ROWS_INDEX_COLUMNS: dict[str, pl.DataType] = {
     "formula_status": pl.Utf8,
     "formula_flags": pl.Utf8,
     "formula_unsupported_terms": pl.Int64,
+    # Rows computed as dominant / recessive (min(d, 1) / max(d - 1, 0) of the row's
+    # assembled dose) rather than summed: weight x dose of their records does not apply.
+    "formula_terms_modelled": pl.Int32,
 }
 
 
@@ -82,7 +85,10 @@ def collect_matched_rows(
     quality = {
         row["pgs_id"]: row
         for row in quality_df.select(
-            sorted(needed) + [c for c in ("formula_status", "formula_flags", "formula_unsupported_terms") if c in quality_df.columns]
+            sorted(needed) + [
+                c for c in ("formula_status", "formula_flags", "formula_unsupported_terms", "formula_terms_modelled")
+                if c in quality_df.columns
+            ]
         ).unique("pgs_id", keep="last").iter_rows(named=True)
     }
     scores_dir = cache_dir / "reference_scores" / panel
@@ -112,6 +118,7 @@ def collect_matched_rows(
                     "formula_status": row.get("formula_status"),
                     "formula_flags": row.get("formula_flags"),
                     "formula_unsupported_terms": row.get("formula_unsupported_terms"),
+                    "formula_terms_modelled": row.get("formula_terms_modelled"),
                     "local_path": str(path),
                 })
         if log is not None and (done % progress_every == 0 or done == len(wanted)):
@@ -205,11 +212,16 @@ Each row of `data/{{panel}}_quality.parquet` names:
 - `just_prs_version`, `just_prs_commit`, `scores_version` (`REFERENCE_SCORES_VERSION`).
 - `matched_rows_version` and `matched_rows_sha256`: the manifest, byte for byte as published here.
 - `formula_status`: `exact` when the curve is the scoring file's own formula, `approximated`
-  when the file defines another one (recessive, dominant, interaction, haplotype or diplotype
-  rows, `formula_flags` naming which, or ratio-scale weights) and the curve is the additive sum
-  of its weights, with `formula_unsupported_terms` the rows not computed as the file defines
-  them. Null where the scoring file was not at hand. A curve marked `approximated` is not the
-  original score's distribution.
+  when the file defines another one (interaction, haplotype or diplotype rows, a row marked
+  both dominant and recessive, `formula_flags` naming which, or ratio-scale weights) and the
+  curve is the additive sum of its weights, with `formula_unsupported_terms` the rows not
+  computed as the file defines them. Null where the scoring file was not at hand. A curve
+  marked `approximated` is not the original score's distribution. Dominant and recessive rows
+  are computed as PLINK2 `--score` computes them, `min(dose, 1)` and `max(dose - 1, 0)` on the
+  row's assembled dose (diploid sites only; off them such a row adds nothing), and counted in
+  `formula_terms_modelled`; the manifest's `scoring_row` joins each to the file's `is_dominant`
+  / `is_recessive` column. A curve with such rows and a null `formula_terms_modelled` was
+  summed additively and is marked `approximated`.
 
 To check that a scoring file you hold is the one a curve was computed from:
 

@@ -132,6 +132,16 @@ def enrich_prs_result(
     )
     if strict_partial or strict_unsupported:
         percentile_allowed = False
+    # A score whose dominant / recessive rows the engines model (#23) is not the
+    # score a reference curve scored before #23 summed additively.
+    curve_sums_modelled_rows = bool(result.formula_terms_modelled) and not catalog.reference_curve_models_formula(
+        result.pgs_id
+    )
+    curve_mismatch_caveat = (
+        f"This score's {result.formula_terms_modelled} dominant/recessive rows are computed as the scoring "
+        "file defines them, but the published reference curve summed them additively, so the reference "
+        "percentile is of a slightly different score."
+    )
 
     # --- Percentile resolution: result's own (theoretical) → catalog reference panel ---
     pct_value = result.percentile
@@ -178,6 +188,14 @@ def enrich_prs_result(
                 "of this score's effect-weight mass, and a partial sum has no population "
                 "percentile."
             )
+    elif pct_value is None and curve_sums_modelled_rows and result.scoring_contract == ScoringContract.STRICT:
+        # Strict places a score only on a distribution of that score (#23).
+        pct_value = None
+        pct_method = "strict_unsupported_formula"
+        z_val = ref_mean = ref_std = None
+        pct_reliable = False
+        pct_caveat = curve_mismatch_caveat
+        percentile_allowed = False
     elif pct_value is None:
         pr = catalog.percentile_full(
             result.score,
@@ -196,6 +214,8 @@ def enrich_prs_result(
         ref_panel = pr.panel
         pct_reliable = pr.reliable
         pct_caveat = pr.caveat
+        if curve_sums_modelled_rows and pct_value is not None:
+            pct_caveat = f"{pct_caveat} {curve_mismatch_caveat}".strip()
 
     # The theoretical percentile carried on the result (has_allele_frequencies)
     # bypasses percentile_full, so apply the same C_wt reliability flag here so

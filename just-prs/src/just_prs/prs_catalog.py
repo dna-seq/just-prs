@@ -2245,6 +2245,23 @@ class PRSCatalog:
         )
         return res.percentile, res.method
 
+    def reference_curve_models_formula(self, pgs_id: str, panel: str = "1000g") -> bool:
+        """Whether the reference curve of a PGS ID was scored with dominant / recessive rows modelled (#23).
+
+        True only when the panel's quality row carries a non-null ``formula_terms_modelled``;
+        a curve scored before #23 (no such column or value) summed those rows additively.
+        """
+        quality_path = self.percentiles_dir / f"{panel}_quality.parquet"
+        if not quality_path.exists():
+            return False
+        try:
+            if "formula_terms_modelled" not in pl.read_parquet_schema(quality_path):
+                return False
+            q = pl.scan_parquet(quality_path).filter(pl.col("pgs_id") == pgs_id).select("formula_terms_modelled").collect()
+        except (OSError, pl.exceptions.PolarsError):
+            return False
+        return q.height > 0 and q["formula_terms_modelled"][0] is not None
+
     def _reference_match_rate(self, pgs_id: str, panel: str = "1000g") -> float | None:
         """Look up the reference panel's match rate for a PGS ID from quality data."""
         quality_path = self._cache_dir / "percentiles" / f"{panel}_quality.parquet"

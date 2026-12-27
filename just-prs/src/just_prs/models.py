@@ -484,6 +484,13 @@ class PRSResult(BaseModel):
             "ignored per-dosage weights). 0 for an exact formula"
         ),
     )
+    formula_terms_modelled: int | None = Field(
+        default=None,
+        description=(
+            "Rows computed as dominant (min(dose, 1)) or recessive (max(dose - 1, 0)), "
+            "as PLINK2 --score computes them, rather than summed additively (#23)."
+        ),
+    )
     theoretical_mean: float | None = Field(
         default=None,
         description=(

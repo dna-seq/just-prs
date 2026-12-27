@@ -177,9 +177,16 @@ anchor base with any SNV at the same position.
   scorer decides the same rows from the panel it scans (`REFERENCE_SCORES_VERSION`
   4). An effect allele that is neither REF nor any ALT of an SNV record, and is
   not a flipped row, still scores 0.
-- Scores the additive sum only approximates (dominant/recessive/interaction/
-  diplotype/haplotype rows, ratio-scale weights, ignored per-dosage weights) are
-  still summed additively, and listed in `PRSResult.model_flags`.
+- A dominant row scores `min(dose, 1)` and a recessive row `max(dose - 1, 0)`,
+  as PLINK2 `--score` computes them (#23): a recessive row of weight 0.5 gives
+  0 / 0 / 0.5 for 0/0, 0/1, 1/1. Diploid sites only: on a man's non-PAR X, Y or
+  MT such a row has no formula, so a call there is a ploidy-conflict no-call and
+  an absent row is unscorable. A restored hom-ref row takes the formula of two
+  copies; a frequency-filled row its expected dose, 1 - (1 - f)^2 or f^2.
+- Scores the additive sum only approximates (interaction/diplotype/haplotype rows,
+  a row marked both dominant and recessive, ratio-scale weights, ignored
+  per-dosage weights) are still summed additively, listed in
+  `PRSResult.model_flags` and labelled `formula_status` `approximated`.
 
 ## Reference restoration scope
 

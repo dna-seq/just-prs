@@ -181,6 +181,9 @@ class ScoringOutcome(BaseModel):
     scores_version: int | None = None
     matched_rows_version: int | None = None
     matched_rows_sha256: str | None = None
+    # Rows the curve models as dominant / recessive (#23); null for a curve scored
+    # before #23, which summed them additively.
+    formula_terms_modelled: int | None = None
     # The scoring file's formula (#23): whether the curve is the file's own score
     # or an additive approximation of it. Read from the scoring file, not the panel.
     formula_status: str | None = None
@@ -209,6 +212,7 @@ QUALITY_DF_SCHEMA: dict[str, pl.DataType] = {
     "scores_version": pl.Int32,
     "matched_rows_version": pl.Int32,
     "matched_rows_sha256": pl.Utf8,
+    "formula_terms_modelled": pl.Int32,
     # Formula family (#23): 'exact' or 'approximated', the flags (comma-joined) and
     # the rows the additive sum does not compute as the file defines them.
     "formula_status": pl.Utf8,
@@ -224,11 +228,14 @@ FORMULA_QUALITY_COLUMNS = ("formula_status", "formula_flags", "formula_unsupport
 def with_formula_columns(quality_df: pl.DataFrame, cache_dir: Path, genome_build: str) -> pl.DataFrame:
     """Fill each row's formula family from its cached scoring parquet (#23).
 
-    A curve is the additive sum the reference scorer computes, so a score whose
-    file defines another formula (recessive, dominant, interaction, haplotype,
-    diplotype rows, ratio-scale weights, ignored per-dosage weights) gets
-    ``formula_status`` 'approximated'. A row whose scoring parquet is not cached or
-    not readable keeps nulls: unknown, never assumed exact.
+    The reference scorer models dominant and recessive rows as PLINK2 ``--score``
+    does and sums everything else additively, so a score whose file defines another
+    formula (interaction, haplotype, diplotype rows, a row marked both dominant and
+    recessive, ratio-scale weights, ignored per-dosage weights) gets
+    ``formula_status`` 'approximated'. So does a curve with dominant or recessive
+    rows whose ``formula_terms_modelled`` is null: it was scored before they were
+    modelled, and those rows count as unsupported. A row whose scoring parquet is
+    not cached or not readable keeps nulls: unknown, never assumed exact.
     """
     from just_prs.prs import scoring_formula
     from just_prs.scoring import parquet_cache_is_readable, read_scoring_header, scoring_parquet_path
@@ -238,7 +245,12 @@ def with_formula_columns(quality_df: pl.DataFrame, cache_dir: Path, genome_build
     status: list[str | None] = []
     flags: list[str | None] = []
     unsupported: list[int | None] = []
-    for pgs_id in quality_df["pgs_id"].to_list():
+    modelled_in_curve = (
+        quality_df["formula_terms_modelled"].to_list()
+        if "formula_terms_modelled" in quality_df.columns
+        else [None] * quality_df.height
+    )
+    for pgs_id, curve_modelled in zip(quality_df["pgs_id"].to_list(), modelled_in_curve, strict=True):
         path = scoring_parquet_path(pgs_id, cache_dir / "scores", genome_build)
         if not parquet_cache_is_readable(path):
             status.append(None)
@@ -246,9 +258,14 @@ def with_formula_columns(quality_df: pl.DataFrame, cache_dir: Path, genome_build
             unsupported.append(None)
             continue
         formula = scoring_formula(pl.scan_parquet(path), read_scoring_header(path))
-        status.append(formula.status.value)
+        if formula.modelled_terms and curve_modelled is None:
+            # Scored before #23: its dominant / recessive rows were summed additively.
+            status.append("approximated")
+            unsupported.append(formula.unsupported_terms + formula.modelled_terms)
+        else:
+            status.append(formula.status.value)
+            unsupported.append(formula.unsupported_terms)
         flags.append(",".join(formula.flags))
-        unsupported.append(formula.unsupported_terms)
     return quality_df.with_columns(
         pl.Series("formula_status", status, dtype=pl.Utf8),
         pl.Series("formula_flags", flags, dtype=pl.Utf8),
@@ -259,7 +276,7 @@ def with_formula_columns(quality_df: pl.DataFrame, cache_dir: Path, genome_build
 _OUTCOME_PROVENANCE_FIELDS = (
     "scoring_file_sha256", "scoring_source_sha256", "scoring_source_url",
     "just_prs_version", "just_prs_commit", "scores_version",
-    "matched_rows_version", "matched_rows_sha256",
+    "matched_rows_version", "matched_rows_sha256", "formula_terms_modelled",
 )
 
 DISTRIBUTION_ISSUE_SCHEMA: dict[str, pl.DataType] = {
@@ -1429,6 +1446,62 @@ def _one_copy_deltas(
     )
 
 
+def _formula_row_scores(
+    greader: Any,
+    matched_formula: pl.DataFrame,
+    n_samples: int,
+) -> "np.ndarray[Any, np.dtype[np.float64]]":
+    """Per-sample sum of the dominant and recessive rows, as PLINK2 ``--score`` models them (#23).
+
+    ``matched_formula`` holds every panel record of the rows whose ``_formula`` is
+    dominant or recessive, as ``_count_rows_once`` left them: the row's own record
+    (``counts_row``) and, for a REF effect allele at a split site, the site's other
+    ALT records (weight negated). The row's dose is assembled first, exactly as the
+    additive sum counts it: ``g`` or ``2 - g`` from its own record minus every other
+    ALT copy. Only then is the formula applied, ``min(d, 1)`` dominant and
+    ``max(d - 1, 0)`` recessive, times the row's weight. A row with a missing call
+    in any of its records adds 0, as a missing call does in the additive sum. A row
+    off the diploid genome (non-PAR X, Y, MT) has no such formula and adds 0 in
+    every coding (PLINK2 refuses them there).
+    """
+    import numpy as np
+
+    from just_prs.prs import FORMULA_DOMINANT
+
+    total = np.zeros(n_samples, dtype=np.float64)
+    if matched_formula.height == 0:
+        return total
+    diploid = _panel_region_codes(matched_formula["chrom"]) == _REGION_DIPLOID
+    rows = matched_formula.filter(pl.Series(diploid))
+    if rows.height == 0:
+        return total
+    record_idx = rows["variant_idx"].cast(pl.UInt32).to_numpy()
+    unique_idx = np.unique(record_idx)
+    buf = np.empty((len(unique_idx), n_samples), dtype=np.int8)
+    greader.read_list(unique_idx, buf)
+    geno = buf[np.searchsorted(unique_idx, record_idx)]
+    missing = geno == -9
+    called = geno.astype(np.float64)
+    own = rows["counts_row"].to_numpy()[:, np.newaxis]
+    is_alt = rows["effect_is_alt"].to_numpy()[:, np.newaxis]
+    record_dose = np.where(own, np.where(is_alt, called, 2.0 - called), -called)
+
+    row_ids, inverse = np.unique(rows["_srow"].to_numpy(), return_inverse=True)
+    dose = np.zeros((len(row_ids), n_samples), dtype=np.float64)
+    np.add.at(dose, inverse, record_dose)
+    row_missing = np.zeros((len(row_ids), n_samples), dtype=bool)
+    np.logical_or.at(row_missing, inverse, missing)
+
+    own_rows = rows.filter("counts_row").sort("_srow")
+    assert own_rows["_srow"].to_numpy().tolist() == row_ids.tolist()
+    weight = own_rows["effect_weight"].to_numpy().astype(np.float64)[:, np.newaxis]
+    dominant = (own_rows["_formula"].to_numpy() == FORMULA_DOMINANT)[:, np.newaxis]
+    formula_dose = np.where(dominant, np.minimum(dose, 1.0), np.maximum(dose - 1.0, 0.0))
+    formula_dose[row_missing] = 0.0
+    total += (formula_dose * weight).sum(axis=0, dtype=np.float64)
+    return total
+
+
 class _ResolvedRefPanel:
     """Pre-resolved reference panel paths and shared data.
 
@@ -2082,7 +2155,7 @@ def compute_reference_prs_polars(
             variants_strand_flipped=variants_strand_flipped,
         )
 
-        from just_prs.prs import DOSAGE_WEIGHT_COLUMNS, is_dosage_weight_format
+        from just_prs.prs import DOSAGE_WEIGHT_COLUMNS, FORMULA_ADDITIVE, is_dosage_weight_format
 
         t0 = time.monotonic()
         variant_indices = matched["variant_idx"].cast(pl.UInt32).to_numpy()
@@ -2103,6 +2176,23 @@ def compute_reference_prs_polars(
         just_prs_version, just_prs_commit = generator_identity()
 
         dosage_weight = is_dosage_weight_format(matched.columns)
+        # Dominant / recessive rows (#23) are scored per row once their records are
+        # assembled (``_formula_row_scores``); the rest stay in the additive loop.
+        formula_terms_modelled = 0
+        matched_formula = matched.clear()
+        if match_mode == "position" and not dosage_weight:
+            formula_rows = (
+                scoring_norm.filter(pl.col("_formula") != FORMULA_ADDITIVE).select("_srow", "_formula").collect()
+            )
+            formula_terms_modelled = formula_rows.height
+            if formula_rows.height:
+                matched = matched.join(formula_rows, on="_srow", how="left").with_columns(
+                    pl.col("_formula").fill_null(FORMULA_ADDITIVE)
+                )
+                matched_formula = matched.filter(pl.col("_formula") != FORMULA_ADDITIVE)
+                matched = matched.filter(pl.col("_formula") == FORMULA_ADDITIVE)
+                n_records = matched.height
+                variant_indices = matched["variant_idx"].cast(pl.UInt32).to_numpy()
         if dosage_weight:
             w0 = matched["dosage_0_weight"].to_numpy().astype(np.float32)
             w1 = matched["dosage_1_weight"].to_numpy().astype(np.float32)
@@ -2152,6 +2242,9 @@ def compute_reference_prs_polars(
             allele_idx_offsets=allele_offsets,
         ) as greader:
             actual_samples = greader.get_raw_sample_ct()
+            prs_sum += _formula_row_scores(greader, matched_formula, actual_samples)
+            del matched_formula
+            chunk_size = 0
             start = 0
             while start < n_records:
                 _check_memory_pressure(pgs_id)
@@ -2284,6 +2377,7 @@ def compute_reference_prs_polars(
                 pl.lit(just_prs_commit, dtype=pl.Utf8).alias("just_prs_commit"),
                 pl.lit(MATCHED_ROWS_VERSION if matched_rows_sha256 else None, dtype=pl.Int32).alias("matched_rows_version"),
                 pl.lit(matched_rows_sha256, dtype=pl.Utf8).alias("matched_rows_sha256"),
+                pl.lit(formula_terms_modelled, dtype=pl.Int32).alias("formula_terms_modelled"),
             )
         )
         del prs_scores, scores_copies, scores_compensated
@@ -2377,20 +2471,39 @@ def aggregate_sex_aware_distributions(scores: pl.DataFrame | pl.LazyFrame) -> pl
 REFERENCE_SCORES_VERSION = 4
 
 
-def _cached_scores_current(parquet_path: Path) -> bool:
+def _scoring_models_formula(scoring_parquet: Path | None) -> bool:
+    """Whether a cached scoring parquet has rows the engines model as dominant or recessive (#23)."""
+    from just_prs.prs import FORMULA_ADDITIVE, _formula_expr
+
+    if scoring_parquet is None or not scoring_parquet.exists():
+        return False
+    try:
+        names = list(pl.read_parquet_schema(scoring_parquet))
+        if not {"is_dominant", "is_recessive"} & set(names):
+            return False
+        return bool(pl.scan_parquet(scoring_parquet).select((_formula_expr(names) != FORMULA_ADDITIVE).any()).collect().item())
+    except (OSError, pl.exceptions.PolarsError):
+        return False
+
+
+def _cached_scores_current(parquet_path: Path, scoring_parquet: Path | None = None) -> bool:
     """Whether a cached per-PGS score parquet was written by the current scoring code.
 
     A file without ``scores_version`` predates version 2; one without the sex-aware
     columns predates version 1; one without ``matched_rows_version``, or whose
-    ``matched_rows.parquet`` beside it is missing or unreadable, predates #17. An
-    unreadable score file answers True here so the aggregator's corrupt-file path
-    handles it.
+    ``matched_rows.parquet`` beside it is missing or unreadable, predates #17. A score
+    whose scoring file has dominant or recessive rows (``scoring_parquet``) and whose
+    cached file lacks ``formula_terms_modelled`` was summed additively before #23 and is
+    stale; no other score is, so the version stays. An unreadable score file answers
+    True here so the aggregator's corrupt-file path handles it.
     """
     from just_prs.scoring import parquet_cache_is_readable
 
     try:
         schema = pl.read_parquet_schema(parquet_path)
         if "scores_version" not in schema or "matched_rows_version" not in schema:
+            return False
+        if "formula_terms_modelled" not in schema and _scoring_models_formula(scoring_parquet):
             return False
         first = pl.read_parquet(parquet_path, columns=["scores_version", "matched_rows_version"], n_rows=1)
     except Exception:
@@ -3196,7 +3309,7 @@ def compute_reference_prs_batch(
                         output_mtime=result_parquet.stat().st_mtime,
                     )
 
-                if not stale and not _cached_scores_current(result_parquet):
+                if not stale and not _cached_scores_current(result_parquet, input_parquet):
                     stale = True
                     log_message(
                         message_type="reference:batch_cache_stale",

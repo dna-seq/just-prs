@@ -14,6 +14,21 @@ SCORING_FINGERPRINT_VERSION = 1
 SCORING_FILE_FINGERPRINT_VERSION = 1
 UNIVERSE_FINGERPRINT_VERSION = 1
 STRAND_FLIPS_FINGERPRINT_VERSION = 1
+FORMULA_FINGERPRINT_VERSION = 1
+
+
+def _models_formula(path: Path) -> bool:
+    """Whether the scoring parquet has rows the engines model as dominant or recessive (#23)."""
+    from just_prs.prs import FORMULA_ADDITIVE, _formula_expr
+
+    try:
+        names = list(pl.read_parquet_schema(path))
+        if not {"is_dominant", "is_recessive"} & set(names):
+            return False
+        return bool(pl.scan_parquet(path).select((_formula_expr(names) != FORMULA_ADDITIVE).any()).collect().item())
+    except (OSError, pl.exceptions.PolarsError):
+        # An unreadable file is fingerprinted by its bytes alone; it scores nothing.
+        return False
 
 
 def scoring_file_fingerprint(path: Path, strand_flip_rows: pl.DataFrame | None = None) -> str:
@@ -37,6 +52,10 @@ def scoring_file_fingerprint(path: Path, strand_flip_rows: pl.DataFrame | None =
             if not chunk:
                 break
             digest.update(chunk)
+    if _models_formula(path):
+        # Dominant / recessive rows are modelled since #23: a result summed additively
+        # before it is stale. Every other score keeps its digest byte for byte.
+        digest.update(f"formula_v{FORMULA_FINGERPRINT_VERSION}\n".encode())
     if strand_flip_rows is not None and strand_flip_rows.height > 0:
         digest.update(f"strand_flips_v{STRAND_FLIPS_FINGERPRINT_VERSION}\n".encode())
         columns = [c for c in STRAND_FLIP_COLUMNS if c != "pgs_id"]

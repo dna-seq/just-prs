@@ -1685,12 +1685,26 @@ def _save_result_cache(cache: dict, cache_dir: Path | None = None) -> None:
     p.write_text(json.dumps(cache, indent=2))
 
 
+def _formula_cache_token(pgs_id: str, build: str, cache_dir: Path | None) -> str:
+    """``+formula1`` for a score with rows modelled as dominant / recessive (#23), else empty.
+
+    A result cached before #23 summed those rows additively; the token makes it a miss.
+    Every other score keeps its historical key. Read from the cached scoring parquet.
+    """
+    from just_prs.sample_scores.fingerprints import _models_formula
+    from just_prs.scoring import scoring_parquet_path
+
+    path = scoring_parquet_path(pgs_id, (cache_dir or resolve_cache_dir()) / "scores", build)
+    return "+formula1" if path.exists() and _models_formula(path) else ""
+
+
 def _get_cached_result(
     vcf_path: Path, pgs_id: str, build: str, ancestry: str,
     cache_dir: Path | None = None,
     restoration: str = "off",
 ) -> dict | None:
     cache = _load_result_cache(cache_dir)
+    restoration = restoration + _formula_cache_token(pgs_id, build, cache_dir)
     key = _result_cache_key(vcf_path, pgs_id, build, ancestry, restoration)
     hit = cache.get(key)
     if hit is not None:
@@ -1713,6 +1727,7 @@ def _put_cached_result(
     restoration: str = "off",
 ) -> None:
     cache = _load_result_cache(cache_dir)
+    restoration = restoration + _formula_cache_token(pgs_id, build, cache_dir)
     key = _result_cache_key(vcf_path, pgs_id, build, ancestry, restoration)
     cache[key] = result
     _save_result_cache(cache, cache_dir)

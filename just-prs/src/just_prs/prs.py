@@ -446,7 +446,48 @@ class FormulaStatus(enum.StrEnum):
 
 
 #: Flags whose formula no engine implements: a score carrying one is approximated.
-APPROXIMATED_FLAGS: frozenset[ScoringModelFlag] = frozenset(ScoringModelFlag)
+#: Dominant and recessive rows are modelled as PLINK2 ``--score`` models them
+#: (#23 part 2), so they are not in the set; a row marked both is.
+APPROXIMATED_FLAGS: frozenset[ScoringModelFlag] = frozenset(ScoringModelFlag) - {
+    ScoringModelFlag.DOMINANT,
+    ScoringModelFlag.RECESSIVE,
+}
+
+#: ``_formula`` codes per scoring row (``_normalize_scoring_columns``).
+FORMULA_ADDITIVE = 0
+#: ``min(dose, 1)``: one or two copies of the effect allele count as one.
+FORMULA_DOMINANT = 1
+#: ``max(dose - 1, 0)``: only two copies count, as one.
+FORMULA_RECESSIVE = 2
+
+
+def _flag_true(column: str) -> pl.Expr:
+    return pl.col(column).cast(pl.Utf8).str.to_lowercase().is_in(["true", "1"]).fill_null(False)
+
+
+def _formula_expr(columns: list[str]) -> pl.Expr:
+    """``_formula`` of each row: dominant or recessive when exactly one of the two is marked.
+
+    PLINK2 ``--score`` models a dominant row as ``min(dose, 1)`` and a recessive one
+    as ``max(dose - 1, 0)`` on diploid genotypes. A row marked both is undefined and
+    stays additive (``scoring_formula`` counts it as unsupported), as does a row also
+    marked interaction, haplotype or diplotype (PGS004700's recessive HLA haplotypes:
+    the dose of a haplotype is not a SNV dose); a per-dosage-weight file has no single
+    dose to transform.
+    """
+    if is_dosage_weight_format(columns) or not ({"is_dominant", "is_recessive"} & set(columns)):
+        return pl.lit(FORMULA_ADDITIVE, dtype=pl.Int8).alias("_formula")
+    dominant = _flag_true("is_dominant") if "is_dominant" in columns else pl.lit(False)
+    recessive = _flag_true("is_recessive") if "is_recessive" in columns else pl.lit(False)
+    other_model = [_flag_true(c) for c in ("is_interaction", "is_haplotype", "is_diplotype") if c in columns]
+    plain = pl.any_horizontal(other_model).not_() if other_model else pl.lit(True)
+    return (
+        pl.when(plain & dominant & recessive.not_()).then(pl.lit(FORMULA_DOMINANT))
+        .when(plain & recessive & dominant.not_()).then(pl.lit(FORMULA_RECESSIVE))
+        .otherwise(pl.lit(FORMULA_ADDITIVE))
+        .cast(pl.Int8)
+        .alias("_formula")
+    )
 
 
 class ScoringFormula(BaseModel):
@@ -458,6 +499,8 @@ class ScoringFormula(BaseModel):
     #: ``is_*`` column, or every row when the flag is the whole file's (ratio
     #: weights, ignored per-dosage weights).
     unsupported_terms: int = 0
+    #: Rows the engines model as dominant or recessive (PLINK2 ``--score``), not additively.
+    modelled_terms: int = 0
 
 
 def scoring_formula(
@@ -466,19 +509,35 @@ def scoring_formula(
 ) -> ScoringFormula:
     """The formula family of a scoring file: its flags, status and unsupported row count."""
     flags = scoring_model_flags(scoring_lf, header)
+    names = scoring_lf.collect_schema().names()
+    flag_names = [str(f) for f in flags]
     unsupported = [f for f in flags if f in APPROXIMATED_FLAGS]
-    if not unsupported:
-        return ScoringFormula(flags=[str(f) for f in flags])
+    modelled_expr = _formula_expr(names) != FORMULA_ADDITIVE
     file_wide = {ScoringModelFlag.RATIO_WEIGHTS, ScoringModelFlag.DOSAGE_WEIGHTS_IGNORED}
     if any(f in file_wide for f in unsupported):
-        count = int(scoring_lf.select(pl.len()).collect().item())
-    else:
-        columns = [c for c, f in _FLAG_COLUMNS.items() if f in unsupported]
-        marked = pl.any_horizontal(
-            pl.col(c).cast(pl.Utf8).str.to_lowercase().is_in(["true", "1"]).fill_null(False) for c in columns
+        counts = scoring_lf.select(pl.len().alias("n"), modelled_expr.cast(pl.Int64).sum().alias("m")).collect()
+        count, modelled = int(counts["n"][0]), int(counts["m"][0] or 0)
+        return ScoringFormula(
+            flags=flag_names, status=FormulaStatus.APPROXIMATED, unsupported_terms=count, modelled_terms=modelled,
         )
-        count = int(scoring_lf.select(marked.cast(pl.Int64).sum()).collect().item() or 0)
-    return ScoringFormula(flags=[str(f) for f in flags], status=FormulaStatus.APPROXIMATED, unsupported_terms=count)
+    marked: list[pl.Expr] = [_flag_true(c) for c, f in _FLAG_COLUMNS.items() if f in unsupported]
+    if "is_dominant" in names and "is_recessive" in names and not is_dosage_weight_format(names):
+        # Marked both: no defined formula, scored additively.
+        marked.append(_flag_true("is_dominant") & _flag_true("is_recessive"))
+    elif is_dosage_weight_format(names):
+        # Per-dosage weights carry their own genotype model; a dominant or recessive
+        # mark on top of them is not applied.
+        marked.extend(_flag_true(c) for c in ("is_dominant", "is_recessive") if c in names)
+    unsupported_expr = pl.any_horizontal(marked) if marked else pl.lit(False)
+    counts = scoring_lf.select(
+        unsupported_expr.cast(pl.Int64).sum().alias("u"), modelled_expr.cast(pl.Int64).sum().alias("m"),
+    ).collect()
+    count, modelled = int(counts["u"][0] or 0), int(counts["m"][0] or 0)
+    if count == 0:
+        return ScoringFormula(flags=flag_names, modelled_terms=modelled)
+    return ScoringFormula(
+        flags=flag_names, status=FormulaStatus.APPROXIMATED, unsupported_terms=count, modelled_terms=modelled,
+    )
 
 
 def _scoring_formula(
@@ -567,6 +626,7 @@ def _normalize_scoring_columns(scoring_lf: pl.LazyFrame) -> pl.LazyFrame:
         rename_exprs.append(
             pl.col("allelefrequency_effect").cast(pl.Float64, strict=False)
         )
+    rename_exprs.append(_formula_expr(columns))
 
     return scoring_lf.select(rename_exprs).with_row_index("_srow")
 
@@ -686,6 +746,45 @@ def _karyotype_result_fields(
     }
 
 
+def _formula_one_copy_expr() -> pl.Expr:
+    """A dominant or recessive row outside the diploid genome: never scored (#23)."""
+    return (pl.col("_formula") != FORMULA_ADDITIVE) & (pl.col("_ploidy") != 2)
+
+
+def _reference_usable_expr() -> pl.Expr:
+    """An absent row's known REF, usable for a hom-ref dose (not on a one-copy formula row)."""
+    return (
+        pl.col("reference_allele").is_not_null()
+        & (pl.col("reference_allele").str.len_chars() > 0)
+        & _formula_one_copy_expr().not_()
+    )
+
+
+def _formula_dose_expr(has_frequency: bool) -> pl.Expr:
+    """``resolved_dosage`` under the row's formula: PLINK2 ``--score``'s dominant / recessive.
+
+    Diploid rows only (a one-copy formula row is null). A frequency-filled row takes
+    the formula's expected dose under Hardy–Weinberg: ``1 - (1 - f)^2`` dominant,
+    ``f^2`` recessive. ``min``/``max`` keep a null dose null.
+    """
+    dose = pl.col("resolved_dosage").cast(pl.Float64)
+    formula = pl.col("_formula")
+    chain = pl.when(formula == FORMULA_ADDITIVE).then(dose).when(pl.col("_ploidy") != 2).then(
+        pl.lit(None, dtype=pl.Float64)
+    )
+    if has_frequency:
+        freq = pl.col("allelefrequency_effect")
+        chain = (
+            chain.when(pl.col("is_maf_filled") & (formula == FORMULA_DOMINANT)).then(1.0 - (1.0 - freq).pow(2))
+            .when(pl.col("is_maf_filled")).then(freq.pow(2))
+        )
+    return (
+        chain.when(formula == FORMULA_DOMINANT).then(dose.clip(upper_bound=1.0))
+        .otherwise((dose - 1.0).clip(lower_bound=0.0))
+        .alias("resolved_dosage")
+    )
+
+
 def _gt_no_call_expr(gt_col: str = "GT") -> pl.Expr:
     """Return an expression identifying missing/no-call genotypes (haploid calls are called)."""
     return gt_no_call_expr(gt_col)
@@ -761,10 +860,16 @@ def _match_genotypes_polars(
     # any call where there is no copy is a ploidy conflict, scored as a no-call.
     first, second = gt_allele_indices("_gt_raw")
     diploid_written = second.is_not_null()
+    # A dominant or recessive row has no formula for one copy (PLINK2 refuses them
+    # off the diploid genome): its call there is a no-call too (#23).
     conflict = (
         pl.col("_allele_ok")
         & first.is_not_null()
-        & ((pl.col("_ploidy") == 0) | ((pl.col("_ploidy") == 1) & diploid_written & (first != second)))
+        & (
+            (pl.col("_ploidy") == 0)
+            | ((pl.col("_ploidy") == 1) & diploid_written & (first != second))
+            | (pl.col("_formula") != FORMULA_ADDITIVE)
+        )
     ).fill_null(False)
     diploid_region = pl.col("_ploidy") == 2
     picked = pl.concat([
@@ -955,7 +1060,9 @@ class _MatchedTermSums:
     frequency-filled locus (``maf_fill``). Its expected dose is
     ``_dose_scale * _ploidy * f`` and its variance ``_dose_scale^2 * _ploidy * f * (1 - f)``
     (Hardy–Weinberg, independent loci), so a man's non-PAR X, Y and MT terms count the
-    copies the score counts. A frequency-filled row adds its expected dose and no
+    copies the score counts. A dominant or recessive term (#23, diploid only) is a
+    Bernoulli dose with P = 1 - (1 - f)^2 or f^2: mean ``w * P``, variance
+    ``w^2 * P * (1 - P)``. A frequency-filled row adds its expected dose and no
     variance: its dose is that constant in every person. ``shared_sites`` counts
     genotyped matched rows per site that the scoring file lists more than once: two
     counted alleles at one site have dependent dosages.
@@ -1032,10 +1139,23 @@ def _polars_matched_term_exprs() -> list[pl.Expr]:
     scale = pl.col("_dose_scale").cast(pl.Float64)
     copies = pl.col("_ploidy").cast(pl.Float64)
     matched, usable, genotyped = _polars_matched_term_predicates()
-    return [
-        pl.when(matched & usable).then(weight * scale * copies * freq).otherwise(0.0).sum().alias("mt_mean"),
-        pl.when(matched & usable & genotyped)
+    # A dominant or recessive term is a Bernoulli dose (diploid, Hardy–Weinberg):
+    # P(at least one copy) = 1 - (1 - f)^2, P(two copies) = f^2 (#23).
+    formula = pl.col("_formula")
+    bernoulli = (
+        pl.when(formula == FORMULA_DOMINANT).then(1.0 - (1.0 - freq).pow(2)).otherwise(freq.pow(2))
+    )
+    additive = formula == FORMULA_ADDITIVE
+    term_mean = pl.when(additive).then(weight * scale * copies * freq).otherwise(weight * bernoulli)
+    term_variance = (
+        pl.when(additive)
         .then(weight.pow(2) * scale.pow(2) * copies * freq * (1.0 - freq))
+        .otherwise(weight.pow(2) * bernoulli * (1.0 - bernoulli))
+    )
+    return [
+        pl.when(matched & usable).then(term_mean).otherwise(0.0).sum().alias("mt_mean"),
+        pl.when(matched & usable & genotyped)
+        .then(term_variance)
         .otherwise(0.0)
         .sum()
         .alias("mt_variance"),
@@ -1413,7 +1533,7 @@ def compute_prs(
         if resolved_mode == GenotypeInputMode.VARIANT_ONLY and strict:
             # Strict: an absent row is hom-ref only inside the callable set, with a
             # known REF and no incompatible record at its position; else missing.
-            ref_known = pl.col("reference_allele").is_not_null() & (pl.col("reference_allele").str.len_chars() > 0)
+            ref_known = _reference_usable_expr()
             callable_reference = (
                 pl.col("is_present").not_()
                 & pl.col("is_allele_mismatch").not_()
@@ -1435,8 +1555,9 @@ def compute_prs(
                 callable_reference.alias("is_callable_reference"),
             )
         elif resolved_mode == GenotypeInputMode.VARIANT_ONLY:
-            ref_known = pl.col("reference_allele").is_not_null() & (pl.col("reference_allele").str.len_chars() > 0)
+            ref_known = _reference_usable_expr()
             absent = pl.col("is_present").not_()
+            maf_eligible = _formula_one_copy_expr().not_()
 
             dosage_chain = (
                 pl.when(pl.col("is_present") & pl.col("is_no_call").not_())
@@ -1447,7 +1568,7 @@ def compute_prs(
                 .then(pl.lit(0))
             )
             if do_maf_fill:
-                maf_available = pl.col("allelefrequency_effect").is_not_null() & (pl.col("allelefrequency_effect") > 0.0) & (pl.col("allelefrequency_effect") < 1.0)
+                maf_available = maf_eligible & pl.col("allelefrequency_effect").is_not_null() & (pl.col("allelefrequency_effect") > 0.0) & (pl.col("allelefrequency_effect") < 1.0)
                 dosage_chain = dosage_chain.when(absent & ref_known.not_() & maf_available).then(
                     (pl.col("_ploidy") * pl.col("allelefrequency_effect")).cast(pl.Float64)
                 )
@@ -1457,7 +1578,7 @@ def compute_prs(
 
             if do_maf_fill:
                 joined = joined.with_columns(
-                    (absent & ref_known.not_() & pl.col("allelefrequency_effect").is_not_null() & (pl.col("allelefrequency_effect") > 0.0) & (pl.col("allelefrequency_effect") < 1.0) & pl.col("resolved_dosage").is_not_null())
+                    (absent & ref_known.not_() & maf_eligible & pl.col("allelefrequency_effect").is_not_null() & (pl.col("allelefrequency_effect") > 0.0) & (pl.col("allelefrequency_effect") < 1.0) & pl.col("resolved_dosage").is_not_null())
                     .alias("is_maf_filled")
                 )
             else:
@@ -1470,6 +1591,9 @@ def compute_prs(
                 .alias("resolved_dosage"),
                 pl.lit(False).alias("is_maf_filled"),
             )
+
+        # Dominant / recessive rows (#23): the dose under the row's formula.
+        joined = joined.with_columns(_formula_dose_expr(has_maf_col))
 
         if dosage_weight:
             joined = joined.with_columns(
@@ -1488,7 +1612,7 @@ def compute_prs(
             )
 
         absent_expr = pl.col("is_present").not_() & pl.lit(resolved_mode == GenotypeInputMode.VARIANT_ONLY)
-        ref_known_expr = pl.col("reference_allele").is_not_null() & (pl.col("reference_allele").str.len_chars() > 0)
+        ref_known_expr = _reference_usable_expr()
         if strict:
             if "is_callable_reference" not in joined.collect_schema().names():
                 joined = joined.with_columns(pl.lit(False).alias("is_callable_reference"))
@@ -1630,6 +1754,7 @@ def compute_prs(
             model_flags=model_flags,
             formula_status=formula.status.value,
             formula_unsupported_terms=formula.unsupported_terms,
+            formula_terms_modelled=formula.modelled_terms,
             **_karyotype_result_fields(karyotype, x_coding, variants_hemizygous, variants_counted_once),
             theoretical_mean=theoretical_mean,
             theoretical_std=theoretical_std,
@@ -1709,6 +1834,7 @@ def _duckdb_matched_sql(geno_from: str, *, keep_absent: bool) -> str:
                     strpos(p._gt, '/') = 0 AS _haploid,
                     COALESCE(p._allele_ok AND _i1 IS NOT NULL AND (
                         p._ploidy = 0 OR (p._ploidy = 1 AND _i2 IS NOT NULL AND _i1 <> _i2)
+                        OR (p._formula <> 0 AND p._ploidy <> 2)
                     ), FALSE) AS _conflict
                 FROM (
                     SELECT
@@ -1743,8 +1869,31 @@ _DUCKDB_DOSAGE_SQL = "s.gt_dosage"
 
 _DUCKDB_NO_CALL_SQL = "s.gt_no_call"
 
+# A known REF gives an absent row a hom-ref dose, except on a dominant or recessive
+# row outside the diploid genome, which has no formula there (#23).
 _DUCKDB_REFERENCE_KNOWN_SQL = """\
-(s.reference_allele IS NOT NULL AND length(s.reference_allele) > 0)"""
+(s.reference_allele IS NOT NULL AND length(s.reference_allele) > 0 AND NOT (s._formula <> 0 AND s._ploidy <> 2))"""
+
+def _with_formula_sql(dosage_sql: str, maf_filled_sql: str | None = None) -> str:
+    """``dosage_sql`` under the row's ``_formula``: PLINK2 ``--score``'s dominant / recessive (#23).
+
+    The twin of ``_formula_dose_expr``: additive rows keep the dose; a formula row is
+    null off the diploid genome, ``min(d, 1)`` dominant, ``max(d - 1, 0)`` recessive,
+    and a frequency-filled one (``maf_filled_sql``) its expected dose under
+    Hardy–Weinberg. Written with ``CASE`` so a null dose stays null.
+    """
+    maf = "" if maf_filled_sql is None else f"""
+    WHEN {maf_filled_sql} AND s._formula = {FORMULA_DOMINANT}
+        THEN 1.0 - (1.0 - s.allelefrequency_effect) * (1.0 - s.allelefrequency_effect)
+    WHEN {maf_filled_sql} THEN s.allelefrequency_effect * s.allelefrequency_effect"""
+    return f"""\
+CASE
+    WHEN s._formula = {FORMULA_ADDITIVE} THEN ({dosage_sql})
+    WHEN s._ploidy <> 2 THEN NULL{maf}
+    WHEN s._formula = {FORMULA_DOMINANT} THEN CASE WHEN ({dosage_sql}) > 1 THEN 1 ELSE ({dosage_sql}) END
+    ELSE CASE WHEN ({dosage_sql}) > 1 THEN ({dosage_sql}) - 1 WHEN ({dosage_sql}) IS NULL THEN NULL ELSE 0 END
+END"""
+
 
 _DUCKDB_RESOLVED_DOSAGE_PRESENT_ONLY = f"""\
 CASE
@@ -1776,7 +1925,8 @@ END"""
 _DUCKDB_CALLABLE_SCOPE = "callable_scope"
 
 _DUCKDB_MAF_AVAILABLE_SQL = """\
-(s.allelefrequency_effect IS NOT NULL AND s.allelefrequency_effect > 0.0 AND s.allelefrequency_effect < 1.0)"""
+(s.allelefrequency_effect IS NOT NULL AND s.allelefrequency_effect > 0.0 AND s.allelefrequency_effect < 1.0
+ AND NOT (s._formula <> 0 AND s._ploidy <> 2))"""
 
 _DUCKDB_RESOLVED_DOSAGE_VARIANT_ONLY_MAF = f"""\
 CASE
@@ -1786,6 +1936,16 @@ CASE
     WHEN s.GT IS NULL AND NOT ({_DUCKDB_REFERENCE_KNOWN_SQL}) AND {_DUCKDB_MAF_AVAILABLE_SQL} THEN s._ploidy * s.allelefrequency_effect
     ELSE NULL
 END"""
+
+# Every resolved dose goes through the row's formula (#23); the engine and
+# ``contributions`` share these, so both score dominant / recessive rows alike.
+_DUCKDB_RESOLVED_DOSAGE_PRESENT_ONLY = _with_formula_sql(_DUCKDB_RESOLVED_DOSAGE_PRESENT_ONLY)
+_DUCKDB_RESOLVED_DOSAGE_VARIANT_ONLY = _with_formula_sql(_DUCKDB_RESOLVED_DOSAGE_VARIANT_ONLY)
+_DUCKDB_RESOLVED_DOSAGE_VARIANT_ONLY_STRICT = _with_formula_sql(_DUCKDB_RESOLVED_DOSAGE_VARIANT_ONLY_STRICT)
+_DUCKDB_RESOLVED_DOSAGE_VARIANT_ONLY_MAF = _with_formula_sql(
+    _DUCKDB_RESOLVED_DOSAGE_VARIANT_ONLY_MAF,
+    f"(s.GT IS NULL AND NOT ({_DUCKDB_REFERENCE_KNOWN_SQL}) AND {_DUCKDB_MAF_AVAILABLE_SQL})",
+)
 
 _DUCKDB_WEIGHTED_DOSAGE_ADDITIVE = f"""\
 s.effect_weight * resolved_dosage"""
@@ -1990,12 +2150,21 @@ def _duckdb_score_registered(
             " WHERE d.chrom = s.chr_name_norm AND d.pos = s.chr_pos_norm))"
             if multi_row_sites else "CAST([] AS VARCHAR[])"
         )
+        # A dominant / recessive term is a Bernoulli dose: P(>= 1 copy) or P(2 copies) (#23).
+        bernoulli = (
+            f"(CASE WHEN s._formula = {FORMULA_DOMINANT}"
+            " THEN 1.0 - (1.0 - s.allelefrequency_effect) * (1.0 - s.allelefrequency_effect)"
+            " ELSE s.allelefrequency_effect * s.allelefrequency_effect END)"
+        )
         matched_sql = f""",
-            COALESCE(SUM(CASE WHEN {matched} AND {usable}
-                THEN s.effect_weight * s._dose_scale * s._ploidy * s.allelefrequency_effect END), 0.0) AS mt_mean,
-            COALESCE(SUM(CASE WHEN {matched} AND {usable} AND {genotyped}
+            COALESCE(SUM(CASE WHEN {matched} AND {usable} AND s._formula = {FORMULA_ADDITIVE}
+                THEN s.effect_weight * s._dose_scale * s._ploidy * s.allelefrequency_effect
+                WHEN {matched} AND {usable} THEN s.effect_weight * {bernoulli} END), 0.0) AS mt_mean,
+            COALESCE(SUM(CASE WHEN {matched} AND {usable} AND {genotyped} AND s._formula = {FORMULA_ADDITIVE}
                 THEN s.effect_weight * s.effect_weight * s._dose_scale * s._dose_scale * s._ploidy
-                     * s.allelefrequency_effect * (1.0 - s.allelefrequency_effect) END), 0.0) AS mt_variance,
+                     * s.allelefrequency_effect * (1.0 - s.allelefrequency_effect)
+                WHEN {matched} AND {usable} AND {genotyped}
+                THEN s.effect_weight * s.effect_weight * {bernoulli} * (1.0 - {bernoulli}) END), 0.0) AS mt_variance,
             COALESCE(SUM(CASE WHEN {matched} AND {usable} THEN 1 ELSE 0 END), 0) AS mt_n_with,
             COALESCE(SUM(CASE WHEN {matched} AND NOT ({usable}) THEN 1 ELSE 0 END), 0) AS mt_n_missing,
             {shared} AS mt_shared"""
@@ -2465,6 +2634,7 @@ def compute_prs_duckdb(
             model_flags=model_flags,
             formula_status=formula.status.value,
             formula_unsupported_terms=formula.unsupported_terms,
+            formula_terms_modelled=formula.modelled_terms,
             **_karyotype_result_fields(karyotype, x_coding, variants_hemizygous, variants_counted_once),
             theoretical_mean=theoretical_mean,
             theoretical_std=theoretical_std,

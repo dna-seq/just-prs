@@ -129,15 +129,16 @@ def read_scoring_header(path: Path) -> dict[str, str]:
         path: Path to a ``.txt.gz`` scoring file or its ``.parquet`` cache.
 
     Returns:
-        Dict of header key-value pairs (e.g. ``pgs_id``, ``genome_build``).
+        Dict of header key-value pairs (e.g. ``pgs_id``, ``genome_build``);
+        empty for a parquet that embeds no header (one not written by
+        ``parse_scoring_file``), which is never read as gzip.
     """
     if str(path).endswith(".parquet") and path.exists():
         import pyarrow.parquet as pq
         pf = pq.ParquetFile(path)
         raw = pf.schema_arrow.metadata or {}
         json_bytes = raw.get(_PGS_HEADER_METADATA_KEY.encode("utf-8"), b"")
-        if json_bytes:
-            return json.loads(json_bytes)
+        return json.loads(json_bytes) if json_bytes else {}
 
     parquet_sibling = _scoring_parquet_cache_path(path)
     if parquet_sibling.exists() and not str(path).endswith(".parquet"):

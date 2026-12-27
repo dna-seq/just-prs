@@ -385,3 +385,14 @@ def test_an_unreadable_parquet_is_still_treated_as_corrupt(tmp_path: Path) -> No
     with pytest.raises(ValueError, match="Corrupt parquet cache deleted"):
         parse_scoring_file(broken)
     assert not broken.exists()
+
+
+def test_header_of_a_parquet_without_one_is_empty(tmp_path: Path) -> None:
+    """A scoring parquet with no embedded header gives an empty header, never a gzip read.
+
+    ``reference.with_formula_columns`` reads the header of every cached scoring
+    parquet; before this, one written without the header raised ``BadGzipFile``.
+    """
+    path = tmp_path / "PGS999999_hmPOS_GRCh38.parquet"
+    pl.DataFrame({"hm_chr": ["1"], "hm_pos": [100], "effect_allele": ["A"], "effect_weight": [1.0]}).write_parquet(path)
+    assert read_scoring_header(path) == {}

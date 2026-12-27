@@ -156,3 +156,40 @@ def test_fill_binds_the_digest_to_the_scored_file(tmp_path: Path) -> None:
     stale = attach_scoring_digests(_runtime("PGS999901", "0" * 64), tmp_path).collect()
     assert stale["scoring_digest"].to_list() == [None, None]
     assert stale.height == 2
+
+
+def test_an_empty_harmonized_rsid_does_not_hide_the_authors(tmp_path: Path) -> None:
+    given = _digest(tmp_path, _terms(hm_pos=[1000, 2000, None]), "a.parquet")
+    emptied = _digest(tmp_path, _terms(hm_pos=[1000, 2000, None], hm_rsID=["rs1", "rs2", ""]), "b.parquet")
+    assert emptied.digest_status == DigestStatus.COMPUTED
+    assert emptied.scoring_digest == given.scoring_digest
+
+
+@pytest.mark.parametrize(
+    "frame",
+    [
+        _terms(effect_weight=[0.1, None, 0.05]),
+        _terms(effect_weight=[0.1, float("nan"), 0.05]),
+        _terms(effect_allele=["A", "HLA-DRB1*15:01", "G"]),
+        _terms(effect_allele=["A", None, "G"]),
+    ],
+    ids=["null_weight", "nan_weight", "hla_allele", "null_allele"],
+)
+def test_a_cell_the_format_refuses_withholds_the_digest(tmp_path: Path, frame: pl.DataFrame) -> None:
+    """The format's refusal becomes a withheld row, never an exception that fails compaction."""
+    result = _digest(tmp_path, frame)
+    assert (result.digest_status, result.scoring_digest) == (DigestStatus.INVALID_TERM, None)
+
+
+def test_a_weight_digests_by_value_not_by_spelling() -> None:
+    """The parquet holds floats; a consumer digesting the file's text gets the same pin."""
+    assert digest_columns is not None
+
+    def pin(weights: list[object]) -> str:
+        return digest_columns(
+            pgs_id=["PGS999901"] * 3, source_build=["GRCh38"] * 3, rsid=["rs1", "rs2", "rs3"],
+            chrom=["1", "2", "X"], start=[1000, 2000, 3000], effect_allele=["A", "C", "G"],
+            other_allele=["G", "T", "A"], coefficient=weights,
+        )
+
+    assert pin([0.1, 1e-05, 0.12345678901234567890]) == pin(["0.10", "1e-05", "0.12345678901234567890"])

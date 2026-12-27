@@ -70,6 +70,9 @@ def _runtime_row(
         "scoring_build": "GRCh38",
         "score_profile_id": profile,
         "scoring_fingerprint": fingerprint,
+        # B3: compaction's additive columns, as a published runtime table carries them.
+        "scoring_file_fingerprint": fingerprint,
+        "scoring_digest": None,
         "status": status,
         "error": None if status == "ok" else "boom",
         "score": score if status == "ok" else None,

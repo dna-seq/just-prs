@@ -45,6 +45,8 @@ from just_prs.sample_scores.store import sample_scores_dir
 SCORING_DIGESTS_FILENAME = "scoring_digests.parquet"
 DIGEST_ALGORITHM = "jdf1"
 DEFAULT_DIGEST_BUDGET_MINUTES = 60.0
+# Measured on PGS000018 (1,745,179 terms): 1.2 GB peak, so about 700 bytes a term.
+DIGEST_BYTES_PER_TERM = 800
 
 DIGEST_KEY = ("pgs_id", "scoring_build", "scoring_file_fingerprint")
 DIGEST_SCHEMA: dict[str, pl.DataType] = {
@@ -122,12 +124,16 @@ def logical_scoring_digest(
         return ScoringDigest(scoring_digest=None, digest_status=DigestStatus.MODEL_FLAGGED, n_terms=n_terms)
 
     def _text(column: str) -> pl.Expr:
-        return pl.col(column).cast(pl.Utf8) if column in names else pl.lit(None, pl.Utf8)
+        if column not in names:
+            return pl.lit(None, pl.Utf8)
+        text = pl.col(column).cast(pl.Utf8)
+        # An empty cell is a missing one: an empty hm_rsID must not hide the author's rsID.
+        return pl.when(text.str.strip_chars() == "").then(None).otherwise(text)
 
     rsid = pl.coalesce(_text("hm_rsID"), _text("rsID"))
     placed = pl.col("hm_pos").is_not_null() if "hm_pos" in names else pl.lit(False)
     terms = lf.select(
-        pl.when(rsid.str.strip_chars() == "").then(None).otherwise(rsid).alias("rsid"),
+        rsid.alias("rsid"),
         pl.when(placed).then(_text("hm_chr")).otherwise(None).alias("chrom"),
         (pl.col("hm_pos") if "hm_pos" in names else pl.lit(None, pl.Int64)).alias("start"),
         _text("effect_allele").alias("effect_allele"),
@@ -152,6 +158,15 @@ def logical_scoring_digest(
         # pydantic's ValidationError is a ValueError: a cell the format refuses.
         return ScoringDigest(scoring_digest=None, digest_status=DigestStatus.INVALID_TERM, n_terms=n_terms)
     return ScoringDigest(scoring_digest=digest, digest_status=DigestStatus.COMPUTED, n_terms=n_terms)
+
+
+def _fits_in_memory(n_terms: int) -> bool:
+    """Whether the format's in-memory canonicalisation of ``n_terms`` leaves the safety floor free."""
+    import psutil
+
+    from just_prs.memory import memory_safety_floor_bytes
+
+    return psutil.virtual_memory().available - memory_safety_floor_bytes() > n_terms * DIGEST_BYTES_PER_TERM
 
 
 def load_scoring_digests(cache_dir: Path) -> pl.DataFrame:
@@ -219,6 +234,13 @@ def fill_scoring_digests(
             if time.monotonic() >= deadline:
                 stats["n_left"] = len(todo) - index + 1
                 emit(f"Scoring digests: budget of {budget_minutes:g} min spent; {stats['n_left']} left for the next run")
+                break
+            n_rows = pl.scan_parquet(path).select(pl.len()).collect().item()
+            if not _fits_in_memory(int(n_rows)):
+                # Files go smallest first, so every later one needs more: stop, resume next run.
+                stats["n_left"] = len(todo) - index + 1
+                emit(f"Scoring digests: {pgs_id} ({n_rows} terms) needs more RAM than is free; "
+                     f"{stats['n_left']} left for the next run")
                 break
             started = time.monotonic()
             result = logical_scoring_digest(path, pgs_id, genome_build, digest_columns)

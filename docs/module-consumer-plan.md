@@ -193,7 +193,7 @@ metaprs_cad; the compiler's local build output, so no test reads them).
   record at its position and count the effect base (`vcf.allele_compatible_expr`), so with no flip row an A/G row
   against a C>T call is observed with dose 0 under both contracts. The reference scorer and the PGS Catalog
   calculator leave such a row unmatched, and the strict contract says never to guess: a disjoint record may be the
-  reverse strand (dose 2, not 0). Strict could count it `allele_mismatch` (missing). Asked on desk #998; the default
+  reverse strand (dose 2, not 0). Strict could count it `allele_mismatch` (missing). Asked on desk #1451 (was #998); the default
   keeps the current rule.
 
 ## B. Fixes that stand either way

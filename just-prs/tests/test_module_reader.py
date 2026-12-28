@@ -943,5 +943,5 @@ class TestAnIdentityModelsStartingValue:
     def test_a_bound_model_takes_none(self, compiled: dict[str, Path], tmp_path: Path) -> None:
         path = _with_constant_rows(
             compiled["metaprs_edited"], tmp_path / "m", "metaprs_cad_catalog", [{"coefficient": 1.0}])
-        with pytest.raises(ModuleError, match="bound score takes only locus terms"):
+        with pytest.raises(ModuleError, match="takes only locus terms with no phenotype"):
             read_module(path)

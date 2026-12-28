@@ -1378,7 +1378,7 @@ requires-dist = [
     { name = "h5py", marker = "extra == 'prscs'", specifier = ">=3.16.0" },
     { name = "httpx", specifier = ">=0.28.1" },
     { name = "huggingface-hub", specifier = ">=1.29.0,<2.0" },
-    { name = "just-dna-format", specifier = ">=0.13.1" },
+    { name = "just-dna-format", specifier = ">=0.15.0" },
     { name = "just-vcf", extras = ["ancestry"], specifier = ">=0.2.1,<0.3" },
     { name = "numpy", specifier = ">=2.5.2,<3.0" },
     { name = "pgenlib", marker = "sys_platform != 'win32' and extra == 'reference'", specifier = ">=0.94.1" },

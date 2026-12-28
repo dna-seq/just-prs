@@ -12,11 +12,11 @@ from pathlib import Path
 
 import polars as pl
 import pytest
+from just_dna_format.pgs import scoring_digest_columns
 
 from just_prs.sample_scores.digests import (
     DigestStatus,
     attach_scoring_digests,
-    digest_function,
     fill_scoring_digests,
     load_scoring_digests,
     logical_scoring_digest,
@@ -25,11 +25,6 @@ from just_prs.sample_scores.engine import current_scoring_fingerprints
 from just_prs.scoring import parquet_cache_is_readable, resolve_cache_dir, scoring_parquet_path
 
 FIXTURES = Path(__file__).parent / "fixtures" / "modules"
-
-digest_columns = digest_function()
-pytestmark = pytest.mark.skipif(
-    digest_columns is None, reason="just-dna-format < 0.15 has no scoring_digest_columns"
-)
 
 
 def _pinned_digest(pgs_id: str) -> str:
@@ -56,8 +51,7 @@ def _terms(**overrides: list[object]) -> pl.DataFrame:
 def _digest(tmp_path: Path, frame: pl.DataFrame, name: str = "t.parquet"):
     path = tmp_path / name
     frame.write_parquet(path)
-    assert digest_columns is not None
-    return logical_scoring_digest(path, "PGS999901", "GRCh38", digest_columns)
+    return logical_scoring_digest(path, "PGS999901", "GRCh38")
 
 
 def test_pgs002262_reproduces_the_compiler_pin() -> None:
@@ -69,8 +63,7 @@ def test_pgs002262_reproduces_the_compiler_pin() -> None:
         pulled = pull_scoring_parquet("PGS002262", scores)
         assert pulled is not None, "PGS002262 is on the Hugging Face scoring mirror"
         path = pulled
-    assert digest_columns is not None
-    result = logical_scoring_digest(path, "PGS002262", "GRCh38", digest_columns)
+    result = logical_scoring_digest(path, "PGS002262", "GRCh38")
     assert result.digest_status == DigestStatus.COMPUTED
     assert result.n_terms == 540
     assert result.scoring_digest == _pinned_digest("PGS002262")
@@ -183,10 +176,9 @@ def test_a_cell_the_format_refuses_withholds_the_digest(tmp_path: Path, frame: p
 
 def test_a_weight_digests_by_value_not_by_spelling() -> None:
     """The parquet holds floats; a consumer digesting the file's text gets the same pin."""
-    assert digest_columns is not None
 
     def pin(weights: list[object]) -> str:
-        return digest_columns(
+        return scoring_digest_columns(
             pgs_id=["PGS999901"] * 3, source_build=["GRCh38"] * 3, rsid=["rs1", "rs2", "rs3"],
             chrom=["1", "2", "X"], start=[1000, 2000, 3000], effect_allele=["A", "C", "G"],
             other_allele=["G", "T", "A"], coefficient=weights,

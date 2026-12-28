@@ -1809,7 +1809,7 @@ def public_sample_runtime_results(
         from just_prs.sample_scores.digests import DEFAULT_DIGEST_BUDGET_MINUTES, fill_scoring_digests
 
         # B3: the logical digest is cached per scoring file and filled under a budget
-        # (days of one core for the whole catalog); compaction joins what is cached.
+        # (about 16 CPU hours for the whole catalog); compaction joins what is cached.
         digest_stats = fill_scoring_digests(
             cache_dir,
             expected_pgs_ids,

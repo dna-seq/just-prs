@@ -9,8 +9,9 @@ which is what a bound model's ``scoring_digest`` holds.
 
 The digest depends only on the score's file, so it is computed once per file and
 cached, never per checkpoint part: the format canonicalises every cell, about
-7,000 terms a second on this host (PGS000018, 1,745,179 terms: 234 s, 1.2 GB), so the
-catalog's ~4.5 billion terms take days of one core. ``fill_scoring_digests`` fills
+80,000 terms per CPU second, so the catalog's ~4.5 billion terms take some 16 CPU
+hours, and far longer elapsed at nice 18 on a busy host (PGS000018, 1,745,179 terms:
+234 s, 1.2 GB). ``fill_scoring_digests`` fills
 the cache under a time budget and resumes where it stopped; compaction only joins
 it, so a score not yet digested publishes a null digest, never a partial one.
 
@@ -84,19 +85,6 @@ def scoring_digests_path(cache_dir: Path) -> Path:
     return sample_scores_dir(cache_dir) / SCORING_DIGESTS_FILENAME
 
 
-def digest_function() -> Callable[..., str] | None:
-    """just-dna-format's table-level digest, or None when the installed format predates it (0.15).
-
-    The core dependency floor stays below 0.15 (just-dna-lite locks format 0.14), so a
-    host with an older format publishes no digest rather than failing.
-    """
-    try:
-        from just_dna_format import pgs
-    except ImportError:
-        return None
-    return getattr(pgs, "scoring_digest_columns", None)
-
-
 def _format_version() -> str:
     from importlib.metadata import version
 
@@ -107,9 +95,10 @@ def logical_scoring_digest(
     path: Path,
     pgs_id: str,
     genome_build: str,
-    digest_columns: Callable[..., str],
 ) -> ScoringDigest:
     """The jdf1 digest of one scoring parquet, or the reason it is withheld."""
+    from just_dna_format.pgs import scoring_digest_columns
+
     from just_prs.prs import is_dosage_weight_format, scoring_formula
     from just_prs.scoring import read_scoring_header
 
@@ -149,7 +138,7 @@ def logical_scoring_digest(
     if terms.select(pl.struct(locus, pl.col("effect_allele")).is_duplicated().any()).item():
         return ScoringDigest(scoring_digest=None, digest_status=DigestStatus.REPEATED_TERM, n_terms=n_terms)
     try:
-        digest = digest_columns(
+        digest = scoring_digest_columns(
             pgs_id=[pgs_id] * n_terms,
             source_build=[genome_build] * n_terms,
             **{column: terms[column].to_list() for column in terms.columns},
@@ -204,13 +193,8 @@ def fill_scoring_digests(
 
     emit = log if log is not None else (lambda _line: None)
     stats = {"n_total": 0, "n_cached": 0, "n_computed": 0, "n_withheld": 0, "n_skipped": 0, "n_left": 0}
-    digest_columns = digest_function()
     ids = sorted(set(pgs_ids))
     stats["n_total"] = len(ids)
-    if digest_columns is None:
-        emit("Scoring digests: just-dna-format has no scoring_digest_columns (needs 0.15); none computed")
-        stats["n_left"] = len(ids)
-        return stats
     scores_cache = cache_dir / "scores"
     fingerprints = current_scoring_fingerprints(cache_dir, ids)
     cache = load_scoring_digests(cache_dir)
@@ -243,7 +227,7 @@ def fill_scoring_digests(
                      f"{stats['n_left']} left for the next run")
                 break
             started = time.monotonic()
-            result = logical_scoring_digest(path, pgs_id, genome_build, digest_columns)
+            result = logical_scoring_digest(path, pgs_id, genome_build)
             new_rows.append({
                 "pgs_id": pgs_id,
                 "scoring_build": genome_build,

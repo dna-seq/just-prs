@@ -11,12 +11,11 @@ format's own row models, and nothing the format exports is reimplemented. Design
   :class:`~just_prs.multinomial.MultinomialModel`.
 * A **bound** model (``pgs.parquet`` binds a PGS Catalog score to a model) has as
   its effective terms the Catalog base in ``catalog_score_terms.parquet`` with the
-  module's overrides applied. The format exports no function for that, so the
-  reader replays the compiler's rule (just-dna-compiler 0.13.1 to 0.14.2,
-  ``catalog_scores._effective_terms``) and **refuses the module unless the replay
-  hashes to the manifest's** ``effective_signature`` and the base to its
-  ``scoring_digest``. The hash is the gate: a replay that drifted from the compiler
-  cannot score.
+  module's overrides applied, replayed by the format's own
+  ``catalog_scores.effective_terms`` (0.15). The reader **refuses the module unless
+  the replay hashes to the manifest's** ``effective_signature`` and the base to its
+  ``scoring_digest``: an installed format that replays another rule than the module's
+  compiler cannot score it.
 * :func:`score_module` scores under ``ScoringContract.STRICT`` only: a missing
   genotype stays missing, an absent locus is hom-ref only inside the caller's
   callable set, nothing is filled from a frequency. It reads nothing from the
@@ -480,110 +479,25 @@ def _multinomial_model(
 
 # --- bound models: the override replay -----------------------------------------------------
 
-_EFFECTIVE_FIELDS = (
-    "rsid", "chrom", "start", "effect_allele", "other_allele", "coefficient", "effect_allele_frequency",
-)
+def _edited_terms(terms: Sequence[Any], edits: Sequence[Any]) -> set[int]:
+    """The ``id()`` of the effective terms an override wrote (a restatement included).
 
-
-class _EffectiveTerm(BaseModel):
-    """The compiler's canonical scoring fields of one effective term (its ``_EffectiveTerm``)."""
-
-    rsid: str | None
-    chrom: str | None
-    start: int | None
-    effect_allele: str
-    other_allele: str | None
-    coefficient: float
-    effect_allele_frequency: float | None
-
-
-def _locus_key(term: Any) -> tuple[Any, ...]:
-    from just_dna_format.keys import row_key
-
-    fields = ("chrom", "start") if term.chrom is not None and term.start is not None else ("rsid",)
-    return row_key(term, fields)
-
-
-def _replacement(edit: Any, base: _EffectiveTerm | None, counted: str) -> _EffectiveTerm:
-    from just_dna_format.keys import key_allele, key_compared, key_rsid
-
-    if edit.ref and edit.alts:
-        alleles = {key_allele("other_allele", a) for a in (edit.ref, *edit.alts.split(",")) if a.strip()}
-    elif base:
-        alleles = {key_allele("other_allele", a) for a in (base.effect_allele, base.other_allele) if a}
-    else:
-        alleles = set()
-    others = alleles - {counted}
-    other = ",".join(sorted(others)) if (edit.alts or len(others) == 1) and others else None
-    chrom, start = edit.chrom, edit.start
-    if chrom is None or start is None:
-        chrom, start = (base.chrom, base.start) if base else (None, None)
-    rsid = edit.rsid or (base.rsid if base else None)
-    return _EffectiveTerm(
-        rsid=key_rsid(rsid) if rsid else None,
-        chrom=key_compared("chrom", chrom) if chrom else None,
-        start=start,
-        effect_allele=counted,
-        other_allele=other,
-        coefficient=edit.coefficient,
-        effect_allele_frequency=edit.effect_allele_frequency,
-    )
-
-
-def effective_terms(base: Sequence[Any], edits: Sequence[Any]) -> tuple[list[_EffectiveTerm], set[int]]:
-    """A bound score's effective terms: the Catalog base with the module's overrides applied.
-
-    A replay of just-dna-compiler ``catalog_scores._effective_terms`` (0.13.1 to 0.14.2) (COMPILER.md, bound-score
-    overrides): an override matches a base term by placed position, else by canonical rsID; one effect
-    allele at a site is replaced, several must name one; a zero coefficient deletes; a new key adds; a
-    second edit of one term is refused. Every edit is matched against the pristine base before any is
-    applied. Returns the terms and the ``id()`` of those kept as the Catalog gives them. Only a replay
-    that hashes to the manifest's ``effective_signature`` is used (``read_module``); the compiler's own
-    public replay (its RM680) replaces this one once released.
+    The format's replay returns the terms but not which an override touched. An override that keeps
+    a term leaves it at the override's own locus (its rsID when it states no position) with its
+    counted allele, and two overrides of one term are refused, so that key finds it.
     """
-    from just_dna_format.keys import key_allele, key_rsid, row_key
+    from just_dna_format.catalog_scores import term_locus
+    from just_dna_format.keys import key_allele, key_of
 
-    by_place: dict[tuple[Any, ...], dict[str, _EffectiveTerm]] = defaultdict(dict)
-    by_id: dict[str, set[tuple[Any, ...]]] = defaultdict(set)
-    needs_ids = any(len(_locus_key(edit)) == 1 for edit in edits)
-    for row in base:
-        place = _locus_key(row)
-        term = _EffectiveTerm.model_validate(dict(zip(_EFFECTIVE_FIELDS, row_key(row, _EFFECTIVE_FIELDS), strict=True)))
-        if term.effect_allele in by_place[place]:
-            raise ModuleError(f"repeated locus {place} with effect allele {term.effect_allele} in the Catalog terms")
-        by_place[place][term.effect_allele] = term
-        if needs_ids and term.rsid is not None:
-            by_id[term.rsid].add(place)
-    replacements: dict[tuple[tuple[Any, ...], str], _EffectiveTerm | None] = {}
-    for edit in edits:
-        if edit.covariate is not None or edit.phenotype is not None:
-            raise ModuleError("a bound score takes only locus terms with no phenotype")
-        place = _locus_key(edit)
-        if len(place) == 1 and edit.rsid is not None:
-            matches = by_id.get(key_rsid(edit.rsid), set())
-            if len(matches) > 1:
-                raise ModuleError(f"unplaced rsID {edit.rsid} matches {len(matches)} Catalog loci")
-            if matches:
-                place = next(iter(matches))
-        if edit.effect_allele is None:
-            raise ModuleError("an override needs an effect allele")
-        counted = key_allele("effect_allele", edit.effect_allele)
-        alleles = by_place[place]
-        if len(alleles) > 1 and counted not in alleles:
-            raise ModuleError(f"override effect allele {counted} matches none of {sorted(alleles)} at {place}")
-        allele = next(iter(alleles)) if len(alleles) == 1 else counted
-        target = (place, allele)
-        if target in replacements:
-            raise ModuleError(f"two overrides of one term at {place}, effect allele {allele}")
-        original = alleles.get(allele)
-        replacements[target] = None if edit.coefficient == 0 else _replacement(edit, original, counted)
-    for (place, allele), replacement in replacements.items():
-        by_place[place].pop(allele, None)
-        if replacement is not None:
-            by_place[place][replacement.effect_allele] = replacement
-    replaced = {id(t) for t in replacements.values() if t is not None}
-    terms = [term for alleles in by_place.values() for term in alleles.values()]
-    return terms, {id(t) for t in terms if id(t) not in replaced}
+    keys = {
+        (term_locus(edit), key_allele("effect_allele", edit.effect_allele)) for edit in edits if edit.coefficient != 0
+    }
+    return {
+        id(t)
+        for t in terms
+        if (term_locus(t), t.effect_allele) in keys
+        or (t.rsid is not None and (key_of(t.rsid), t.effect_allele) in keys)
+    }
 
 
 def _bound_model(
@@ -591,7 +505,8 @@ def _bound_model(
     edits: Sequence[tuple[Any, dict[str, Any]]], summary: Any, refs: list[PublishedReference],
     analytic: list[AnalyticReference], outcomes: Sequence[Any],
 ) -> ModuleModel:
-    from just_dna_format.integrity import fact_signature
+    from just_dna_format.catalog_scores import effective_terms
+    from just_dna_format.findings import CodedRefusal
     from just_dna_format.pgs import scoring_digest
 
     label = f"{path}: bound model {handle!r} ({binding.pgs_id})"
@@ -606,13 +521,17 @@ def _bound_model(
     digest = scoring_digest(base)
     if digest != summary.scoring_digest:
         raise ModuleError(f"{label}: Catalog terms hash to {digest}, the manifest says {summary.scoring_digest}")
-    terms, kept = effective_terms(base, [row for row, _ in edits])
-    signature = fact_signature(terms, _EFFECTIVE_FIELDS)
-    if signature != summary.effective_signature:
+    overrides = [row for row, _ in edits]
+    try:
+        effective = effective_terms(base, overrides)
+    except CodedRefusal as refusal:
+        raise ModuleError(f"{label}: {refusal}") from refusal
+    if effective.effective_signature != summary.effective_signature:
         raise ModuleError(
-            f"{label}: the replayed effective terms hash to {signature}, the manifest says "
-            f"{summary.effective_signature}; the reader's override replay does not match the compiler's"
+            f"{label}: the replayed effective terms hash to {effective.effective_signature}, the manifest says "
+            f"{summary.effective_signature}; the installed format's override replay does not match the compiler's"
         )
+    edited = _edited_terms(effective.terms, overrides)
     # An override states its locus's REF (authored, or filled by resolution); a Catalog term has none.
     edit_ref: dict[object, str] = {}
     for row, raw in edits:
@@ -626,13 +545,13 @@ def _bound_model(
         ModuleTerm(
             key=t.rsid or f"{t.chrom}:{t.start}",
             rsid=t.rsid, chrom=t.chrom, pos=t.start,
-            ref=None if id(t) in kept else edit_ref.get((t.chrom, t.start)) or edit_ref.get(t.rsid or ""),
+            ref=(edit_ref.get((t.chrom, t.start)) or edit_ref.get(t.rsid or "")) if id(t) in edited else None,
             other_alleles=tuple(a for a in (t.other_allele or "").split(",") if a),
             effect_allele=t.effect_allele, coefficient=t.coefficient,
             effect_allele_frequency=t.effect_allele_frequency,
-            from_catalog=id(t) in kept,
+            from_catalog=id(t) not in edited,
         )
-        for t in terms
+        for t in effective.terms
     ]
     floor = binding.weight_coverage_floor
     return ModuleModel(

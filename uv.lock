@@ -1328,7 +1328,7 @@ wheels = [
 
 [[package]]
 name = "just-prs"
-version = "0.12.8"
+version = "0.12.9"
 source = { editable = "just-prs" }
 dependencies = [
     { name = "altair" },

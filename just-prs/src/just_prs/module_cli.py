@@ -222,6 +222,8 @@ def _print_result(result: ModuleModelResult) -> None:
         table.add_row("bound to", f"{result.bound_pgs_id} (catalog terms identical: {result.catalog_identical})")
     if result.prs_result is not None:
         table.add_row("score", f"{result.prs_result.score:.6g}")
+        if result.constant:
+            table.add_row("starting value", f"{result.constant:g} (included in the score)")
     if result.weight_mass_coverage is not None:
         table.add_row("weight coverage", f"{result.weight_mass_coverage:.1%} (floor {result.weight_coverage_floor:.0%})")
     if result.prediction is not None and result.prediction.probabilities is not None:

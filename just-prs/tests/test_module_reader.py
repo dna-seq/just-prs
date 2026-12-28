@@ -828,3 +828,120 @@ class TestReferenceExamples:
         assert result.status is ModuleScoreStatus.SCORED and result.prs_result is not None
         assert (result.prs_result.score, result.weight_mass_coverage) == (1.0, 1.0)
         assert result.references == []
+
+
+CONSTANT = 1.012
+"""A coat-colour score's published start (Slavney 2021, just-dna-compiler RM757)."""
+
+
+def _with_constant_rows(src: Path, dst: Path, handle: str, rows: list[dict], keep_terms: bool = True) -> Path:
+    """A compiled module given ``covariate=constant`` rows and rehashed.
+
+    The compiler accepts such a row from 0.16 on; until the dev pin has it, the row is written
+    into the compiled ``model_terms.parquet`` as RM757 describes it."""
+    from just_dna_format.integrity import artifact_digest, file_entry
+    from just_dna_format.manifest import read_manifest
+
+    shutil.copytree(src, dst)
+    table = dst / "model_terms.parquet"
+    terms = pl.read_parquet(table)
+    blank = dict.fromkeys(terms.columns)
+    if "module" in blank:
+        blank["module"] = terms["module"][0]
+    extra = pl.DataFrame([{**blank, "model": handle, "covariate": "constant", **row} for row in rows], schema=terms.schema)
+    if not keep_terms:
+        terms = terms.filter(pl.col("model") != handle)
+    pl.concat([terms, extra]).write_parquet(table)
+    raw = json.loads((dst / "manifest.json").read_text())
+    entry = file_entry(dst, table.name)
+    for item in raw["artifact"]["files"]:
+        if item["name"] == "model_terms.parquet":
+            item.update(json.loads(entry.model_dump_json(exclude_none=True)))
+    (dst / "manifest.json").write_text(json.dumps(raw))
+    raw["artifact"]["digest"] = artifact_digest(read_manifest(dst / "manifest.json").artifact.files)
+    (dst / "manifest.json").write_text(json.dumps(raw))
+    return dst
+
+
+class TestAnIdentityModelsStartingValue:
+    """RM757: the constant is in the score and the means, never in an SD or in coverage."""
+
+    LOCAL = "metaprs_cad_supplement"
+
+    def _both(self, compiled: dict[str, Path], tmp_path: Path, **kwargs):
+        plain = read_module(compiled["metaprs_edited"])
+        shifted = read_module(_with_constant_rows(
+            compiled["metaprs_edited"], tmp_path / "m", self.LOCAL, [{"coefficient": CONSTANT}]))
+        model = plain.models[self.LOCAL]
+        first = model.terms[0]
+        genome = _genome(tmp_path, "one", [
+            f"{first.chrom}\t{first.pos}\t.\t{first.ref}\t"
+            f"{first.effect_allele if first.effect_allele != first.ref else first.other_alleles[0]}"
+            "\t50\tPASS\t.\tGT\t0/1"])
+        out = [score_module(m, genome, ancestry="EAS", models=[self.LOCAL], **kwargs)[0] for m in (plain, shifted)]
+        return model, shifted.models[self.LOCAL], *out
+
+    def test_the_score_and_its_means_move_and_nothing_else(self, compiled: dict[str, Path], tmp_path: Path) -> None:
+        positions = _positions(read_module(compiled["metaprs_edited"]).models[self.LOCAL])
+        model, shifted, base, moved = self._both(compiled, tmp_path, callable_positions=positions)
+        assert (shifted.constant, moved.constant, base.constant) == (CONSTANT, CONSTANT, 0.0)
+        assert shifted.terms == model.terms
+        assert base.status is moved.status is ModuleScoreStatus.SCORED
+        assert moved.weight_mass_coverage == pytest.approx(base.weight_mass_coverage, abs=1e-12)
+        a, b = base.prs_result, moved.prs_result
+        assert a is not None and b is not None and a.theoretical_mean is not None
+        assert b.score == pytest.approx(a.score + CONSTANT, abs=1e-12)
+        assert b.theoretical_mean == pytest.approx(a.theoretical_mean + CONSTANT, abs=1e-12)
+        same = {"score", "theoretical_mean"}
+        # DuckDB sums rows in no fixed order, so two runs may differ in a float's last digit.
+        left, right = a.model_dump(exclude=same), b.model_dump(exclude=same)
+        for field, value in left.items():
+            assert right[field] == (pytest.approx(value, abs=1e-9) if isinstance(value, float) else value), field
+        before = {r.basis: r.percentile for r in base.references}
+        after = {r.basis: r.percentile for r in moved.references}
+        assert set(before) == set(after) == {"published_quantiles", "analytic_hwe"}
+        # The analytic mean moves with the score: same place. A published one already includes the
+        # constant, so it stays put and the score is read against it as it stands.
+        assert after["analytic_hwe"].z_score == pytest.approx(before["analytic_hwe"].z_score, abs=1e-9)
+        assert after["published_quantiles"].z_score == pytest.approx((b.score - 0.1) / 0.3)
+
+    def test_an_analytic_mean_that_already_has_the_constant_is_not_given_it_twice(
+        self, compiled: dict[str, Path], tmp_path: Path
+    ) -> None:
+        from just_prs.module_reader import _analytic_mean
+
+        module = read_module(_with_constant_rows(
+            compiled["metaprs_edited"], tmp_path / "m", self.LOCAL, [{"coefficient": CONSTANT}]))
+        model = module.models[self.LOCAL]
+        [hwe] = model.analytic
+        included = hwe.model_copy(update={"mean": hwe.mean + CONSTANT})
+        expected = pytest.approx(hwe.mean + CONSTANT, abs=1e-9)
+        assert _analytic_mean(model, hwe) == expected
+        assert _analytic_mean(model, included) == expected
+
+    def test_a_partial_sum_starts_from_it_and_coverage_does_not_count_it(
+        self, compiled: dict[str, Path], tmp_path: Path
+    ) -> None:
+        """One present call of 510 terms: below the floor with or without the constant."""
+        _, _, base, moved = self._both(compiled, tmp_path)
+        assert base.status is moved.status is ModuleScoreStatus.COVERAGE_BELOW_FLOOR
+        assert moved.weight_mass_coverage == pytest.approx(base.weight_mass_coverage, abs=1e-12)
+        assert moved.missing_terms == base.missing_terms and moved.prs_result is None
+
+    @pytest.mark.parametrize(("rows", "keep_terms", "message"), [
+        ([{"coefficient": 1.0}, {"coefficient": 2.0}], True, "2 starting values"),
+        ([{"coefficient": 1.0}], False, "no locus term"),
+        ([{"coefficient": 1.0, "phenotype": "x"}], True, "names a phenotype"),
+    ], ids=["two", "alone", "phenotype"])
+    def test_what_the_format_refuses_is_refused(
+        self, compiled: dict[str, Path], tmp_path: Path, rows: list[dict], keep_terms: bool, message: str
+    ) -> None:
+        path = _with_constant_rows(compiled["metaprs_edited"], tmp_path / "m", self.LOCAL, rows, keep_terms)
+        with pytest.raises(ModuleError, match=message):
+            read_module(path)
+
+    def test_a_bound_model_takes_none(self, compiled: dict[str, Path], tmp_path: Path) -> None:
+        path = _with_constant_rows(
+            compiled["metaprs_edited"], tmp_path / "m", "metaprs_cad_catalog", [{"coefficient": 1.0}])
+        with pytest.raises(ModuleError, match="bound score takes only locus terms"):
+            read_module(path)

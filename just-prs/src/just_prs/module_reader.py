@@ -160,6 +160,10 @@ class ModuleModel(BaseModel):
     link: ModelLink
     phenotype: str | None = Field(default=None, description="Identity models: the outcome the score is for")
     terms: list[ModuleTerm] = Field(description="Locus terms (a multinomial model: every class's, deduplicated)")
+    constant: float = Field(
+        default=0.0,
+        description="Identity models: the published starting value the sum begins from (no weight coverage, no SD)",
+    )
     multinomial: MultinomialModel | None = None
     weight_coverage_floor: float = Field(
         default=1.0, description="The least weight-mass coverage a score is given at (empty cell: 1.0)"
@@ -204,6 +208,9 @@ class ModuleModelResult(BaseModel):
     catalog_identical: bool | None = None
     weight_mass_coverage: float | None = None
     weight_coverage_floor: float | None = None
+    constant: float = Field(
+        default=0.0, description="Identity models: the starting value included in prs_result.score"
+    )
     missing_terms: list[TermKey] = Field(default_factory=list)
     prs_result: PRSResult | None = Field(
         default=None, description="Identity models at or above the floor: the strict engine's result"
@@ -250,8 +257,8 @@ def read_module(path: Path | str) -> Module:
     Refuses (``ModuleError``) a module whose files do not hash to its manifest, one
     compiled on another build than GRCh38, a bound model whose replayed effective
     terms do not hash to the manifest's ``effective_signature``, and a model the
-    reader cannot build (an identity model with an intercept, a multinomial class
-    without one). A table the manifest does not list is absent, never an error.
+    reader cannot build (an identity model with two starting values, a bound model
+    with one, a multinomial class without an intercept). A table the manifest does not list is absent, never an error.
     """
     from just_dna_format.integrity import IntegrityError, verify_manifest
     from just_dna_format.keys import key_text
@@ -408,16 +415,24 @@ def _identity_model(
     rows: Sequence[tuple[Any, dict[str, Any]]], refs: list[PublishedReference],
     analytic: list[AnalyticReference],
 ) -> ModuleModel:
-    if any(row.covariate is not None for row, _ in rows):
-        raise ModuleError(
-            f"{path}: identity model {handle!r} has an intercept row; the reader scores additive terms only"
-        )
+    label = f"{path}: identity model {handle!r}"
+    covariates = [row for row, _ in rows if row.covariate is not None]
+    unknown = sorted({row.covariate for row in covariates if row.covariate != COVARIATE_CONSTANT})
+    if unknown:
+        raise ModuleError(f"{label} has covariates the reader does not know: {unknown}")
+    if len(covariates) > 1:
+        raise ModuleError(f"{label} has {len(covariates)} starting values (covariate=constant); it may have one")
+    if any(row.phenotype for row in covariates):
+        raise ModuleError(f"{label}: its starting value names a phenotype")
+    if covariates and len(rows) == 1:
+        raise ModuleError(f"{label} has a starting value and no locus term")
     floor, ancestry = _floor_and_ancestry(outcomes)
     phenotypes = {row.phenotype for row in outcomes if row.phenotype}
     return ModuleModel(
         module=module, model=handle, link=ModelLink.IDENTITY,
         phenotype=phenotypes.pop() if len(phenotypes) == 1 else None,
-        terms=[_locus_term(raw, row) for row, raw in rows],
+        terms=[_locus_term(raw, row) for row, raw in rows if row.covariate is None],
+        constant=covariates[0].coefficient if covariates else 0.0,
         weight_coverage_floor=floor, training_ancestry=ancestry, references=refs, analytic=analytic,
     )
 
@@ -637,6 +652,35 @@ def _bound_model(
 # --- scoring -------------------------------------------------------------------------------
 
 
+def _with_constant(result: PRSResult, constant: float) -> PRSResult:
+    """The engine's sum on the paper's scale: the score and its matched-terms mean start from
+    ``constant``; the SD, and so the z-score and percentile, do not move."""
+    if constant == 0.0:
+        return result
+    mean = result.theoretical_mean
+    return result.model_copy(update={
+        "score": result.score + constant,
+        "theoretical_mean": None if mean is None else mean + constant,
+    })
+
+
+def _analytic_mean(model: ModuleModel, hwe: AnalyticReference) -> float | None:
+    """The analytic mean on the scale of the score.
+
+    Without a constant it is the compiler's. With one, the format does not say whether the
+    table's mean includes it, so it is rebuilt from the terms' own frequencies (the compiler
+    writes the row only when every term has one): right under either reading, never twice.
+    """
+    if model.constant == 0.0:
+        return hwe.mean
+    products = [
+        2 * t.effect_allele_frequency * t.coefficient for t in model.terms if t.effect_allele_frequency is not None
+    ]
+    if len(products) != len(model.terms):
+        return None
+    return math.fsum([model.constant, *products])
+
+
 def _scoring_frame(terms: Sequence[ModuleTerm]) -> pl.LazyFrame:
     """Placed terms in the harmonized scoring-file shape the engines read."""
     import polars as pl
@@ -763,8 +807,11 @@ def _place(model: ModuleModel, result: PRSResult, ancestry: str | None, coverage
         for hwe in model.analytic:
             if hwe.ancestry.upper() != target or not hwe.sd > 0:
                 continue
+            mean = _analytic_mean(model, hwe)
+            if mean is None:
+                continue
             pct = published_percentile(
-                result.score, mean=hwe.mean, std=hwe.sd, statistics_basis=PercentileMethod.THEORETICAL,
+                result.score, mean=mean, std=hwe.sd, statistics_basis=PercentileMethod.THEORETICAL,
             )
             placed.append(ModuleReferenceResult(ancestry=hwe.ancestry, cohort=None, basis=hwe.basis, percentile=pct))
     return placed
@@ -802,6 +849,10 @@ def score_module(
         models: Model handles to score; default all.
         memory_limit: DuckDB memory limit, as in the engines.
 
+    An identity model's ``constant`` (``covariate=constant``, just-dna-format 0.16) starts the
+    sum: it is in the score and in the theoretical and analytic means, never in an SD or in
+    weight coverage. A published mean or quantile already includes it.
+
     An identity model below its ``weight_coverage_floor`` gets no score
     (``coverage_below_floor``, with the missing terms); at or above it, the strict
     engine's result, ``partial`` below full coverage. Published references are placed
@@ -826,6 +877,7 @@ def score_module(
             module=module.name, model=handle, result_id=model.result_id, link=model.link,
             bound_pgs_id=model.bound.pgs_id if model.bound else None,
             catalog_identical=model.bound.catalog_identical if model.bound else None,
+            constant=model.constant,
         )
         if model.link is ModelLink.MULTINOMIAL_LOGIT:
             assert model.multinomial is not None
@@ -855,6 +907,7 @@ def score_module(
             strand_flips=flips,
             scoring_contract=ScoringContract.STRICT,
         )
+        result = _with_constant(result, model.constant)
         matched = result.weight_mass_matched or 0.0
         coverage = matched / total if total > 0 else None
         floor = model.weight_coverage_floor

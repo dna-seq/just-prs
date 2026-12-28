@@ -122,11 +122,13 @@ metaprs_cad; the compiler's local build output, so no test reads them).
   model with `catalog_identical: true` scores the same terms as the Catalog file; inheriting the Catalog's curve and
   risk for it is a later step, not A5.
 - **When an identity model may state a starting value** (just-dna-compiler
-  [RM757](https://github.com/dna-seq/just-dna-compiler/issues/65), proposed 2026-12-28, not sized; waits until its pm sizes
-  it): an unbound `identity` model may carry one `covariate=constant` row. Today `_identity_model` refuses the whole module
-  on it. The reader then keeps the constant on the model, adds it to the score, to the matched-terms mean (A4) and to
+  [RM757](https://github.com/dna-seq/just-dna-compiler/issues/65), sized for 0.16 on 2026-12-28; **built here the same
+  day**): an unbound `identity` model may carry one `covariate=constant` row. Up to 0.12.8 `_identity_model` refuses the whole
+  module on it. The reader now keeps the constant on the model, adds it to the score, to the matched-terms mean (A4) and to
   the analytic HWE mean, never to an SD or to weight coverage; a published mean or quantile already includes it. A bound
-  model with a constant stays refused. It lands here before a module carrying one is published.
+  model with a constant stays refused. The format does not say whether the compiler's analytic
+  mean will include the constant, so the reader rebuilds that mean from the terms' frequencies. The tests write the row
+  into a compiled module, since compiler 0.15 refuses it; they move to a compiled example with the 0.16 dev pin.
 - **When the format ships its replay:** just-dna-format plans a public effective-terms replay for 0.15 (the compiler's
   RM680, estimate, 2026-12-24); the reader then calls it instead of its own replay, keeping the hash gate. Its 0.14.2
   added two reference examples for readers (RM681): `metaprs_cad_override`, a bound model with one replaced term, and

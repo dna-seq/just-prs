@@ -356,6 +356,34 @@ def test_a_partial_variant_only_vcf_gets_no_population(tmp_path: Path, share: fl
     assert whole.superpopulation == "EAS" and whole.coverage > 0.9
 
 
+def _all_sites(frame: pl.DataFrame) -> pl.LazyFrame:
+    """The frame as a gVCF's normalized rows: one ``<*>`` record, so its gaps are unknown."""
+    block = pl.DataFrame({"chrom": ["2"], "pos": [1], "ref": ["A"], "alt": ["<*>"], "GT": ["0/0"]})
+    return pl.concat([frame, block.cast(dict(frame.schema))]).lazy()
+
+
+@pytest.mark.parametrize("written", [0.0, 0.25, 0.5])
+def test_a_file_that_leaves_out_its_reference_calls_gets_no_population(tmp_path: Path, written: float) -> None:
+    """Its written sites cover over half of the panel, yet they are the sites where the person differs."""
+    from just_prs.ancestry_adapter import infer_ancestry
+
+    md = tmp_path / "ancestry"
+    _info, freqB, p = _build_synthetic_model(md)
+    eas = RNG.binomial(2, freqB[:, None]).astype(np.int8).flatten()
+    everything = _genotypes_lf(eas, p).collect()
+    reference = everything.filter(pl.col("GT") == "0/0")
+    kept = pl.concat([
+        everything.filter(pl.col("GT") != "0/0"),
+        reference.sample(round(reference.height * written), seed=1),
+    ])
+    for resolution in ("superpop", "population"):
+        result = infer_ancestry(md, _all_sites(kept), panel="1000g", build="GRCh38", resolution=resolution)
+        assert (result.superpopulation, result.fine_population, result.confidence) == ("UNKNOWN", None, 0.0)
+        assert result.coverage == pytest.approx(kept.height / p)
+    complete = infer_ancestry(md, _all_sites(everything), panel="1000g", build="GRCh38")
+    assert complete.superpopulation == "EAS" and complete.coverage == 1.0
+
+
 def test_a_partial_vcf_gets_no_consensus(tmp_path: Path) -> None:
     from just_prs.ancestry_adapter import infer_panels
 

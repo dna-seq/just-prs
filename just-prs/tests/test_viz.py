@@ -341,13 +341,13 @@ def test_infer_vcf_ancestry_reads_fingerprint_cache(tmp_path) -> None:
 
     fp = _vcf_fingerprint(vcf)
     cache = _load_result_cache(cache_dir)
-    cache[f"__ancestry__GRCh38_{fp}"] = {
+    cache[f"__ancestry2__GRCh38_{fp}"] = {
         "superpopulation": "EAS",
         "confidence": 0.93,
         "fine_population": "CHB",
         "fine_confidence": 0.71,
     }
-    cache[f"__ancestry__GRCh37_{fp}"] = {
+    cache[f"__ancestry2__GRCh37_{fp}"] = {
         "superpopulation": "UNKNOWN", "confidence": 0.0,
         "fine_population": None, "fine_confidence": None,
     }

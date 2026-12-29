@@ -986,7 +986,7 @@ def compute(
         for r in results:
             r.sample_ancestry = sample_anc
         if sample_anc is None:
-            console.print("[yellow]Sample ancestry: UNKNOWN (no model available or coverage too low).[/yellow]")
+            console.print("[yellow]Sample ancestry: UNKNOWN (no model available, or the file has too few of the panel's sites, or leaves out its reference calls).[/yellow]")
         else:
             fine = ""
             if sample_anc.fine_population:
@@ -1763,7 +1763,8 @@ def _infer_vcf_ancestry(
     unavailable — callers fall back to EUR.
     """
     fp = _vcf_fingerprint(vcf_path)
-    key = f"__ancestry__{sample_build}_{fp}"
+    # "2": calls made before files without their reference calls were refused are not reused.
+    key = f"__ancestry2__{sample_build}_{fp}"
     cache_data = _load_result_cache(cache_dir)
     hit = cache_data.get(key)
     # "fine_confidence" marks the current cache format; entries written before
@@ -1806,7 +1807,7 @@ def _infer_vcf_ancestry(
 
     if inference.superpopulation == "UNKNOWN":
         console.print(
-            "[yellow]Ancestry could not be determined (coverage below the floor); "
+            "[yellow]Ancestry could not be determined (the file has too few of the panel's sites, or leaves out its reference calls); "
             "using the EUR reference. Pass --ancestry to set it explicitly.[/yellow]"
         )
         return None

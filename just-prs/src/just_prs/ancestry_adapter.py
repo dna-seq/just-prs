@@ -150,6 +150,31 @@ def _panel_input(loaded: Loaded, model_dir: Path, panel: str) -> Loaded:
     return loaded.model_copy(update={"calls": calls})
 
 
+# A file whose gaps are unknown is read at its written sites alone, which is a fair sample of the
+# genome only if it writes its reference calls too. In a complete genome 43 to 50 % of the panel's
+# called sites are homozygous reference (each of the 3,202 people of 1000G, 1000g panel, 2026-12-29).
+# A smaller share means the file wrote the sites where this person differs and dropped the rest, as a
+# gVCF with <*> on only some records does, and just-vcf 0.2 then names a group from the difference alone.
+MIN_REFERENCE_CALL_SHARE = 0.4
+
+
+def _refusal(sample: Loaded, n_sites: int, check_absence: bool) -> tuple[str, float] | None:
+    """Why the file's records at the panel's sites are no fair sample of the genome, with the share."""
+    family, absence = sample.facets.select("family", "absence_means").collect().row(0)
+    if family == "genotype_table":
+        return None
+    if absence == "weak_reference":
+        share = sample.calls.select(pl.struct("chrom", "pos").n_unique()).collect().item() / n_sites
+        return ("not_a_whole_genome", share) if check_absence and share < MIN_WHOLE_GENOME_SITE_SHARE else None
+    letters = pl.col("gt_alleles")
+    called = sample.calls.filter(letters.list.len() > 0, ~letters.list.eval(pl.element().is_null()).list.any())
+    reference = (letters.list.n_unique() == 1) & (letters.list.first() == pl.col("source_ref"))
+    n_called, n_reference = called.select(pl.len(), reference.sum()).collect().row(0)
+    if n_called == 0 or n_reference / n_called >= MIN_REFERENCE_CALL_SHARE:
+        return None
+    return "reference_calls_missing", n_reference / n_called
+
+
 def project(loaded: Loaded, model_dir: Path, panel: str, resolution: str,
             coverage_floor: float | None = None, *, check_absence: bool = True) -> AncestryEstimate:
     """One panel's estimate. ``check_absence=False`` takes the caller's word that gaps mean reference."""
@@ -159,20 +184,24 @@ def project(loaded: Loaded, model_dir: Path, panel: str, resolution: str,
         coverage_floor = ancestry.DEFAULT_COVERAGE_FLOOR
     with start_action(action_type="ancestry:infer", panel=panel, resolution=resolution) as action:
         sample = _panel_input(loaded, model_dir, panel)
-        assembly, absence = sample.facets.select("assembly_label", "absence_means").collect().row(0)
+        assembly = sample.facets.select("assembly_label").collect().item()
         sites_path = panel_paths(model_dir, panel, assembly)["sites"]
-        if check_absence and absence == "weak_reference" and sites_path.exists():
+        if sites_path.exists():
             n_sites = pl.scan_parquet(sites_path).select(pl.len()).collect().item()
-            share = sample.calls.select(pl.struct("chrom", "pos").n_unique()).collect().item() / n_sites
-            if share < MIN_WHOLE_GENOME_SITE_SHARE:
-                # The records alone are no sample of the genome either (they are the sites where
-                # this person differs from the reference), so no call is made from them.
-                action.log(message_type="ancestry:not_a_whole_genome", site_share=round(share, 4))
+            refusal = _refusal(sample, n_sites, check_absence)
+            if refusal is not None:
+                reason, share = refusal
+                action.log(message_type=f"ancestry:{reason}", site_share=round(share, 4))
+                # Gaps count as unknown, so the reported coverage is what the file wrote, and no
+                # coverage is enough.
                 sample = sample.model_copy(update={
                     "facets": sample.facets.with_columns(pl.lit("unknown").alias("absence_means")),
                 })
-                coverage_floor = max(coverage_floor, MIN_WHOLE_GENOME_SITE_SHARE)
-        return ancestry.infer_ancestry(sample, model_dir, panel, resolution=resolution, coverage_floor=coverage_floor)
+                coverage_floor = float("inf")
+        # The jackknife's error bars reach no result of ours and took 5 of a call's 7 seconds.
+        return ancestry.infer_ancestry(
+            sample, model_dir, panel, resolution=resolution, coverage_floor=coverage_floor, jackknife=False,
+        )
 
 
 def inference_result(estimate: AncestryEstimate, resolution: str, model_dir: Path) -> AncestryInference:
@@ -283,7 +312,8 @@ def infer_panels(
         return loaded_from_genotypes(frame_for_build(frame, build, assembly), assembly)
 
     estimates = [project(sample(assembly), directory, panel, resolution) for panel, assembly in panels.items()]
-    if include_prive and prive_available(directory / "prive"):
+    # Privé's sites have no measured limits of their own: a file every panel refused is refused there too.
+    if include_prive and prive_available(directory / "prive") and any(e.estimate for e in estimates):
         estimates.append(prive_estimate(sample(ancestry.PRIVE_ASSEMBLY), directory / "prive"))
     return combined_result(estimates, resolution, directory)
 

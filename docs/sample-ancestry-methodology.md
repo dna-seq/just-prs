@@ -55,6 +55,16 @@ does not extend a block start across its interval. Absent sites stay unknown.
 Coverage counts sites used, including sites read as reference by absence.
 Below the panel coverage floor the call is `UNKNOWN`.
 
+**A file that leaves out its reference calls gets no call** (2026-12-29). When a file's gaps are unknown (a gVCF, or
+any `<*>` record), only its written sites are read. If it wrote the sites where the person differs from the reference
+and dropped the rest, those sites can cover over half of the panel and still be a tilted sample. In a complete genome
+43.5 to 50.1% of the called sites of the 1000G panel are homozygous reference (all 3,202 people); below 40% the call is
+`UNKNOWN`. What a tilted file costs: just-vcf's lead measured 11 of 56 real people in the wrong broad group on the
+1000G panel and 7 on HGDP+1kGP. Among 78 people of the 1000G panel itself, each left out of the vote, no broad group
+changed, but wrong fine cohorts rose from 26 to 37%; that test is lenient, since they helped build the panel. A
+variant-only whole genome is not affected: its gaps are read as reference. Arrays are exempt. Privé joins a consensus
+only when some panel answered; its own command (`--mode prive`) has no such check until just-vcf's fix.
+
 ## Panels and portability
 
 Dagster runs PLINK2 for LD pruning at build time and calls

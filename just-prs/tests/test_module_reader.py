@@ -742,7 +742,7 @@ class TestModuleCli:
         assert run.exit_code == 1 and "manifest.json" in run.output
 
 
-# --- the compiler's reference examples for score readers (RM681, just-dna-compiler 0.14.2; compiled by 0.15.0) ---
+# --- the compiler's reference examples for score readers (RM681, just-dna-compiler 0.14.2; compiled by 0.15.3) ---
 
 
 OVERRIDE_SITE = ("9", 22096056)

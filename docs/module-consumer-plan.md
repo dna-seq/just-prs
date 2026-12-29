@@ -162,7 +162,7 @@ metaprs_cad; the compiler's local build output, so no test reads them).
 - **Tests:** the compiler publishes no compiled module yet (its S265, 2026-12-24). Its advice, taken: vendor
   `reference_examples/hirisplex/` and `reference_examples/metaprs_cad/` (authored text: YAML and CSV, no parquet)
   from just-dna-compiler tag v0.13.1 (refreshed from v0.14.2 on 2026-12-26, with its two reader examples; byte-identical at v0.15.0) into
-  `just-prs/tests/fixtures/modules/` (`data/` is gitignored), add `just-dna-compiler==0.13.1` (0.14.2 since, 0.15.0 from 2026-12-27) to the dev group (polars, pyyaml, typer), and compile them in a session fixture. hirisplex checks the
+  `just-prs/tests/fixtures/modules/` (`data/` is gitignored), add `just-dna-compiler==0.13.1` (0.14.2 since, 0.15.0 from 2026-12-27, 0.15.3 from 2026-12-29) to the dev group (polars, pyyaml, typer), and compile them in a session fixture. hirisplex checks the
   multinomial path against A6's printed probabilities; metaprs_cad checks an identity model and a bound model with no
   overrides (`catalog_identical: true`, effective terms = base, `effective_signature` reproduced). No example has
   overrides or score references until the compiler's RM681, so the test builds one: a copy of metaprs_cad with five

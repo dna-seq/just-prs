@@ -8,7 +8,6 @@ authors = [
 ]
 requires-python = ">=3.13"
 dependencies = [
-    "polars-bio>=0.35.1",
     "typer>=0.27.2",
     "rich>=15.0.0",
     "httpx>=0.28.1",

@@ -35,7 +35,7 @@ results = catalog.compute_prs_batch(
 
 ## VCF normalization (`just_prs.normalize`)
 
-`normalize_vcf()` reads a VCF file via polars-bio, normalizes column names, strips the `chr` prefix from chromosomes, computes a sorted `genotype` List[Str] from the GT field, applies configurable quality filters, and writes a zstd-compressed Parquet file. The returned path can be loaded as a LazyFrame for PRS computation.
+`normalize_vcf()` reads a VCF file through just-vcf, normalizes column names, strips the `chr` prefix from chromosomes, computes a sorted `genotype` List[Str] from the GT field, applies configurable quality filters, and writes a zstd-compressed Parquet file. The returned path can be loaded as a LazyFrame for PRS computation.
 
 ```python
 from pathlib import Path

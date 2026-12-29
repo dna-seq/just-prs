@@ -13,6 +13,7 @@ from just_prs.sample_scores.fingerprints import local_strand_flips_path, scoring
 from just_prs.sample_scores.identity import resolve_sample
 from just_prs.sample_scores.models import (
     DEFAULT_SAMPLE_SCORES_REPO,
+    SCORE_ALGORITHM_VERSION,
     ComputationSource,
     PrecomputedPolicy,
     ScoreProfile,
@@ -75,7 +76,7 @@ def lookup_precomputed_prs(
     """Return a published ``PRSResult`` when identity, profile, and provenance match.
 
     Returns None on any miss (unknown genome, profile mismatch, fingerprint
-    mismatch, missing local/HF dataset). Never writes an unknown genome.
+    mismatch, a row of another ``SCORE_ALGORITHM_VERSION``, missing local/HF dataset). Never writes an unknown genome.
     """
     root = cache_dir if cache_dir is not None else resolve_cache_dir()
     repo_id = os.environ.get("PRS_SAMPLE_SCORES_REPO") or repo_id
@@ -155,6 +156,15 @@ def lookup_precomputed_prs(
         if row is None:
             return None
         if row.sample_genotype_sha256 != sample.genotype_sha256_v1:
+            return None
+        if row.score_algorithm_version != SCORE_ALGORITHM_VERSION:
+            # Scored by an engine that computes something else today: compute it instead.
+            log_message(
+                message_type="sample_scores:other_algorithm_version",
+                pgs_id=pgs_id,
+                published=row.score_algorithm_version,
+                current=SCORE_ALGORITHM_VERSION,
+            )
             return None
         return row.to_prs_result(repo_id=repo_id)
 

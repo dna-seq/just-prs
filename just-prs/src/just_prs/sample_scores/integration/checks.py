@@ -28,7 +28,7 @@ from just_prs.sample_scores.integration.models import (
     MODEL_ANALYSIS_PRIMARY_KEY,
     TRAIT_SUMMARY_PRIMARY_KEY,
 )
-from just_prs.sample_scores.integration.pins import SUPERPOPULATIONS
+from just_prs.sample_scores.integration.pins import RUNTIME_SCORE_ALGORITHM_VERSION, SUPERPOPULATIONS
 from just_prs.sample_scores.integration.staging import work_cache_dir
 from just_prs.sample_scores.models import EXPECTED_PUBLIC_SAMPLE_ANCESTRY, PRIVATE_INGEST_ALIASES
 from just_prs.scoring import parquet_cache_is_readable
@@ -69,6 +69,7 @@ def validate_staged_sources(cache_dir: Path) -> list[str]:
         work,
         expected_pgs_ids=catalog_ids,
         require_ancestry=True,
+        score_algorithm_version=RUNTIME_SCORE_ALGORITHM_VERSION,
     )
     if not report.passed:
         issues.extend(report.issues)

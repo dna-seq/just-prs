@@ -13,6 +13,8 @@ CATALOG_REPO = "just-dna-seq/pgs-catalog"
 PERCENTILES_REPO = "just-dna-seq/prs-percentiles"
 
 SAMPLE_SCORES_REVISION = "1248dc9223f131c953af8d90a08e2472685d8fec"
+# The engine version that revision's runtime rows were scored with. Move both together.
+RUNTIME_SCORE_ALGORITHM_VERSION = "1"
 EVIDENCE_PARENT_REVISION = "d575527f1767fe199dc90ea8b50eb286bce965e5"
 CATALOG_REVISION = "6b3c5ba5c8adf6156f41cfe561a80da6e024e392"
 PERCENTILES_REVISION = "4fa0b067ebd19aac815042570067ba14df521401"

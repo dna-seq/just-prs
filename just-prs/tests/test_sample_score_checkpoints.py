@@ -17,7 +17,7 @@ from just_prs.sample_scores.checkpoints import (
     write_runtime_part,
 )
 from just_prs.sample_scores.completeness import CompletenessError, validate_runtime_results
-from just_prs.sample_scores.models import RESTORED_PROFILE_ID, UNRESTORED_PROFILE_ID
+from just_prs.sample_scores.models import RESTORED_PROFILE_ID, SCORE_ALGORITHM_VERSION, UNRESTORED_PROFILE_ID
 from just_prs.sample_scores.store import write_samples
 from just_prs.sample_scores.models import SampleRecord
 from just_prs.sample_scores.publish import RuntimeResultRow
@@ -56,7 +56,7 @@ def _meta(pgs_ids: list[str], n_rows: int, key: str | None = None) -> Checkpoint
     return CheckpointMeta(
         checkpoint_key=key or make_checkpoint_key(
             score_profile_id=UNRESTORED_PROFILE_ID,
-            score_algorithm_version="1",
+            score_algorithm_version=SCORE_ALGORITHM_VERSION,
             genome_build="GRCh38",
             pgs_ids=pgs_ids,
             scoring_set_fp="s" * 64,
@@ -95,10 +95,11 @@ def test_truncated_part_is_quarantined_and_recomputed(tmp_path: Path) -> None:
     assert completed_pgs_for_profile(tmp_path, UNRESTORED_PROFILE_ID) == {"PGS000001"}
 
 
-def test_a_part_of_an_older_schema_is_rescored(tmp_path: Path) -> None:
-    """Parts written before B4 hold statistics over every row with a frequency: never reused."""
+@pytest.mark.parametrize("older", [{"schema_version": 1}, {"score_algorithm_version": "1"}])
+def test_a_part_of_an_older_schema_or_engine_is_rescored(tmp_path: Path, older: dict[str, object]) -> None:
+    """Never reused, and never counted as done: its scores would then not be rescored at all."""
     sample = _sample()
-    old = _meta(["PGS000001"], 1).model_copy(update={"schema_version": 1})
+    old = _meta(["PGS000001"], 1).model_copy(update=older)
     write_runtime_part([_runtime_row(sample)], tmp_path, old)
     discovery = discover_valid_parts(tmp_path, [UNRESTORED_PROFILE_ID])
     assert discovery.stale == [old.checkpoint_key]

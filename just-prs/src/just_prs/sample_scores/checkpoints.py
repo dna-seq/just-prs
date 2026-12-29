@@ -300,6 +300,11 @@ def discover_valid_parts(
                 _quarantine(parquet, cache_dir, kind=kind, reason="old_part_schema")
                 discovery.stale.append(meta.checkpoint_key)
                 continue
+            if meta.score_algorithm_version != SCORE_ALGORITHM_VERSION:
+                # Left in place it would count its scores as done, and none would be rescored.
+                _quarantine(parquet, cache_dir, kind=kind, reason="old_score_algorithm")
+                discovery.stale.append(meta.checkpoint_key)
+                continue
             if expected_keys is not None and meta.checkpoint_key not in expected_keys:
                 discovery.stale.append(meta.checkpoint_key)
                 continue

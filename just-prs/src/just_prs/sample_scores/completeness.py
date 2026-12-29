@@ -160,6 +160,7 @@ def validate_runtime_results(
     expected_checkpoint_keys: set[str] | None = None,
     current_scoring_fingerprints: dict[str, str] | None = None,
     require_ancestry: bool = False,
+    score_algorithm_version: str = SCORE_ALGORITHM_VERSION,
 ) -> CompletenessReport:
     """Assert the compacted runtime table is a complete, publishable matrix."""
     issues: list[str] = []
@@ -248,7 +249,7 @@ def validate_runtime_results(
                         f"(examples {stale[:5]})"
                     )
 
-        algo = frame.filter(pl.col("score_algorithm_version") != SCORE_ALGORITHM_VERSION)
+        algo = frame.filter(pl.col("score_algorithm_version") != score_algorithm_version)
         if algo.height:
             issues.append("score_algorithm_version mismatch")
 

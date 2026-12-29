@@ -30,9 +30,11 @@ from just_prs.sample_scores import (
     write_runtime_results,
     write_samples,
 )
+from just_prs.sample_scores.fingerprints import scoring_file_fingerprint
 from just_prs.sample_scores.models import SCORE_PROFILES
 from just_prs.sample_scores.models import PRIVATE_INGEST_ALIASES, published_aliases
 from just_prs.sample_scores.publish import PUBLIC_SAMPLE_SPECS
+from just_prs.scoring import scoring_parquet_path
 
 
 def _genotypes() -> pl.DataFrame:
@@ -163,7 +165,6 @@ def test_match_score_profile_wgs_only() -> None:
 
 
 def test_scoring_file_fingerprint_is_bytes_not_rows(tmp_path: Path) -> None:
-    from just_prs.sample_scores.fingerprints import scoring_file_fingerprint
 
     path = tmp_path / "PGS000001_hmPOS_GRCh38.parquet"
     pl.DataFrame({
@@ -315,6 +316,36 @@ def test_canonical_sample_id_maps_oksana_only() -> None:
     assert canonical_sample_id("Anton") == "anton"
     assert canonical_sample_id("mom") == "o-mom"
     assert canonical_sample_id("stranger") == "stranger"
+
+
+def test_a_result_of_another_engine_version_is_computed_not_served(tmp_path: Path) -> None:
+    """The bug: the table published in 2026-08 (just-prs 0.9.0) was served after the engines changed.
+
+    Neither the scoring file's fingerprint nor its absence says so, in the lookup's two shapes.
+    """
+    vcf = tmp_path / "anton.vcf"
+    vcf.write_bytes(b"anton-source")
+    sample = _sample(source_sha256(vcf), genotype_sha256_v1(_genotypes()))
+    write_samples([sample], tmp_path)
+    scores = tmp_path / "scores"
+    scores.mkdir()
+    keys = {"pgs_id": "PGS000001", "vcf_path": vcf, "cache_dir": tmp_path}
+    fresh = PRSResult(pgs_id="PGS000001", score=9.0, variants_matched=1, variants_total=1, match_rate=1.0)
+    for scoring_file_is_local in (False, True):
+        fingerprint = "fp1"
+        if scoring_file_is_local:
+            path = scoring_parquet_path("PGS000001", scores, "GRCh38")
+            pl.DataFrame({"rsID": ["rs1"], "effect_allele": ["A"], "effect_weight": [0.1]}).write_parquet(path)
+            fingerprint = scoring_file_fingerprint(path)
+        row = _runtime_row(sample, fingerprint)
+        write_runtime_results([row], tmp_path)
+        assert lookup_precomputed_prs(**keys, pull=False) is not None
+        write_runtime_results([row.model_copy(update={"score_algorithm_version": "1"})], tmp_path)
+        assert lookup_precomputed_prs(**keys, pull=False) is None
+        auto = resolve_official_prs(policy=PrecomputedPolicy.AUTO, compute=lambda: fresh, **keys)
+        assert (auto.score, auto.computation_source) == (9.0, ComputationSource.COMPUTED.value)
+        with pytest.raises(PrecomputedMiss):
+            resolve_official_prs(policy=PrecomputedPolicy.REQUIRE, compute=lambda: fresh, **keys)
 
 
 def test_private_and_unknown_labels_are_not_published() -> None:

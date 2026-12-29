@@ -10,7 +10,18 @@ from just_prs.models import PRSResult
 from just_prs.normalize import VcfFilterConfig
 
 HASH_SCHEMA_VERSION = 1
-SCORE_ALGORITHM_VERSION = "1"
+SCORE_ALGORITHM_VERSION = "2"
+"""What the engines compute for one genome, one scoring file and one profile.
+
+Raise it in the commit that changes any number a runtime row carries: a published row of another
+version is never served (``lookup_precomputed_prs``), and a checkpoint part of another version is
+rescored. The scoring fingerprint cannot do this: it follows the file, not the engine.
+
+* ``"1"``: just-prs 0.9.0, the table published in 2026-08.
+* ``"2"``: 0.12.12. Never raised in between, though these changed scores: allele-aware matching
+  (375c377), one-copy X, Y and MT (743a9b4, fce5e26), strand flips (#16), statistics over the matched
+  terms (B4), dominant and recessive rows (#23).
+"""
 NORMALIZATION_PROFILE_ID = "public-wgs-pass-v1"
 DEFAULT_SAMPLE_SCORES_REPO = "just-dna-seq/prs-sample-scores"
 ANCESTRY_INFERENCE_VERSION = "1000g-knn-v2"

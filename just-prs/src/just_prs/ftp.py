@@ -42,6 +42,31 @@ METADATA_FILES: dict[str, str] = {
     "cohorts": "pgs_all_metadata_cohorts.csv",
 }
 
+_FETCH_ATTEMPTS = 3
+
+
+def _fetch_bytes(url: str) -> bytes:
+    """The whole body of ``url``, retried when EBI refuses the connection or cuts the transfer.
+
+    The body is complete before anything parses it. Polars reading straight from the remote file
+    turns a cut transfer into a Rust ``PanicException``, a ``BaseException`` no caller's
+    ``except Exception`` catches; here the last attempt's own exception is raised. A timeout is
+    not retried: it already waited, and offline it would only wait again.
+    """
+    for attempt in range(1, _FETCH_ATTEMPTS + 1):
+        try:
+            with fsspec.open(url, "rb") as remote:
+                return remote.read()
+        except TimeoutError:
+            raise
+        except Exception as exc:
+            log_message(
+                message_type="ftp:fetch_failed", url=url, attempt=attempt, error=f"{type(exc).__name__}: {exc}"
+            )
+            if attempt == _FETCH_ATTEMPTS:
+                raise
+            time.sleep(2 ** (attempt - 1))
+    raise AssertionError("unreachable")
 
 
 def list_all_pgs_ids() -> list[str]:
@@ -51,8 +76,8 @@ def list_all_pgs_ids() -> list[str]:
         List of PGS ID strings (e.g. ['PGS000001', 'PGS000002', ...])
     """
     with start_action(action_type="ftp:list_all_pgs_ids"):
-        with fsspec.open(PGS_SCORES_LIST_URL, "rt") as f:
-            return [line.strip() for line in f if line.strip()]
+        lines = _fetch_bytes(PGS_SCORES_LIST_URL).decode("utf-8").splitlines()
+        return [line.strip() for line in lines if line.strip()]
 
 
 def _atomic_write_parquet(df: pl.DataFrame, dest: Path) -> None:
@@ -121,7 +146,8 @@ def download_metadata_sheet(
         filename = METADATA_FILES[sheet]
         url = f"{PGS_METADATA_BASE}/{filename}"
 
-        with fsspec.open(url, "rt") as f:
+        # Read as text, as before: newlines inside quoted cells are normalised.
+        with io.TextIOWrapper(io.BytesIO(_fetch_bytes(url)), encoding="utf-8") as f:
             df = pl.read_csv(f, infer_schema_length=10000, null_values=["", "NA", "None"])
 
         _atomic_write_parquet(df, output_path)
@@ -184,9 +210,8 @@ def stream_scoring_file(
         genome_build=genome_build,
     ):
         url = _scoring_url(pgs_id, genome_build)
-        with fsspec.open(url, "rb") as raw:
-            with gzip.open(raw, "rt") as gz:
-                data_lines = [line for line in gz if not line.startswith("#")]
+        with gzip.open(io.BytesIO(_fetch_bytes(url)), "rt", encoding="utf-8") as gz:
+            data_lines = [line for line in gz if not line.startswith("#")]
 
         tsv_content = "".join(data_lines)
 

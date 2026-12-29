@@ -9,6 +9,7 @@ from eliot import start_action
 
 from just_prs.sample_scores.models import (
     DEFAULT_SAMPLE_SCORES_REPO,
+    SCORE_ALGORITHM_VERSION,
     RuntimeResultRow,
     SampleAncestryRecord,
     SampleRecord,
@@ -91,6 +92,26 @@ def write_runtime_results(
     )
     frame.write_parquet(path)
     return path
+
+
+def has_current_runtime_row(
+    *, pgs_id: str, scoring_build: str, score_profile_id: str, cache_dir: Path | None = None,
+) -> bool:
+    """Whether any genome has a published ok row of this score made by today's engine."""
+    path = runtime_results_path(cache_dir)
+    if not parquet_cache_is_readable(path):
+        return False
+    return not (
+        pl.scan_parquet(path)
+        .filter(
+            pl.col("pgs_id") == pgs_id,
+            pl.col("scoring_build") == scoring_build,
+            pl.col("score_profile_id") == score_profile_id,
+            pl.col("status") == "ok",
+            pl.col("score_algorithm_version") == SCORE_ALGORITHM_VERSION,
+        )
+        .head(1).collect().is_empty()
+    )
 
 
 def lookup_runtime_row(

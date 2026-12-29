@@ -21,6 +21,7 @@ from just_prs.sample_scores.models import (
 )
 from just_prs.sample_scores.store import (
     ensure_local_dataset,
+    has_current_runtime_row,
     load_samples,
     lookup_runtime_row,
 )
@@ -107,6 +108,12 @@ def lookup_precomputed_prs(
         samples = load_samples(root)
         if not samples:
             return None
+        # Before the genome is hashed, which reads every row of it: with no row of this score by
+        # today's engine, whose genome it is cannot matter.
+        if not has_current_runtime_row(
+            pgs_id=pgs_id, scoring_build=genome_build, score_profile_id=profile.score_profile_id, cache_dir=root,
+        ):
+            return None
 
         source = Path(vcf_path) if vcf_path else None
         if source is not None and source.suffix == ".parquet":
@@ -158,13 +165,6 @@ def lookup_precomputed_prs(
         if row.sample_genotype_sha256 != sample.genotype_sha256_v1:
             return None
         if row.score_algorithm_version != SCORE_ALGORITHM_VERSION:
-            # Scored by an engine that computes something else today: compute it instead.
-            log_message(
-                message_type="sample_scores:other_algorithm_version",
-                pgs_id=pgs_id,
-                published=row.score_algorithm_version,
-                current=SCORE_ALGORITHM_VERSION,
-            )
             return None
         return row.to_prs_result(repo_id=repo_id)
 

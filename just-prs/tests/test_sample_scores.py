@@ -348,6 +348,24 @@ def test_a_result_of_another_engine_version_is_computed_not_served(tmp_path: Pat
             resolve_official_prs(policy=PrecomputedPolicy.REQUIRE, compute=lambda: fresh, **keys)
 
 
+def test_a_genome_is_not_hashed_when_no_published_row_could_match(tmp_path: Path) -> None:
+    """Hashing reads every row of the genome, and the UI looks up once per score.
+
+    The frame here cannot be hashed (no ``ref``), so a lookup that tries raises.
+    """
+    sample = _sample("a" * 64, "b" * 64)
+    write_samples([sample], tmp_path)
+    unhashable = pl.LazyFrame({"chrom": ["1"], "pos": [1]})
+    keys = {"genotypes_lf": unhashable, "cache_dir": tmp_path, "pull": False}
+    row = _runtime_row(sample)
+    write_runtime_results([row.model_copy(update={"score_algorithm_version": "1"})], tmp_path)
+    assert lookup_precomputed_prs(pgs_id="PGS000001", **keys) is None
+    write_runtime_results([row], tmp_path)
+    assert lookup_precomputed_prs(pgs_id="PGS000002", **keys) is None
+    with pytest.raises(ValueError, match="missing columns"):
+        lookup_precomputed_prs(pgs_id="PGS000001", **keys)
+
+
 def test_private_and_unknown_labels_are_not_published() -> None:
     assert is_publication_allowed("anton") is True
     assert is_publication_allowed("livia") is True

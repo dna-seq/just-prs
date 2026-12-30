@@ -7,6 +7,7 @@ shape must read the same through the table as through it.
 from itertools import product
 from pathlib import Path
 
+import numpy as np
 import polars as pl
 import pytest
 
@@ -17,7 +18,7 @@ from just_prs.prs import (
     GenotypeInputMode, _normalize_scoring_columns, compute_prs, compute_prs_duckdb, prepare_reference_universe,
 )
 from just_prs.prs_catalog import PRSCatalog
-from just_prs.reference import match_scoring_to_pvar
+from just_prs.reference import compute_reference_prs_polars, match_scoring_to_pvar
 from just_prs.sample_scores.fingerprints import reference_universe_fingerprint
 from just_prs.strand import apply_strand_flips, decide_strand_flips, normalized_rows_for_flips
 
@@ -251,7 +252,8 @@ def test_the_curve_is_compared_with_the_rows_it_counted(
     scoring.write_parquet(scoring_path)
     rows = _normalize_scoring_columns(pl.scan_parquet(scoring_path)).collect()
     flat = panel.with_columns(pl.col("chrom").replace({"PAR1": "X"}))
-    counted = set(match_scoring_to_pvar(flat, rows).filter("counts_row")["effect_weight"])
+    own = match_scoring_to_pvar(flat, rows).filter("counts_row")
+    counted = set(own["effect_weight"])
     # Heterozygous at every place, so a row outside the curve is a scored call there too.
     places = scoring.select(pl.col("hm_chr").alias("chrom"), pl.col("hm_pos").alias("pos")).unique().sort("chrom", "pos")
     person = places.with_columns(pl.lit("A").alias("ref"), pl.lit("G").alias("alt"), pl.lit("0/1").alias("GT"), pl.lit(["A", "G"]).alias("genotype"))
@@ -278,10 +280,20 @@ def test_the_curve_is_compared_with_the_rows_it_counted(
                               reference_universe=prepare_reference_universe(path), **common)
     scored = [(w, d) for w, d in pl.read_parquet(out).select("effect_weight", "dosage").iter_rows() if d is not None]
     left_out = [w for w, _ in scored if w not in counted]
+    # On the curve the person's A>G is that change or none. Not compared: a record from another
+    # REF, and a PAR place, whose REF the universe does not have from the panel. A row that names
+    # no other allele loses a copy of its REF to any ALT of the kind (SNV or not) it is taken for.
+    names_other = pgs_id != "PGS900002"
+    on_curve = {
+        w: (float(alt == "G") if is_alt else 2.0 - ((alt == "G") if names_other else is_snv))
+        for w, ref, alt, is_alt, is_snv in own.filter(pl.col("chrom") == "1")
+        .select("effect_weight", "REF", "ALT", "effect_is_alt", "effect_is_snv").iter_rows()
+        if ref == "A"
+    }
     assert left_out and (len(left_out) < len(scored)) == bool(counted)
     for result in results:
         assert result.score == pytest.approx(sum(w * d for w, d in scored))
-        assert result.panel_score == pytest.approx(sum(w * d for w, d in scored if w in counted))
+        assert result.panel_score == pytest.approx(sum(w * on_curve.get(w, d) for w, d in scored if w in counted))
         assert result.variants_outside_panel == len(left_out)
         assert result.weight_mass_outside_panel == pytest.approx(sum(left_out))
 
@@ -336,3 +348,115 @@ def test_a_place_labelled_fasta_is_not_proof_that_the_panel_lacks_it(tmp_path: P
         )
         assert (result.variants_outside_panel, result.weight_mass_outside_panel) == (1, 4.0)
         assert result.score - result.panel_score == pytest.approx(8.0)
+
+
+EVENT_SITES: dict[int, list[tuple[str, str]]] = {
+    100: [("A", "G")],
+    200: [("C", "T"), ("C", "CT")],
+    300: [("T", "TTTTA"), ("TTTTA", "T")],  # #24's place: an insertion and a deletion of the same letters
+    400: [("G", "A"), ("GA", "G"), ("GAA", "G")],
+    600: [("TAC", "T"), ("T", "C"), ("T", "G")],
+    900: [("CAA", "C"), ("CA", "C"), ("C", "CA")],
+}
+EVENT_ALLELES = ("A", "C", "G", "T", "CT", "GA", "GAA", "TAC", "TTTTA", "CA", "CAA", "CAAA")
+
+
+def _written(records: list[tuple[str, str]], first: int | None, second: int | None, joined: bool) -> list[tuple[str, str, str]]:
+    """One person's two alleles at a place as a caller writes them: a record each, or one that joins them."""
+    called = sorted({i for i in (first, second) if i is not None})
+    if not joined:
+        return [(*records[i], "1/1" if first == second else "0/1") for i in called]
+    if not called:
+        return []
+    longest = max((records[i][0] for i in called), key=len)
+    alts = [records[i][1] + longest[len(records[i][0]):] for i in called]
+    number = {None: 0, **{i: n for n, i in enumerate(called, 1)}}
+    return [(longest, ",".join(alts), "/".join(str(n) for n in sorted((number[first], number[second]))))]
+
+
+@pytest.mark.parametrize("joined", [False, True])
+@pytest.mark.parametrize("pgs_id", ["PGS900001", "PGS900002"])
+def test_a_member_of_the_panel_gets_the_score_the_curve_gave_them(tmp_path: Path, pgs_id: str, joined: bool) -> None:
+    """#24: the reader's record was matched by its letters, so a deletion was read as the insertion's reverse.
+
+    Ground truth is ``compute_reference_prs_polars`` on a panel of people who carry every pair of
+    alleles the places have; each of them, read from a file of their own, must score the same.
+    """
+    pgenlib = pytest.importorskip("pgenlib")
+    zstd = pytest.importorskip("zstandard")
+    people = [(a, b) for a in range(4) for b in range(a, 4)]  # 0 is the reference
+    records = [(pos, i, ref, alt) for pos, site in EVENT_SITES.items() for i, (ref, alt) in enumerate(site)]
+    allele = {(n, pos): tuple(None if x == 0 or x > len(site) else x - 1 for x in pair)
+              for n, pair in enumerate(people) for pos, site in EVENT_SITES.items()}
+    directory = tmp_path / "panel"
+    directory.mkdir()
+    stem = directory / "GRCh38_tiny_ALL"
+    with pgenlib.PgenWriter(str(stem.with_suffix(".pgen")).encode(), len(people), variant_ct=len(records), nonref_flags=False) as writer:
+        for pos, i, _, _ in records:
+            writer.append_biallelic(np.array([allele[n, pos].count(i) for n in range(len(people))], dtype=np.int8))
+    lines = "".join(f"1\t{pos}\t1:{pos}:{ref}:{alt}\t{ref}\t{alt}\n" for pos, _, ref, alt in records)
+    Path(f"{stem}.pvar.zst").write_bytes(zstd.ZstdCompressor().compress(f"#CHROM\tPOS\tID\tREF\tALT\n{lines}".encode()))
+    stem.with_suffix(".psam").write_text("#IID\tSEX\tSuperPop\tPopulation\n" + "".join(f"p{n}\t2\tEUR\tCEU\n" for n in range(len(people))))
+
+    pairs = [(pos, e, o) for pos in EVENT_SITES for e, o in product(EVENT_ALLELES, EVENT_ALLELES) if e != o]
+    scoring = pl.DataFrame(pairs, schema=["hm_pos", "effect_allele", "other"], orient="row").with_row_index("n").select(
+        pl.lit("1").alias("hm_chr"), pl.col("hm_pos").cast(pl.Int64), "effect_allele",
+        pl.col("other").alias("other_allele" if pgs_id == "PGS900001" else "hm_inferOtherAllele"),
+        (pl.col("n") + 1).cast(pl.Float64).sqrt().alias("effect_weight"),
+    )
+    if pgs_id == "PGS900002":
+        # Known gap: on its REF, with no other allele named, the counted record is the place's SNV
+        # if it has one. The table does not say which, so the row's inferred allele is believed.
+        snv_from = [(pos, ref) for pos, _, ref, alt in records if len(ref) == len(alt) == 1]
+        any_from = [(pos, ref) for pos, _, ref, _ in records]
+        place = pl.struct("hm_pos", "effect_allele").map_elements(lambda r: (r["hm_pos"], r["effect_allele"]) in snv_from, return_dtype=pl.Boolean)
+        on_ref = pl.struct("hm_pos", "effect_allele").map_elements(lambda r: (r["hm_pos"], r["effect_allele"]) in any_from, return_dtype=pl.Boolean)
+        inferred_snv = (pl.col("effect_allele").str.len_chars() == 1) & (pl.col("hm_inferOtherAllele").str.len_chars() == 1)
+        scoring = scoring.filter(~on_ref | (place == inferred_snv))
+    (tmp_path / "scores").mkdir()
+    scoring_path = tmp_path / "scores" / f"{pgs_id}_hmPOS_GRCh38.parquet"
+    scoring.write_parquet(scoring_path)
+    (tmp_path / "out").mkdir()
+    truth = compute_reference_prs_polars(
+        pgs_id=pgs_id, scoring_file=scoring_path, ref_dir=directory, out_dir=tmp_path / "out", genome_build="GRCh38"
+    )
+    curve = dict(truth.select("iid", "score").iter_rows())
+
+    panel = pl.DataFrame([("1", pos, ref, alt) for pos, _, ref, alt in records], schema=["chrom", "POS", "REF", "ALT"], orient="row")
+    panel = panel.with_row_index("variant_idx").with_columns(pl.concat_str(["chrom", "POS", "REF", "ALT"], separator=":").alias("ID"))
+    panel.write_parquet(tmp_path / "pvar.parquet")
+    path = _universe(tmp_path, panel)
+    build_panel_row_table(tmp_path / "scores", tmp_path / "pvar.parquet", path.with_name("panel_rows.parquet"))
+    rows = _normalize_scoring_columns(pl.scan_parquet(scoring_path))
+    common = {
+        "vcf_path": "", "scoring_file": scoring_path, "genome_build": "GRCh38", "pgs_id": pgs_id, "sample_karyotype": "XX",
+        "genotype_input_mode": GenotypeInputMode.VARIANT_ONLY, "reference_universe": prepare_reference_universe(path),
+        "strand_flips": decide_strand_flips(normalized_rows_for_flips(rows, pgs_id), panel),
+    }
+    moved = 0
+    for n in range(len(people)):
+        called = [("1", pos, *r) for pos, site in EVENT_SITES.items() for r in _written(site, *allele[n, pos], joined)]
+        person = pl.DataFrame([*called, ("2", 1, "A", "C", "0/1")], schema=["chrom", "pos", "ref", "alt", "GT"], orient="row")
+        results = [engine(genotypes_lf=person.lazy(), **common) for engine in (compute_prs, compute_prs_duckdb)]
+        assert [r.panel_score for r in results] == pytest.approx([curve[f"p{n}"]] * 2), people[n]
+        assert results[0].score == pytest.approx(results[1].score)
+        moved += abs(results[0].score - results[0].panel_score) > 1e-6
+    assert moved
+
+
+def test_an_arrays_two_letters_are_not_read_as_a_ref_and_an_alt(tmp_path: Path) -> None:
+    """An array file writes the observed letters as ``ref`` and ``alt``: its rows keep the score's dose."""
+    panel = pl.DataFrame([("1", 100, "A", "G"), ("1", 300, "C", "CT"), ("1", 300, "CT", "C")],
+                         schema=["chrom", "POS", "REF", "ALT"], orient="row")
+    panel.write_parquet(tmp_path / "pvar.parquet")
+    (tmp_path / "scores").mkdir()
+    scoring = tmp_path / "scores" / "PGS900020_hmPOS_GRCh38.parquet"
+    pl.DataFrame({"hm_chr": ["1"], "hm_pos": [100], "effect_allele": ["A"], "other_allele": ["G"], "effect_weight": [1.0]}).write_parquet(scoring)
+    path = _universe(tmp_path, panel)
+    build_panel_row_table(tmp_path / "scores", tmp_path / "pvar.parquet", path.with_name("panel_rows.parquet"))
+    for ref, alt, gt, dose in (("G", "G", "1/1", 0), ("G", "A", "0/1", 1), ("A", "A", "1/1", 2), ("A", "G", "0/1", 1)):
+        person = pl.DataFrame({"chrom": ["1"], "pos": [100], "ref": [ref], "alt": [alt], "GT": [gt]})
+        for engine in (compute_prs, compute_prs_duckdb):
+            result = engine(vcf_path="", scoring_file=scoring, genotypes_lf=person.lazy(), pgs_id="PGS900020", sample_karyotype="XX",
+                            genotype_input_mode=GenotypeInputMode.VARIANT_ONLY, reference_universe=prepare_reference_universe(path))
+            assert (result.score, result.panel_score) == (dose, dose), (ref, alt)

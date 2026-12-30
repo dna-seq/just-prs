@@ -224,7 +224,9 @@ on the curve. With a universe handle and its per-row panel table (`panel_rows[_<
 both engines also sum `PRSResult.panel_score` over only the rows the curves counted, and every
 reference-panel percentile (`percentile_full(..., panel_score=)`) uses it. `score` itself, and
 published or theoretical statistics, are untouched. `variants_outside_panel` and
-`weight_mass_outside_panel` say what was left out. On anton PGS000081 leaves out 2 of 14 rows
+`weight_mass_outside_panel` say what was left out. The sum also reads the person's records as the curve
+read the panel's: a deletion where the curve counted the insertion of the same letters is no copy of it
+(`prs._record_events_sql`). On anton PGS000081 leaves out 2 of 14 rows
 and moves from the 99th to the 62nd percentile.
 
 The universe's `ref_source` alone does not say that the panel lacks a place (`fasta` also covers

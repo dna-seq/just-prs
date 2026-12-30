@@ -784,14 +784,14 @@ def _reference_usable_expr() -> pl.Expr:
     )
 
 
-def _formula_dose_expr(has_frequency: bool) -> pl.Expr:
-    """``resolved_dosage`` under the row's formula: PLINK2 ``--score``'s dominant / recessive.
+def _formula_dose_expr(has_frequency: bool, column: str = "resolved_dosage") -> pl.Expr:
+    """A dose (``column``) under the row's formula: PLINK2 ``--score``'s dominant / recessive.
 
     Diploid rows only (a one-copy formula row is null). A frequency-filled row takes
     the formula's expected dose under Hardy–Weinberg: ``1 - (1 - f)^2`` dominant,
     ``f^2`` recessive. ``min``/``max`` keep a null dose null.
     """
-    dose = pl.col("resolved_dosage").cast(pl.Float64)
+    dose = pl.col(column).cast(pl.Float64)
     formula = pl.col("_formula")
     chain = pl.when(formula == FORMULA_ADDITIVE).then(dose).when(pl.col("_ploidy") != 2).then(
         pl.lit(None, dtype=pl.Float64)
@@ -805,13 +805,66 @@ def _formula_dose_expr(has_frequency: bool) -> pl.Expr:
     return (
         chain.when(formula == FORMULA_DOMINANT).then(dose.clip(upper_bound=1.0))
         .otherwise((dose - 1.0).clip(lower_bound=0.0))
-        .alias("resolved_dosage")
+        .alias(column)
     )
 
 
 def _gt_no_call_expr(gt_col: str = "GT") -> pl.Expr:
     """Return an expression identifying missing/no-call genotypes (haploid calls are called)."""
     return gt_no_call_expr(gt_col)
+
+
+def _panel_copies_polars(pairs: pl.DataFrame) -> pl.DataFrame:
+    """``_srow, panel_copies``: the polars twin of :func:`_record_events_sql`, summed per row."""
+    has_other = "other_allele" in pairs.columns
+    known = pairs.filter(pl.col("_panel_ref").is_not_null() & pl.col("_gt_raw").is_not_null()).select(
+        "_srow", "ref", "alt", "effect_allele", "effect_is_snv", "_ploidy", "_panel_ref",
+        (pl.when("_has_other").then("other_allele") if has_other else pl.lit(None, dtype=pl.Utf8)).alias("_named_other"),
+        *(index.alias(name) for index, name in zip(gt_allele_indices("_gt_raw"), ("_i1", "_i2"), strict=True)),
+    )
+
+    def copies(row: dict[str, object]) -> int | None:
+        ref, alt, panel_ref = str(row["ref"]), str(row["alt"] or ""), str(row["_panel_ref"])
+        if ref == alt or not (ref.startswith(panel_ref) or panel_ref.startswith(ref)):
+            return None
+        effect, other = str(row["effect_allele"]), row["_named_other"] or None
+        counted_alt = other if effect == panel_ref else effect
+        target = _event(panel_ref, str(counted_alt)) if counted_alt else None
+        alts = alt.replace(",", "|").split("|")
+
+        def counts(index: int | None) -> int:
+            if not index or index > len(alts):
+                return 0
+            one = alts[index - 1]
+            event = _event(ref, one)
+            if target is not None:
+                return int(event == target)
+            is_snv = len(event[0]) == len(event[1]) == 1
+            return int(not set(one) & set("<*.") and event[0] == panel_ref and is_snv == row["effect_is_snv"])
+
+        return counts(row["_i1"]) + (counts(row["_i2"]) if row["_ploidy"] == 2 else 0)
+
+    # Most rows: one-base alleles throughout, told by plain comparisons.
+    plain = biallelic_snv_record_expr() & (pl.col("_panel_ref").str.len_chars() == 1) & (pl.col("ref") != pl.col("alt"))
+    named = pl.when(pl.col("effect_allele") == pl.col("_panel_ref")).then("_named_other").otherwise("effect_allele")
+    hit = (
+        pl.when(named.is_null() | (named == "")).then(pl.col("effect_is_snv") & ~pl.col("alt").is_in([".", "*"]))
+        .otherwise(named == pl.col("alt"))
+    )
+    simple = known.filter(plain).select(
+        "_srow",
+        pl.when(pl.col("ref") == pl.col("_panel_ref")).then(
+            (hit & (pl.col("_i1") == 1)).fill_null(False).cast(pl.Int64)
+            + (hit & (pl.col("_i2") == 1) & (pl.col("_ploidy") == 2)).fill_null(False).cast(pl.Int64)
+        ).alias("_n"),
+    )
+    rest = known.filter(~plain)
+    counted = pl.Series("_n", [copies(row) for row in rest.iter_rows(named=True)], dtype=pl.Int64)
+    return (
+        pl.concat([simple, rest.select("_srow").with_columns(counted)])
+        .group_by("_srow")
+        .agg(pl.when(pl.col("_n").null_count() == 0).then(pl.col("_n").sum()).alias("panel_copies"))
+    )
 
 
 def _match_genotypes_polars(
@@ -846,6 +899,7 @@ def _match_genotypes_polars(
         right_on=["chrom", "pos"],
         how="left",
     ).collect()
+    copies = _panel_copies_polars(pairs)
     # List operations are the expensive part. A biallelic one-base record
     # against an SNV row (most rows) is decided, and dosed, by plain string
     # comparisons; only indels, multi-allelic records and indel rows split lists.
@@ -869,6 +923,7 @@ def _match_genotypes_polars(
     # position; only those rows are ranked (compatible record first) and cut to one.
     pairs = pairs.with_columns(pl.col("_srow").is_duplicated().alias("_repeated"))
     repeated = pl.col("_repeated")
+    pairs = pairs.join(copies, on="_srow", how="left")
     picked = pl.concat([
         pairs.filter(~repeated),
         pairs.filter(repeated)
@@ -1340,7 +1395,8 @@ def _apply_reference_resolution(
     schema = scoring_norm.collect_schema().names()
     if universe is None:
         return scoring_norm.with_columns(
-            pl.lit(None, dtype=pl.Utf8).alias("ref_resolved_source"), pl.lit(False).alias("_outside_panel")
+            pl.lit(None, dtype=pl.Utf8).alias("ref_resolved_source"), pl.lit(False).alias("_outside_panel"),
+            pl.lit(None, dtype=pl.Utf8).alias("_panel_ref"),
         )
 
     place = ["_u_chrom", "_u_pos"]
@@ -1366,7 +1422,7 @@ def _apply_reference_resolution(
             scope, left_on=["chr_name_norm", "chr_pos_norm"], right_on=place, how="left", maintain_order="left",
         ).with_columns(pl.col("_in_scope").fill_null(False))
 
-    row_ref, outside = pl.lit(None, dtype=pl.Utf8), pl.lit(False)
+    row_ref, outside, panel_ref = pl.lit(None, dtype=pl.Utf8), pl.lit(False), pl.lit(None, dtype=pl.Utf8)
     if universe.panel_rows_path is not None:
         rows = pl.scan_parquet(universe.panel_rows_path).join(
             scoring_positions, left_on=["chrom", "pos"], right_on=place, how="semi"
@@ -1397,6 +1453,10 @@ def _apply_reference_resolution(
             pl.col("chr_pos_norm").is_between(start, end) for start, end in regions
         )
         row_ref = pl.col("_r_ref")
+        panel_ref = (
+            pl.when(pl.col("_r_matched")).then("_r_ref")
+            .when(pl.col("_r_matched").is_null() & (pl.col("_u_src") == "panel")).then("_u_ref")
+        )
         outside = pl.coalesce(
             pl.col("_r_matched").not_(),
             pl.col("_u_src").is_in(_NOT_A_PANEL_REF) & in_par.not_() & pl.col("_r_place").is_null(),
@@ -1411,6 +1471,7 @@ def _apply_reference_resolution(
         pl.when(fill_mask).then(found).otherwise(pl.col("reference_allele")).alias("reference_allele"),
         pl.when(fill_mask).then(source_name).otherwise(pl.lit(None, dtype=pl.Utf8)).alias("ref_resolved_source"),
         outside.alias("_outside_panel"),
+        panel_ref.alias("_panel_ref"),
     ).drop(
         "_u_ref", "_u_src", "_in_scope", "_r_ref", "_r_matched", "_r_place", "_r_effect", "_r_other",
         "_r_candidates", "_r_has", strict=False,
@@ -1419,16 +1480,17 @@ def _apply_reference_resolution(
 
 def _panel_score_fields(
     universe: ReferenceUniverse | None, score: float, panel_score: float, n_outside: int, mass_outside: float,
+    n_reread: int,
 ) -> dict[str, float | int | None]:
     """The ``PRSResult`` fields of the sum a reference curve is compared with (#24, point 2).
 
     None without the per-row panel table: a place alone does not say whether the panel
-    holds the row. With nothing left out it is the score itself, to the last digit.
+    holds the row. With nothing left out or read otherwise it is the score itself, to the last digit.
     """
     if universe is None or universe.panel_rows_path is None:
         return {"panel_score": None, "variants_outside_panel": None, "weight_mass_outside_panel": None}
     return {
-        "panel_score": panel_score if n_outside else score,
+        "panel_score": panel_score if n_outside or n_reread else score,
         "variants_outside_panel": n_outside,
         "weight_mass_outside_panel": mass_outside,
     }
@@ -1677,24 +1739,33 @@ def compute_prs(
                 pl.lit(False).alias("is_maf_filled"),
             )
 
+        # The dose the reference curve would give this person (#24), as _DUCKDB_PANEL_DOSAGE.
+        joined = joined.with_columns(
+            pl.when(pl.col("resolved_dosage").is_null() | pl.col("is_maf_filled") | pl.col("panel_copies").is_null())
+            .then("resolved_dosage")
+            .when(pl.col("effect_allele") == pl.col("_panel_ref"))
+            .then((pl.col("_ploidy").cast(pl.Int64) - pl.col("panel_copies")).clip(0) * pl.col("_dose_scale"))
+            .otherwise(pl.col("panel_copies") * pl.col("_dose_scale"))
+            .alias("panel_dosage")
+        )
         # Dominant / recessive rows (#23): the dose under the row's formula.
-        joined = joined.with_columns(_formula_dose_expr(has_maf_col))
+        joined = joined.with_columns(
+            _formula_dose_expr(has_maf_col), _formula_dose_expr(has_maf_col, "panel_dosage")
+        )
 
-        if dosage_weight:
-            joined = joined.with_columns(
-                pl.when(pl.col("resolved_dosage") == 0)
-                .then(pl.col("dosage_0_weight"))
-                .when(pl.col("resolved_dosage") == 1)
-                .then(pl.col("dosage_1_weight"))
-                .when(pl.col("resolved_dosage") == 2)
-                .then(pl.col("dosage_2_weight"))
+        def weighted(dose: str) -> pl.Expr:
+            if not dosage_weight:
+                return pl.col("effect_weight") * pl.col(dose).fill_null(0)
+            return (
+                pl.when(pl.col(dose) == 0).then(pl.col("dosage_0_weight"))
+                .when(pl.col(dose) == 1).then(pl.col("dosage_1_weight"))
+                .when(pl.col(dose) == 2).then(pl.col("dosage_2_weight"))
                 .otherwise(pl.lit(0.0))
-                .alias("weighted_dosage")
             )
-        else:
-            joined = joined.with_columns(
-                (pl.col("effect_weight") * pl.col("resolved_dosage").fill_null(0)).alias("weighted_dosage")
-            )
+
+        joined = joined.with_columns(
+            weighted("resolved_dosage").alias("weighted_dosage"), weighted("panel_dosage").alias("panel_weighted")
+        )
 
         absent_expr = pl.col("is_present").not_() & pl.lit(resolved_mode == GenotypeInputMode.VARIANT_ONLY)
         ref_known_expr = _reference_usable_expr()
@@ -1730,7 +1801,9 @@ def compute_prs(
             (resolved_tier_expr & (pl.col("ref_resolved_source") == "panel")).cast(pl.Int64).sum().alias("variants_ref_resolved_panel"),
             (resolved_tier_expr & (pl.col("ref_resolved_source") == "fasta")).cast(pl.Int64).sum().alias("variants_ref_resolved_fasta"),
             pl.col("weighted_dosage").sum().alias("prs_score"),
-            pl.col("weighted_dosage").filter(pl.col("_outside_panel").not_()).sum().alias("panel_score"),
+            pl.col("panel_weighted").filter(pl.col("_outside_panel").not_()).sum().alias("panel_score"),
+            (pl.col("_outside_panel").not_() & pl.col("panel_dosage").ne_missing(pl.col("resolved_dosage")))
+            .sum().alias("rows_reread"),
             (pl.col("_outside_panel") & pl.col("resolved_dosage").is_not_null()).cast(pl.Int64).sum().alias("variants_outside_panel"),
             variant_mass_expr.filter(pl.col("_outside_panel") & pl.col("resolved_dosage").is_not_null())
             .sum().alias("weight_mass_outside_panel"),
@@ -1772,6 +1845,7 @@ def compute_prs(
         panel_fields = _panel_score_fields(
             ref_universe, prs_score, float(agg["panel_score"][0] or 0.0),
             int(agg["variants_outside_panel"][0] or 0), float(agg["weight_mass_outside_panel"][0] or 0.0),
+            int(agg["rows_reread"][0] or 0),
         )
 
         match_rate = variants_matched / variants_total if variants_total > 0 else 0.0
@@ -1890,7 +1964,55 @@ CASE
 END"""
 
 
-def _duckdb_matched_sql(geno_from: str, *, keep_absent: bool) -> str:
+# A record's change without the letters both alleles end in, so CAAA>CAA (one allele of a
+# record that joins several) is CA>C. Both alleles keep their first base: the place is theirs.
+_DUCKDB_EVENT_MACRO = """
+CREATE OR REPLACE TEMP MACRO prs_shared_end(ref, alt) AS list_max(list_filter(
+    range(0, least(length(ref), length(alt))), lambda k: right(ref, k) = right(alt, k)));
+CREATE OR REPLACE TEMP MACRO prs_event(ref, alt) AS CASE
+    WHEN length(ref) = 1 OR length(alt) = 1 THEN ref || '>' || alt
+    ELSE left(ref, length(ref) - prs_shared_end(ref, alt)) || '>' || left(alt, length(alt) - prs_shared_end(ref, alt))
+END"""
+
+
+def _event(ref: str, alt: str) -> tuple[str, str]:
+    """``prs_event`` for the polars engine."""
+    n = 0
+    while n < min(len(ref), len(alt)) - 1 and ref[-1 - n] == alt[-1 - n]:
+        n += 1
+    return ref[: len(ref) - n], alt[: len(alt) - n]
+
+
+def _record_events_sql() -> str:
+    """Per record: ``_counted`` copies of the event the curve counted, ``_like_panel`` if its REF can be compared.
+
+    The curve reads a row from one panel record: its dose is the copies of that record's ALT,
+    or 2 minus them. The letters alone do not say which record: at a repeat the panel can hold
+    both T>TTTTA and TTTTA>T, and a person with the deletion is 0/0 in the insertion's record
+    (#24). So a person's allele counts only when it is the same change from the same REF.
+    A row whose file names no other allele, on its REF, loses a copy to every ALT of its own
+    kind (SNV or not) from that REF, as ``reference._count_rows_once`` subtracts them.
+
+    A record whose ``ref`` is not a REF (a consumer array writes the two observed letters)
+    cannot be compared; its row keeps the dose the score uses.
+    """
+    def counted(index: str) -> str:
+        alt = f"(CASE WHEN w._alleles IS NULL THEN w.g_alt ELSE w._alleles[{index} + 1] END)"
+        event = f"prs_event(w.g_ref, {alt})"
+        return f"""CASE
+            WHEN NOT coalesce({index} > 0, FALSE) THEN 0
+            WHEN w._panel_event IS NOT NULL THEN CAST(coalesce({event} = w._panel_event, FALSE) AS INTEGER)
+            ELSE CAST(coalesce(
+                NOT regexp_matches({alt}, '[<*.]') AND starts_with({event}, w._panel_ref || '>')
+                AND (length({event}) = 3) = w.effect_is_snv, FALSE) AS INTEGER)
+        END"""
+    return f"""
+        CASE WHEN w._gt_raw IS NOT NULL AND w._panel_ref IS NOT NULL
+             THEN ({counted("w._i1")}) + (CASE WHEN w._ploidy = 2 THEN {counted("w._i2")} ELSE 0 END) END AS _counted,
+        (w.g_ref <> w.g_alt AND (starts_with(w.g_ref, w._panel_ref) OR starts_with(w._panel_ref, w.g_ref))) AS _like_panel"""
+
+
+def _duckdb_matched_sql(geno_from: str, *, keep_absent: bool, read_as_panel: bool = False) -> str:
     """``FROM`` clause giving one row per scoring row as alias ``s``.
 
     The DuckDB twin of ``_match_genotypes_polars`` (same rules, see
@@ -1903,8 +2025,15 @@ def _duckdb_matched_sql(geno_from: str, *, keep_absent: bool) -> str:
     and ``ploidy_conflict`` (a het there, or any call where there is no copy) is a
     no-call. ``keep_absent=False`` drops rows with
     no record at the position (the all-sites / PLINK present-only modes).
+    ``read_as_panel`` adds ``panel_copies``, the copies of the event the reference curve
+    counted over all the place's records (:func:`_record_events_sql`), null where unknown.
     """
     absent_filter = "" if keep_absent else " AND p._gt_raw IS NOT NULL"
+    events = f", {_record_events_sql()}" if read_as_panel else ""
+    over_records = """,
+                        CASE WHEN bool_and(e._like_panel) OVER (PARTITION BY e._srow)
+                             THEN sum(e._counted) OVER (PARTITION BY e._srow) END AS panel_copies""" if read_as_panel else ""
+    drop_events = ", _counted, _like_panel" if read_as_panel else ""
     return f"""
         FROM (
             SELECT
@@ -1923,25 +2052,29 @@ def _duckdb_matched_sql(geno_from: str, *, keep_absent: bool) -> str:
                 END) // (CASE WHEN q._ploidy = 1 AND q._i2 IS NOT NULL THEN 2 ELSE 1 END) AS gt_dosage
             FROM (
                 SELECT
-                    p.* EXCLUDE (_rn, _gt),
-                    TRY_CAST(split_part(p._gt, '/', 1) AS BIGINT) AS _i1,
-                    CASE WHEN strpos(p._gt, '/') > 0 THEN TRY_CAST(split_part(p._gt, '/', 2) AS BIGINT) END AS _i2,
+                    p.* EXCLUDE (_rn, _gt{drop_events}),
                     strpos(p._gt, '/') = 0 AS _haploid,
-                    COALESCE(p._allele_ok AND _i1 IS NOT NULL AND (
-                        p._ploidy = 0 OR (p._ploidy = 1 AND _i2 IS NOT NULL AND _i1 <> _i2)
+                    COALESCE(p._allele_ok AND p._i1 IS NOT NULL AND (
+                        p._ploidy = 0 OR (p._ploidy = 1 AND p._i2 IS NOT NULL AND p._i1 <> p._i2)
                         OR (p._formula <> 0 AND p._ploidy <> 2)
                     ), FALSE) AS _conflict
                 FROM (
+                    SELECT
+                        e.*,
+                        row_number() OVER (
+                            PARTITION BY e._srow
+                            ORDER BY e._allele_ok DESC, e.g_ref NULLS LAST, e.g_alt NULLS LAST
+                        ) AS _rn{over_records}
+                    FROM (
+                    SELECT w.*{events} FROM (
                     SELECT
                         m.*,
                         replace(m._gt_raw, '|', '/') AS _gt,
                         CASE WHEN contains(m.g_alt, '|') OR contains(m.g_alt, ',')
                              THEN list_prepend(m.g_ref, string_split(replace(m.g_alt, ',', '|'), '|'))
                         END AS _alleles,
-                        row_number() OVER (
-                            PARTITION BY m._srow
-                            ORDER BY m._allele_ok DESC, m.g_ref NULLS LAST, m.g_alt NULLS LAST
-                        ) AS _rn
+                        TRY_CAST(split_part(_gt, '/', 1) AS BIGINT) AS _i1,
+                        CASE WHEN strpos(_gt, '/') > 0 THEN TRY_CAST(split_part(_gt, '/', 2) AS BIGINT) END AS _i2
                     FROM (
                         SELECT
                             sr.*,
@@ -1953,6 +2086,8 @@ def _duckdb_matched_sql(geno_from: str, *, keep_absent: bool) -> str:
                         LEFT JOIN {geno_from} g
                           ON g.chrom = sr.chr_name_norm AND g.pos = sr.chr_pos_norm
                     ) m
+                    ) w
+                    ) e
                 ) p
                 WHERE p._rn = 1{absent_filter}
             ) q
@@ -2042,6 +2177,16 @@ _DUCKDB_RESOLVED_DOSAGE_VARIANT_ONLY_MAF = _with_formula_sql(
     f"(s.GT IS NULL AND NOT ({_DUCKDB_REFERENCE_KNOWN_SQL}) AND {_DUCKDB_MAF_AVAILABLE_SQL})",
 )
 
+# The dose the reference curve would give this person for the row (#24). It replaces only a
+# dose read from a genotype or a REF: a missing one stays missing, an expected one expected.
+_DUCKDB_PANEL_DOSAGE = f"""\
+CASE
+    WHEN s.resolved_dosage IS NULL OR s.variants_maf_filled = 1 OR s.panel_copies IS NULL THEN s.resolved_dosage
+    ELSE ({_with_formula_sql(
+        "CASE WHEN s.effect_allele = s._panel_ref THEN greatest(s._ploidy - s.panel_copies, 0) ELSE s.panel_copies END"
+    )}) * s._dose_scale
+END"""
+
 _DUCKDB_WEIGHTED_DOSAGE_ADDITIVE = f"""\
 s.effect_weight * resolved_dosage"""
 
@@ -2103,6 +2248,7 @@ class _DuckDbScoreAgg:
     panel_score: float = 0.0
     variants_outside_panel: int = 0
     weight_mass_outside_panel: float = 0.0
+    rows_reread: int = 0
     matched_terms: _MatchedTermSums | None = None
 
     def add(self, other: _DuckDbScoreAgg) -> None:
@@ -2110,6 +2256,7 @@ class _DuckDbScoreAgg:
         self.panel_score += other.panel_score
         self.variants_outside_panel += other.variants_outside_panel
         self.weight_mass_outside_panel += other.weight_mass_outside_panel
+        self.rows_reread += other.rows_reread
         self.observed_called += other.observed_called
         self.variants_observed += other.variants_observed
         self.variants_assumed_hom_ref += other.variants_assumed_hom_ref
@@ -2224,15 +2371,22 @@ def _duckdb_scoring_relation(
     source alone does not say it: it reads the panel's PAR1/PAR2 contigs as absent, and a
     place with several REFs as unresolved or FASTA. So a pseudoautosomal place, a
     place neither table knows, and every row without the per-row table stay False.
+
+    ``_panel_ref`` is the REF of the panel record the curve counted the row on (null without
+    the per-row table or where neither says), and ``_panel_event`` that record's change, null
+    where the row names only its REF. See :func:`_record_events_sql`.
     """
     callable_column = "" if callable_sql is None else f", ({callable_sql}) AS _in_callable"
     if universe_sql is None:
         conn.execute(
             f"CREATE OR REPLACE TEMP VIEW {_DUCKDB_SCORING_RELATION} AS "
-            f"SELECT sc.*, CAST(NULL AS VARCHAR) AS ref_resolved_source, FALSE AS _outside_panel{callable_column} FROM scoring sc"
+            f"SELECT sc.*, CAST(NULL AS VARCHAR) AS ref_resolved_source, FALSE AS _outside_panel,"
+            f" CAST(NULL AS VARCHAR) AS _panel_ref, CAST(NULL AS VARCHAR) AS _panel_event{callable_column} FROM scoring sc"
         )
         return
     row_ref, row_join, outside = "CAST(NULL AS VARCHAR)", "", "FALSE"
+    panel_ref, panel_alt = "CAST(NULL AS VARCHAR)", "CAST(NULL AS VARCHAR)"
+    conn.execute(_DUCKDB_EVENT_MACRO)
     if universe_sql.rows is not None:
         has_other = "other_allele" in conn.execute("SELECT * FROM scoring LIMIT 0").pl().columns
         other = "upper(sc.other_allele)" if has_other else "CAST(NULL AS VARCHAR)"
@@ -2251,6 +2405,9 @@ def _duckdb_scoring_relation(
         outside = (
             f"COALESCE(NOT r.matched, u._u_src IN ({not_panel}) AND NOT {universe_sql.in_par} AND kp.pos IS NULL, FALSE)"
         )
+        panel_ref = "CASE WHEN r.matched THEN r.ref WHEN r.matched IS NULL AND u._u_src = 'panel' THEN u._u_ref END"
+        named_other = "CASE WHEN sc._has_other THEN NULLIF(sc.other_allele, '') END" if has_other else "CAST(NULL AS VARCHAR)"
+        panel_alt = f"CASE WHEN sc.effect_allele = ({panel_ref}) THEN {named_other} ELSE sc.effect_allele END"
     found = f"COALESCE({row_ref}, u._u_ref)"
     fills = f"sc._in_scope AND NULLIF(sc.reference_allele, '') IS NULL AND {found} IS NOT NULL"
     conn.execute(f"""
@@ -2260,7 +2417,9 @@ def _duckdb_scoring_relation(
             CASE WHEN {fills} THEN {found} ELSE NULLIF(sc.reference_allele, '') END AS reference_allele,
             CASE WHEN {fills} THEN CASE WHEN {row_ref} IS NOT NULL THEN 'panel' ELSE u._u_src END END
                 AS ref_resolved_source,
-            {outside} AS _outside_panel{callable_column}
+            {outside} AS _outside_panel,
+            {panel_ref} AS _panel_ref,
+            prs_event({panel_ref}, {panel_alt}) AS _panel_event{callable_column}
         FROM (SELECT sc.*, ({universe_sql.in_scope if fill else 'FALSE'}) AS _in_scope FROM scoring sc) sc
         LEFT JOIN ({universe_sql.places}) u
           ON u._u_chrom = sc.chr_name_norm AND u._u_pos = sc.chr_pos_norm{row_join}
@@ -2277,8 +2436,14 @@ def _duckdb_score_registered(
     variant_mass_sql: str,
     matched_terms: bool = False,
     multi_row_sites: bool = False,
+    read_as_panel: bool = False,
 ) -> _DuckDbScoreAgg:
     matched_sql = ""
+    panel_weighted_sql, reread_sql, panel_dosage_sql = weighted_sql, "0", ""
+    if read_as_panel:
+        panel_dosage_sql = f", panel AS (SELECT s.*, {_DUCKDB_PANEL_DOSAGE} AS panel_dosage FROM resolved s)"
+        panel_weighted_sql = weighted_sql.replace("resolved_dosage", "panel_dosage")
+        reread_sql = "COUNT(*) FILTER (WHERE NOT s._outside_panel AND panel_dosage IS DISTINCT FROM resolved_dosage)"
     if matched_terms:
         # A frequency-filled row is matched (its expected dose is in the sum) but
         # adds no variance and has no genotype to share a site with.
@@ -2323,7 +2488,7 @@ def _duckdb_score_registered(
                 {variant_mass_sql} AS variant_mass,
                 {counter_sql}
             {join_sql}
-        )
+        ){panel_dosage_sql}
         SELECT
             COALESCE(SUM({weighted_sql}), 0.0) AS prs_score,
             COALESCE(SUM(observed_called), 0) AS observed_called,
@@ -2341,23 +2506,24 @@ def _duckdb_score_registered(
             COALESCE(SUM(CASE WHEN resolved_dosage IS NOT NULL AND s._ploidy <> 2 AND s._dose_scale = 1 THEN 1 ELSE 0 END), 0)
                 AS variants_counted_once,
             COALESCE(SUM(variants_callable_reference), 0) AS variants_callable_reference,
-            COALESCE(SUM({weighted_sql}) FILTER (WHERE NOT s._outside_panel), 0.0) AS panel_score,
+            COALESCE(SUM({panel_weighted_sql}) FILTER (WHERE NOT s._outside_panel), 0.0) AS panel_score,
             COUNT(*) FILTER (WHERE s._outside_panel AND resolved_dosage IS NOT NULL) AS variants_outside_panel,
             COALESCE(SUM(variant_mass) FILTER (WHERE s._outside_panel AND resolved_dosage IS NOT NULL), 0.0)
-                AS weight_mass_outside_panel{matched_sql}
-        FROM resolved s
+                AS weight_mass_outside_panel,
+            {reread_sql} AS rows_reread{matched_sql}
+        FROM {"panel" if read_as_panel else "resolved"} s
     """).fetchone()
     assert row is not None
     sums: _MatchedTermSums | None = None
     if matched_terms:
         shared_sites: dict[str, int] = {}
-        for site in row[22] or []:
+        for site in row[23] or []:
             shared_sites[site] = shared_sites.get(site, 0) + 1
         sums = _MatchedTermSums(
-            mean=float(row[18] or 0.0),
-            variance=float(row[19] or 0.0),
-            n_with_frequency=int(row[20]),
-            n_missing_frequency=int(row[21]),
+            mean=float(row[19] or 0.0),
+            variance=float(row[20] or 0.0),
+            n_with_frequency=int(row[21]),
+            n_missing_frequency=int(row[22]),
             shared_sites=shared_sites,
         )
     return _DuckDbScoreAgg(
@@ -2380,6 +2546,7 @@ def _duckdb_score_registered(
         panel_score=float(row[15]),
         variants_outside_panel=int(row[16]),
         weight_mass_outside_panel=float(row[17] or 0.0),
+        rows_reread=int(row[18]),
     )
 
 
@@ -2576,9 +2743,10 @@ def compute_prs_duckdb(
                 _duckdb_callable_sql(conn, _callable_positions(reference_restoration)) if strict else None
             )
             registered_callable = callable_sql not in (None, "FALSE")
+            read_as_panel = ref_universe is not None and ref_universe.panel_rows_path is not None
 
             if resolved_mode == GenotypeInputMode.VARIANT_ONLY and strict:
-                join_sql = _duckdb_matched_sql(geno_from, keep_absent=True)
+                join_sql = _duckdb_matched_sql(geno_from, keep_absent=True, read_as_panel=read_as_panel)
                 resolved_dosage_sql = _DUCKDB_RESOLVED_DOSAGE_VARIANT_ONLY_STRICT
                 callable_reference = _DUCKDB_STRICT_CALLABLE_REFERENCE_SQL
                 counter_sql = f"""
@@ -2594,7 +2762,7 @@ def compute_prs_duckdb(
                     (CASE WHEN {callable_reference} THEN 1 ELSE 0 END) AS variants_callable_reference
                 """
             elif resolved_mode == GenotypeInputMode.VARIANT_ONLY:
-                join_sql = _duckdb_matched_sql(geno_from, keep_absent=True)
+                join_sql = _duckdb_matched_sql(geno_from, keep_absent=True, read_as_panel=read_as_panel)
                 if do_maf_fill_ddb:
                     resolved_dosage_sql = _DUCKDB_RESOLVED_DOSAGE_VARIANT_ONLY_MAF
                     counter_sql = f"""
@@ -2624,7 +2792,7 @@ def compute_prs_duckdb(
                         0 AS variants_callable_reference
                     """
             else:
-                join_sql = _duckdb_matched_sql(geno_from, keep_absent=False)
+                join_sql = _duckdb_matched_sql(geno_from, keep_absent=False, read_as_panel=read_as_panel)
                 resolved_dosage_sql = _DUCKDB_RESOLVED_DOSAGE_PRESENT_ONLY
                 counter_sql = f"""
                     (CASE WHEN s.GT IS NOT NULL THEN 1 ELSE 0 END) AS variants_observed,
@@ -2655,6 +2823,7 @@ def compute_prs_duckdb(
                 "variant_mass_sql": variant_mass_sql,
                 "matched_terms": matched_terms,
                 "multi_row_sites": multi_row_sites,
+                "read_as_panel": read_as_panel,
             }
             fill_refs = resolved_mode == GenotypeInputMode.VARIANT_ONLY
             agg = _DuckDbScoreAgg()
@@ -2712,7 +2881,8 @@ def compute_prs_duckdb(
         variants_ref_resolved_fasta = agg.variants_ref_resolved_fasta
         weight_mass_matched = agg.weight_mass_matched
         panel_fields = _panel_score_fields(
-            ref_universe, prs_score, agg.panel_score, agg.variants_outside_panel, agg.weight_mass_outside_panel
+            ref_universe, prs_score, agg.panel_score, agg.variants_outside_panel, agg.weight_mass_outside_panel,
+            agg.rows_reread,
         )
         variants_callable_reference = agg.variants_callable_reference
         variants_matched = (

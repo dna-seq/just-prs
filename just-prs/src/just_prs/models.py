@@ -397,7 +397,8 @@ class PRSResult(BaseModel):
         description=(
             "The score summed over only the rows the reference curves counted (#24): what a "
             "reference-panel percentile compares. Rows the panel does not hold count in "
-            "'score' and for nobody on the curve. None when the per-row panel table was not "
+            "'score' and for nobody on the curve, and a record of another change than the one "
+            "the curve counted is no copy of it. None when the per-row panel table was not "
             "used (restoration off, or the table is not on this host)"
         ),
     )

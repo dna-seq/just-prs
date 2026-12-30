@@ -10,7 +10,7 @@ from just_prs.models import PRSResult
 from just_prs.normalize import VcfFilterConfig
 
 HASH_SCHEMA_VERSION = 1
-SCORE_ALGORITHM_VERSION = "3"
+SCORE_ALGORITHM_VERSION = "4"
 """What the engines compute for one genome, one scoring file and one profile.
 
 Raise it in the commit that changes any number a runtime row carries: a published row of another
@@ -23,6 +23,7 @@ rescored. The scoring fingerprint cannot do this: it follows the file, not the e
   terms (B4), dominant and recessive rows (#23).
 * ``"3"``: a restored row at a place whose panel records have several REFs takes the REF of the record
   the curve used (``panel_rows``, #24); before, it was unscorable.
+* ``"4"``: ``panel_score`` counts copies of the change the curve counted, not of its letters (#24).
 """
 NORMALIZATION_PROFILE_ID = "public-wgs-pass-v1"
 DEFAULT_SAMPLE_SCORES_REPO = "just-dna-seq/prs-sample-scores"

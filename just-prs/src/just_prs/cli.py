@@ -135,14 +135,14 @@ def _cli_strand_flips(catalog: PRSCatalog, genome_build: str) -> tuple[Path | No
     The token is empty while no table is published, so historical cache keys still
     match; once the flip table or the per-row panel table (#24) is present it names the
     file's size and mtime, so a cached score computed without it (or with an older one)
-    is recomputed.
+    is recomputed. ``rows2``: the panel sum counts the curve's own change (``rows`` before it).
     """
     from just_prs.panel_rows import panel_rows_filename
     from just_prs.scoring import parquet_cache_is_readable
 
     path = catalog.strand_flips_path(genome_build)
     rows = catalog.cache_dir / "reference" / panel_rows_filename(genome_build)
-    named = [("flips", path), ("rows", rows if parquet_cache_is_readable(rows) else None)]
+    named = [("flips", path), ("rows2", rows if parquet_cache_is_readable(rows) else None)]
     return path, "+".join(
         f"{name}-{p.stat().st_size}-{p.stat().st_mtime_ns}" for name, p in named if p is not None
     )

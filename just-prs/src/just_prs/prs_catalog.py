@@ -1113,7 +1113,8 @@ class PRSCatalog:
             try:
                 pulled = self._cached(
                     ("pull_by_sex", panel),
-                    lambda: pull_reference_distributions_by_sex(self.percentiles_dir, panel=panel),
+                    # Checked again: another reader's pull may have ended since.
+                    lambda: pull_reference_distributions_by_sex(self.percentiles_dir, panel=panel) if needs_pull(local) else local,
                     retain=False,
                 )
             except (HfHubHTTPError, LocalEntryNotFoundError, OSError) as exc:

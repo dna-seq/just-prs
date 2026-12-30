@@ -525,6 +525,27 @@ def test_summary_during_download(catalog: CountingCatalog, monkeypatch: pytest.M
     assert len(calls) == 1
 
 
+def test_a_late_reader_does_not_pull_the_by_sex_curves_again(catalog: CountingCatalog, monkeypatch: pytest.MonkeyPatch) -> None:
+    """It saw no file, then waited while another reader's pull finished."""
+    local = catalog.percentiles_dir / pc.distributions_by_sex_filename("1000g")
+    local.parent.mkdir(parents=True, exist_ok=True)
+    pl.DataFrame({"pgs_id": ["PGS000000"]}).write_parquet(local.with_name("1000g_distributions.parquet"))
+    pl.DataFrame(schema={"pgs_id": pl.String, "severity": pl.String}).write_parquet(
+        local.with_name("1000g_distribution_quality_issues.parquet")
+    )
+    pulls, cached = [], catalog._cached
+
+    def after_the_other(key: tuple[str, ...], *args: object, **kwargs: object) -> object:
+        if key[0] == "pull_by_sex":
+            pl.DataFrame({"pgs_id": ["PGS000000"], "sex": ["female"]}).write_parquet(local)
+        return cached(key, *args, **kwargs)
+
+    monkeypatch.setattr(catalog, "_cached", after_the_other)
+    monkeypatch.setattr(pc, "pull_reference_distributions_by_sex", lambda directory, **_: pulls.append(directory))
+    curves = catalog.reference_distributions_by_sex()
+    assert pulls == [] and curves is not None and curves.collect()["sex"].to_list() == ["female"]
+
+
 def test_percentile_miss_keeps_selectors_and_risk(catalog: CountingCatalog, monkeypatch: pytest.MonkeyPatch) -> None:
     mixin.warm_prs_ui_caches(catalog)
     _summary(catalog)

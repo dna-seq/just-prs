@@ -13,6 +13,7 @@ import polars as pl
 import pytest
 
 from just_prs.reference import (
+    _compute_reference_match_metadata,
     _ResolvedRefPanel,
     compute_reference_prs_polars,
     match_scoring_to_pvar,
@@ -265,6 +266,16 @@ def test_formula_row_off_the_diploid_genome_adds_nothing(tmp_path: Path, panel_d
     assert scores["score"].to_list() == pytest.approx(additive_only)
     assert scores["score_copies"].to_list() == pytest.approx(additive_only)
     assert scores["score_dosage_compensation"].to_list() == pytest.approx(additive_only)
+    # Nor is it matched, as in the sample engines: not in the counts, the manifest or a recount.
+    assert scores["variants_matched"].unique().to_list() == [1]
+    assert scores["match_rate"].unique().to_list() == [0.5]
+    assert scores["variants_matched_one_copy"].unique().to_list() == [0]
+    assert pl.read_parquet(tmp_path / "out" / "matched_rows.parquet")["scoring_row"].to_list() == [1]
+    cache = tmp_path / "cache"
+    cache.mkdir()
+    _scoring_file(tmp_path, rows).rename(cache / "PGS999999_hmPOS_GRCh38.parquet")
+    recount = _compute_reference_match_metadata("PGS999999", cache, "GRCh38", _ResolvedRefPanel(panel_dir))
+    assert recount[:3] == (2, 1, 0.5)
 
 
 def test_additive_era_curve_of_a_formula_score_is_stale(tmp_path: Path, panel_dir: Path) -> None:

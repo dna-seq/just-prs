@@ -1446,6 +1446,25 @@ def _one_copy_deltas(
     )
 
 
+def _formula_rows(scoring_norm: pl.LazyFrame) -> pl.DataFrame:
+    """``_srow, _formula`` of the rows scored as dominant or recessive (#23)."""
+    from just_prs.prs import FORMULA_ADDITIVE
+
+    return scoring_norm.filter(pl.col("_formula") != FORMULA_ADDITIVE).select("_srow", "_formula").collect()
+
+
+def _drop_rows_without_a_formula(matched: pl.DataFrame, formula_rows: pl.DataFrame) -> pl.DataFrame:
+    """``matched`` without the dominant and recessive rows off the diploid genome.
+
+    Neither formula exists there, so such a row adds nothing to any sum; it is not
+    matched, as in the sample engines, where it is a no-call or unscorable.
+    """
+    if formula_rows.height == 0:
+        return matched
+    haploid = pl.Series(_panel_region_codes(matched["chrom"]) != _REGION_DIPLOID)
+    return matched.filter(~(haploid & matched["_srow"].is_in(formula_rows["_srow"].implode())))
+
+
 def _formula_row_scores(
     greader: Any,
     matched_formula: pl.DataFrame,
@@ -1461,8 +1480,8 @@ def _formula_row_scores(
     ALT copy. Only then is the formula applied, ``min(d, 1)`` dominant and
     ``max(d - 1, 0)`` recessive, times the row's weight. A row with a missing call
     in any of its records adds 0, as a missing call does in the additive sum. A row
-    off the diploid genome (non-PAR X, Y, MT) has no such formula and adds 0 in
-    every coding (PLINK2 refuses them there).
+    off the diploid genome (non-PAR X, Y, MT) has no such formula (PLINK2 refuses them
+    there): ``_drop_rows_without_a_formula`` has taken it out.
     """
     import numpy as np
 
@@ -1471,10 +1490,7 @@ def _formula_row_scores(
     total = np.zeros(n_samples, dtype=np.float64)
     if matched_formula.height == 0:
         return total
-    diploid = _panel_region_codes(matched_formula["chrom"]) == _REGION_DIPLOID
-    rows = matched_formula.filter(pl.Series(diploid))
-    if rows.height == 0:
-        return total
+    rows = matched_formula
     record_idx = rows["variant_idx"].cast(pl.UInt32).to_numpy()
     unique_idx = np.unique(record_idx)
     buf = np.empty((len(unique_idx), n_samples), dtype=np.int8)
@@ -2139,6 +2155,9 @@ def compute_reference_prs_polars(
 
         t0 = time.monotonic()
         matched = panel.match_scoring(scoring_norm, match_mode=match_mode, pgs_id=pgs_id)
+        if match_mode == "position":
+            formula_rows = _formula_rows(scoring_norm)
+            matched = _drop_rows_without_a_formula(matched, formula_rows)
         n_records = matched.height
         variants_matched = int(matched["counts_row"].sum())
         variants_strand_flipped = (
@@ -2181,9 +2200,6 @@ def compute_reference_prs_polars(
         formula_terms_modelled = 0
         matched_formula = matched.clear()
         if match_mode == "position" and not dosage_weight:
-            formula_rows = (
-                scoring_norm.filter(pl.col("_formula") != FORMULA_ADDITIVE).select("_srow", "_formula").collect()
-            )
             formula_terms_modelled = formula_rows.height
             if formula_rows.height:
                 matched = matched.join(formula_rows, on="_srow", how="left").with_columns(
@@ -2699,7 +2715,9 @@ def _compute_reference_match_metadata(
     scoring_file = ensure_scoring_file(pgs_id, scores_cache, genome_build)
     scoring_norm = _normalize_scoring_columns(parse_scoring_file(scoring_file))
     variants_total = int(scoring_norm.select(pl.len()).collect().item())
-    matched = resolved.match_scoring(scoring_norm, pgs_id=pgs_id)
+    matched = _drop_rows_without_a_formula(
+        resolved.match_scoring(scoring_norm, pgs_id=pgs_id), _formula_rows(scoring_norm)
+    )
     variants_matched = int(matched["counts_row"].sum())
     variants_strand_flipped = int((matched["counts_row"] & matched["strand_flipped"]).sum())
     match_rate = variants_matched / variants_total if variants_total > 0 else 0.0

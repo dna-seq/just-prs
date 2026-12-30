@@ -564,6 +564,7 @@ def score_canary_catalog(
                     user_match_rate=result.match_rate,
                     karyotype=result.karyotype,
                     x_coding=result.x_coding,
+                    panel_score=result.panel_score,
                 )
                 upsert_canary_score_rows(
                     cache_dir,

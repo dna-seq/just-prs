@@ -186,6 +186,11 @@ class RuntimeResultRow(BaseModel):
     weight_mass_matched: float | None = None
     weight_mass_total: float | None = None
     weight_mass_coverage: float | None = None
+    # What a reference curve is compared with (#24). Null in rows written before it, and
+    # where the per-row panel table was not used.
+    panel_score: float | None = None
+    variants_outside_panel: int | None = None
+    weight_mass_outside_panel: float | None = None
     genotype_input_mode: str = "variant_only"
     detected_genome_build: str | None = None
     build_mismatch: bool = False
@@ -229,6 +234,9 @@ class RuntimeResultRow(BaseModel):
             weight_mass_matched=self.weight_mass_matched,
             weight_mass_total=self.weight_mass_total,
             weight_mass_coverage=self.weight_mass_coverage,
+            panel_score=self.panel_score,
+            variants_outside_panel=self.variants_outside_panel,
+            weight_mass_outside_panel=self.weight_mass_outside_panel,
             genotype_input_mode=self.genotype_input_mode,
             detected_genome_build=self.detected_genome_build,
             build_mismatch=self.build_mismatch,

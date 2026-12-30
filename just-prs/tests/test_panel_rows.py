@@ -16,6 +16,7 @@ from just_prs.contributions import extract_prs_contributions
 from just_prs.prs import (
     GenotypeInputMode, _normalize_scoring_columns, compute_prs, compute_prs_duckdb, prepare_reference_universe,
 )
+from just_prs.prs_catalog import PRSCatalog
 from just_prs.reference import match_scoring_to_pvar
 from just_prs.sample_scores.fingerprints import reference_universe_fingerprint
 from just_prs.strand import apply_strand_flips, decide_strand_flips, normalized_rows_for_flips
@@ -207,3 +208,131 @@ def test_a_host_keeps_its_table_and_none_published_is_none(tmp_path: Path) -> No
         assert ensure_panel_rows(tmp_path, max_age_hours=age, repo_id="just-dna-seq/no-such-repo") == tmp_path / "panel_rows.parquet"
     assert (tmp_path / "panel_rows.parquet").read_bytes() == before
     assert ensure_panel_rows(tmp_path / "empty", repo_id="just-dna-seq/no-such-repo") is None
+
+
+FASTA_ONLY = 800  # the panel has no record here; the universe took its REF from the FASTA
+
+
+def _universe_with_the_rest(root: Path, panel: pl.DataFrame) -> Path:
+    """The universe with the places the panel lacks: one from the FASTA, one unresolved, one PAR place read as FASTA."""
+    path = _universe(root, panel)
+    extra = pl.DataFrame(
+        [("GRCh38", "1", FASTA_ONLY, "A", "fasta"), ("GRCh38", "1", ABSENT, None, "unresolved")],
+        schema=["genome_build", "chrom", "pos", "ref", "ref_source"], orient="row",
+    )
+    par = pl.col("chrom").eq("X") & pl.col("ref_source").eq("panel")
+    pl.concat([pl.read_parquet(path).with_columns(
+        # The real universe does not find the panel's PAR contigs: it reads their places as FASTA ones.
+        pl.when(par).then(pl.lit("fasta")).otherwise("ref_source").alias("ref_source")), extra,
+    ], how="diagonal_relaxed").write_parquet(path)
+    return path
+
+
+@pytest.mark.parametrize("mode", [GenotypeInputMode.VARIANT_ONLY, GenotypeInputMode.ALL_SITES])
+@pytest.mark.parametrize("pgs_id", ["PGS900001", "PGS900002", "PGS900003"])
+def test_the_curve_is_compared_with_the_rows_it_counted(
+    built: tuple[pl.DataFrame, pl.DataFrame, dict[str, Path]], tmp_path: Path, pgs_id: str, mode: GenotypeInputMode,
+) -> None:
+    """#24, point 2: a row the panel lacks counts in the score and for nobody on the curve."""
+    panel, table, files = built
+    # PAR places inside the real region, so their FASTA label is read as the real one is.
+    shift = 1_000_000
+    par = pl.col("chrom").is_in(["PAR1", "X"])
+    panel = panel.with_columns(pl.when(par).then(pl.col("POS") + shift).otherwise("POS").alias("POS"))
+    table = table.with_columns(pl.when(par).then(pl.col("pos") + shift).otherwise("pos").alias("pos"))
+    path = _universe_with_the_rest(tmp_path, panel)
+    scoring = pl.read_parquet(files[pgs_id]).filter(pl.col("effect_allele").is_not_null())
+    at_fasta = scoring.filter(pl.col("hm_pos") == 100, pl.col("hm_chr") == "1").with_columns(pl.lit(FASTA_ONLY, dtype=pl.Int64).alias("hm_pos"))
+    scoring = pl.concat([scoring, at_fasta]).with_row_index("n").with_columns(
+        pl.when(pl.col("hm_chr") == "X").then(pl.col("hm_pos") + shift).otherwise("hm_pos").alias("hm_pos"),
+        (pl.col("n") + 1).cast(pl.Float64).alias("effect_weight"),
+    ).drop("n")
+    scoring_path = tmp_path / f"{pgs_id}_hmPOS_GRCh38.parquet"
+    scoring.write_parquet(scoring_path)
+    rows = _normalize_scoring_columns(pl.scan_parquet(scoring_path)).collect()
+    flat = panel.with_columns(pl.col("chrom").replace({"PAR1": "X"}))
+    counted = set(match_scoring_to_pvar(flat, rows).filter("counts_row")["effect_weight"])
+    # Heterozygous at every place, so a row outside the curve is a scored call there too.
+    places = scoring.select(pl.col("hm_chr").alias("chrom"), pl.col("hm_pos").alias("pos")).unique().sort("chrom", "pos")
+    person = places.with_columns(pl.lit("A").alias("ref"), pl.lit("G").alias("alt"), pl.lit("0/1").alias("GT"), pl.lit(["A", "G"]).alias("genotype"))
+    person.write_parquet(tmp_path / "person.parquet")
+    common = {
+        "genome_build": "GRCh38", "pgs_id": pgs_id, "genotype_input_mode": mode, "sample_karyotype": "XX",
+        "strand_flips": decide_strand_flips(normalized_rows_for_flips(rows.lazy(), pgs_id), flat),
+    }
+
+    def both() -> list:
+        universe = prepare_reference_universe(path)
+        return [
+            compute_prs(vcf_path="", scoring_file=scoring_path, genotypes_lf=person.lazy(), reference_universe=universe, **common),
+            compute_prs_duckdb(vcf_path="", scoring_file=scoring_path, genotypes_parquet=tmp_path / "person.parquet",
+                               reference_universe=universe, **common),
+        ]
+
+    for unknown in both():  # without the per-row table a place's source proves nothing
+        assert (unknown.panel_score, unknown.variants_outside_panel, unknown.weight_mass_outside_panel) == (None, None, None)
+    table.write_parquet(path.with_name("panel_rows.parquet"))
+    results = both()
+    out = tmp_path / "contributions.parquet"
+    extract_prs_contributions(vcf_path="", scoring_file=scoring_path, output=out, genotypes_parquet=tmp_path / "person.parquet",
+                              reference_universe=prepare_reference_universe(path), **common)
+    scored = [(w, d) for w, d in pl.read_parquet(out).select("effect_weight", "dosage").iter_rows() if d is not None]
+    left_out = [w for w, _ in scored if w not in counted]
+    assert left_out and (len(left_out) < len(scored)) == bool(counted)
+    for result in results:
+        assert result.score == pytest.approx(sum(w * d for w, d in scored))
+        assert result.panel_score == pytest.approx(sum(w * d for w, d in scored if w in counted))
+        assert result.variants_outside_panel == len(left_out)
+        assert result.weight_mass_outside_panel == pytest.approx(sum(left_out))
+
+
+def test_only_the_panel_curve_reads_the_panel_sum() -> None:
+    """The panel percentile is of ``panel_score``; a published mean / SD describes the full score."""
+    catalog = PRSCatalog()
+    curve = catalog.reference_distributions().filter(pl.col("superpopulation") == "EUR").sort("pgs_id").head(1).collect().row(0, named=True)
+    pgs_id, mean, std = curve["pgs_id"], curve["mean"], curve["std"]
+    on_mean = catalog.percentile_full(mean + 3 * std, pgs_id, panel_score=mean)
+    assert (on_mean.method, on_mean.percentile, on_mean.z_score) == ("reference_panel", 50.0, 0.0)
+    assert catalog.percentile_full(mean + 3 * std, pgs_id).z_score == pytest.approx(3.0)
+    published = catalog.percentile_full(3.0, pgs_id, mean=0.0, std=1.0, panel_score=0.0)
+    assert published.z_score == pytest.approx(3.0)
+    assert catalog.percentile(mean + 3 * std, pgs_id, panel_score=mean) == (50.0, "reference_panel")
+
+
+def test_a_place_labelled_fasta_is_not_proof_that_the_panel_lacks_it(tmp_path: Path) -> None:
+    """The universe reads PAR places, and a place with several REFs, as ones the panel lacks.
+
+    A PAR place whose rows all match is in neither table's exceptions; a row newer than the
+    table at a place the table knows is unknown. Both stay in the sum; the place the panel
+    really lacks does not.
+    """
+    par, several, lacks = 1_000_900, 300, 800
+    panel = pl.DataFrame(
+        [("PAR1", par, "A", "G"), ("1", several, "C", "CT"), ("1", several, "CT", "C")],
+        schema=["chrom", "POS", "REF", "ALT"], orient="row",
+    )
+    panel.write_parquet(tmp_path / "pvar.parquet")
+    rows = [("X", par, "G", "A", 1.0), ("1", several, "CT", "C", 2.0), ("1", lacks, "G", "A", 4.0)]
+    schema = ["hm_chr", "hm_pos", "effect_allele", "other_allele", "effect_weight"]
+    (tmp_path / "scores").mkdir()
+    pl.DataFrame(rows, schema=schema, orient="row").write_parquet(tmp_path / "scores" / "PGS900010_hmPOS_GRCh38.parquet")
+    build_panel_row_table(tmp_path / "scores", tmp_path / "pvar.parquet", tmp_path / "panel_rows.parquet")
+    assert set(pl.read_parquet(tmp_path / "panel_rows.parquet")["pos"]) == {several}
+    universe = tmp_path / "reference_allele_universe.parquet"
+    pl.DataFrame(
+        [("X", par, "A", "fasta"), ("1", several, "C", "fasta"), ("1", lacks, "A", "fasta")],
+        schema=["chrom", "pos", "ref", "ref_source"], orient="row",
+    ).write_parquet(universe)
+    newer = tmp_path / "PGS900011_hmPOS_GRCh38.parquet"
+    pl.DataFrame([*rows, ("1", several, "G", "C", 8.0)], schema=schema, orient="row").write_parquet(newer)
+    person = pl.DataFrame({
+        "chrom": ["X", "1", "1"], "pos": [par, several, lacks], "ref": ["A", "C", "A"], "alt": ["G", "G", "G"],
+        "GT": ["1/1"] * 3, "genotype": [["G", "G"]] * 3,
+    })
+    for engine in (compute_prs, compute_prs_duckdb):
+        result = engine(
+            vcf_path="", scoring_file=newer, genotypes_lf=person.lazy(), pgs_id="PGS900011", sample_karyotype="XX",
+            genotype_input_mode=GenotypeInputMode.VARIANT_ONLY, reference_universe=prepare_reference_universe(universe),
+        )
+        assert (result.variants_outside_panel, result.weight_mass_outside_panel) == (1, 4.0)
+        assert result.score - result.panel_score == pytest.approx(8.0)

@@ -2236,6 +2236,7 @@ class PRSCatalog:
         karyotype: str | None = None,
         x_coding: str | None = None,
         statistics_basis: str = PercentileMethod.PUBLISHED_STATISTICS,
+        panel_score: float | None = None,
     ) -> tuple[float | None, str]:
         """Estimate population percentile for a given PRS score.
 
@@ -2247,7 +2248,7 @@ class PRSCatalog:
         """
         res = self.percentile_full(
             prs_score, pgs_id, ancestry=ancestry, mean=mean, std=std, panel=panel,
-            karyotype=karyotype, x_coding=x_coding, statistics_basis=statistics_basis,
+            karyotype=karyotype, x_coding=x_coding, statistics_basis=statistics_basis, panel_score=panel_score,
         )
         return res.percentile, res.method
 
@@ -2296,6 +2297,7 @@ class PRSCatalog:
         x_coding: str | None = None,
         statistics_basis: str = PercentileMethod.PUBLISHED_STATISTICS,
         quantiles: Sequence[tuple[float, float]] | None = None,
+        panel_score: float | None = None,
     ) -> PercentileResult:
         """Estimate population percentile and expose the statistics behind it.
 
@@ -2354,6 +2356,10 @@ class PRSCatalog:
                 [0, 1] (just-dna-format ``score_references`` rows with
                 ``statistic = quantile``). A passed mean/std then still gives the
                 z-score; the percentile is the bracket.
+            panel_score: ``PRSResult.panel_score``: the score over only the rows the
+                reference curves counted (#24). Used in place of ``prs_score`` against
+                the reference panel, never against a passed mean/std or quantiles,
+                which describe the full score.
 
         Returns:
             A :class:`PercentileResult`.
@@ -2405,7 +2411,7 @@ class PRSCatalog:
             stats = ancestry_distribution_stats(pgs_id, ancestry, ref_lf)
         if stats is not None:
             ref_mean, ref_std = stats
-            z = (prs_score - ref_mean) / ref_std
+            z = ((prs_score if panel_score is None else panel_score) - ref_mean) / ref_std
             pct = round(_norm_cdf(z) * 100.0, 2)
             method = "reference_panel"
         else:
@@ -2475,17 +2481,19 @@ class PRSCatalog:
         sex: str | None = None,
         weight_mass_coverage: float | None = None,
         panel: str = "1000g",
+        panel_score: float | None = None,
     ) -> AbsoluteRiskBundle:
         """Chain a raw PRS score to an absolute-risk bundle (F12 convenience).
 
         Resolves the percentile via :meth:`percentile_full` (using the **true**
         z-score, not a percentile inversion) and feeds that z into
         :meth:`absolute_risk_bundle`. Returns an empty bundle if no percentile /
-        z-score could be derived, or the calibration is flagged unreliable.
+        z-score could be derived, or the calibration is flagged unreliable. Pass
+        ``PRSResult.panel_score`` as ``panel_score``, as for :meth:`percentile_full`.
         """
         pr = self.percentile_full(
             score, pgs_id, ancestry=ancestry, panel=panel,
-            weight_mass_coverage=weight_mass_coverage,
+            weight_mass_coverage=weight_mass_coverage, panel_score=panel_score,
         )
         if not pr.reliable or pr.z_score is None:
             return AbsoluteRiskBundle()

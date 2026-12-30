@@ -362,7 +362,8 @@ a lookup result. Quarantined PGS IDs remain in `model_analysis` for audit.
 
 - **PRS** — polygenic score for one PGS model; scale is model-specific
 - **PGS ID** — PGS Catalog score identifier
-- **z-score** — `(score - reference mean) / std` for one superpopulation
+- **z-score** — `(score - reference mean) / std` for one superpopulation; where the
+  runtime table has `panel_score` (the sum over only the rows the panel holds), that is the score used
 - **percentile** — `Phi(z) × 100`; relative standing, not probability
 - **match rate** — fraction of scoring variants used
 - **weight coverage** — fraction of absolute model weight used

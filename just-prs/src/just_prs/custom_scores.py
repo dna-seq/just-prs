@@ -119,7 +119,10 @@ def custom_percentiles(
     prs_score: float,
     panel: str = "1000g",
 ) -> dict[str, float] | None:
-    """Percentile of ``prs_score`` in each superpopulation, or ``None`` without a distribution."""
+    """Percentile of ``prs_score`` in each superpopulation, or ``None`` without a distribution.
+
+    Pass ``PRSResult.panel_score`` where it is known: the distribution counts only the rows the panel holds.
+    """
     from just_prs.reference import ancestry_percentile
 
     dist = distributions_path(scoring_file, panel)

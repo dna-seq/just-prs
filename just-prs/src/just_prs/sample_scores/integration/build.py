@@ -210,7 +210,9 @@ def build_model_analysis(
     if frame.height != n_before:
         raise RuntimeError(f"join duplicated runtime keys: {n_before} -> {frame.height}")
 
-    scores_np = frame["score"].to_numpy()
+    # A curve is compared with the sum over the rows it counted (#24), where the runtime has it.
+    on_curve = pl.coalesce("panel_score", "score") if "panel_score" in frame.columns else pl.col("score")
+    scores_np = frame.select(on_curve.alias("score"))["score"].to_numpy()
     eligible_mask_parts: list[pl.Expr] = []
     pop_z: dict[str, np.ndarray] = {}
     pop_pct: dict[str, np.ndarray] = {}

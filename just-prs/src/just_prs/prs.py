@@ -44,6 +44,7 @@ class ScoringContract(enum.StrEnum):
 from just_prs.chip_coverage import Chip, chip_typed_positions
 from just_prs.karyotype import (
     Karyotype,
+    PAR_REGIONS,
     KaryotypeCall,
     XChromosomeCoding,
     ploidy_expr,
@@ -82,6 +83,8 @@ RestorationScope = bool | Chip | Path | pl.DataFrame
 
 # Columns the universe REF lookup is reduced to (and the order callers can rely on).
 _UNIVERSE_COLUMNS = ("chrom", "pos", "ref", "ref_source")
+# Sources of a place whose REF the panel did not give: it has no record there, or several REFs.
+_NOT_A_PANEL_REF = ("fasta", "unresolved")
 
 
 @dataclass(frozen=True)
@@ -108,7 +111,8 @@ class ReferenceUniverse:
 
     ``panel_rows_path`` is the per-row panel table (``just_prs.panel_rows``, #24): the REF
     of the panel record a curve used, for rows at a place whose records have several REFs,
-    where the universe has none.
+    where the universe has none. With it the engines also know which rows no reference
+    curve counted (``PRSResult.panel_score``); without it they cannot tell.
     """
 
     frame: pl.LazyFrame
@@ -191,7 +195,7 @@ def prepare_reference_universe(
     else:
         raise TypeError(f"Unsupported reference-universe source: {type(source)!r}")
 
-    universe_lf = universe_lf.filter(pl.col("ref").is_not_null()).select(
+    universe_lf = universe_lf.select(
         pl.col("chrom").cast(pl.Utf8),
         pl.col("pos").cast(pl.Int64),
         pl.col("ref").cast(pl.Utf8),
@@ -208,7 +212,7 @@ def prepare_reference_universe(
         source_path = _sink_injected_universe(universe_lf)
         universe_lf = pl.scan_parquet(source_path)
 
-    frame = universe_lf
+    frame = universe_lf.filter(pl.col("ref").is_not_null())
     if scope_lf is not None:
         frame = frame.join(scope_lf, on=["chrom", "pos"], how="semi")
 
@@ -1276,6 +1280,7 @@ def _resolve_reference_universe(
     resolved_mode: GenotypeInputMode,
     genome_build: str,
     cache_dir: Path,
+    any_mode: bool = False,
 ) -> ReferenceUniverse | None:
     """Resolve the effective :class:`ReferenceUniverse` for one compute call.
 
@@ -1285,9 +1290,10 @@ def _resolve_reference_universe(
     universe path is available, the universe is parsed once from that path (this
     fallback is what keeps the un-injected single-call path correct, though it
     re-parses per call — inject a handle to avoid that). Returns ``None`` when
-    restoration is off or unavailable.
+    restoration is off or unavailable. ``any_mode`` resolves it in the other modes too,
+    for a caller that reads which rows the curves counted and fills nothing there.
     """
-    if resolved_mode != GenotypeInputMode.VARIANT_ONLY:
+    if resolved_mode != GenotypeInputMode.VARIANT_ONLY and not any_mode:
         return None
     if reference_universe is not None:
         return reference_universe
@@ -1302,67 +1308,68 @@ def _resolve_reference_universe(
     )
 
 
+def _in_par_x_sql(chrom: str, pos: str, genome_build: str) -> str:
+    regions = PAR_REGIONS.get(genome_build, PAR_REGIONS["GRCh38"])["X"]
+    return f"({chrom} = 'X' AND ({' OR '.join(f'{pos} BETWEEN {a} AND {b}' for a, b in regions)}))"
+
+
 def _apply_reference_resolution(
     scoring_norm: pl.LazyFrame,
     universe: ReferenceUniverse | None,
+    *,
+    fill: bool = True,
 ) -> pl.LazyFrame:
     """Fill a missing ``reference_allele`` from a prepared :class:`ReferenceUniverse`.
 
-    ``universe`` is the eligible REF set (already scope-restricted — whole universe
-    for WGS, chip ∩ universe for arrays). ``None`` means restoration is off.
+    ``universe`` holds the REF set and its scope (whole universe for WGS, chip ∩
+    universe for arrays). ``None`` means restoration is off; ``fill=False`` fills
+    nothing and only marks the rows below.
 
     Adds a ``ref_resolved_source`` column (``panel``/``fasta``/null) for accounting;
     the column is always present so downstream aggregation can reference it. Only
     positions whose ``reference_allele`` was null/empty are filled; existing values win.
 
-    This is the **polars-engine** path only. ``compute_prs_duckdb`` does the same
-    fill in SQL (:func:`_duckdb_scoring_relation`) so neither side of the join is
-    hashed on the Python heap; prefer that engine when restoration is on.
+    Adds ``_outside_panel`` too: True for a row no reference curve counted (#24, point 2),
+    by the rule in :func:`_duckdb_scoring_relation`, whose polars twin this is. That
+    function joins in SQL so neither side is hashed on the Python heap; prefer the
+    DuckDB engine when restoration is on.
 
-    The join is **flipped** so the small scoring side is hashed, not the 34M-row
-    universe: the universe is first reduced (via a semi-join) to just the scoring
-    positions, yielding a lookup of at most one row per scoring position, which is
-    then left-joined back.
+    The universe is first reduced (via a semi-join) to the scoring positions, so the
+    small scoring side is hashed, not the 34M-row universe.
     """
     schema = scoring_norm.collect_schema().names()
     if universe is None:
-        if "ref_resolved_source" not in schema:
-            scoring_norm = scoring_norm.with_columns(
-                pl.lit(None, dtype=pl.Utf8).alias("ref_resolved_source")
-            )
-        return scoring_norm
+        return scoring_norm.with_columns(
+            pl.lit(None, dtype=pl.Utf8).alias("ref_resolved_source"), pl.lit(False).alias("_outside_panel")
+        )
 
-    universe_lf = universe.frame.select(
-        pl.col("chrom").alias("_u_chrom"),
-        pl.col("pos").alias("_u_pos"),
-        pl.col("ref").alias("_u_ref"),
-        pl.col("ref_source").alias("_u_src"),
-    )
+    place = ["_u_chrom", "_u_pos"]
     # Hash the small scoring side: reduce the universe to scoring positions first.
     scoring_positions = scoring_norm.select(
-        pl.col("chr_name_norm").alias("_u_chrom"),
-        pl.col("chr_pos_norm").alias("_u_pos"),
+        pl.col("chr_name_norm").alias("_u_chrom"), pl.col("chr_pos_norm").alias("_u_pos")
     ).unique()
-    ref_lookup = universe_lf.join(
-        scoring_positions, on=["_u_chrom", "_u_pos"], how="semi"
-    ).collect()
-
-    ref_unknown = pl.col("reference_allele").is_null() | (
-        pl.col("reference_allele").str.len_chars() == 0
-    )
-    fill_mask = ref_unknown & pl.col("_u_ref").is_not_null()
+    source = pl.scan_parquet(universe.source_path) if universe.source_path is not None else universe.frame
+    lookup = source.select(
+        pl.col("chrom").alias("_u_chrom"), pl.col("pos").cast(pl.Int64).alias("_u_pos"),
+        pl.col("ref").alias("_u_ref"), pl.col("ref_source").alias("_u_src"),
+    ).join(scoring_positions, on=place, how="semi").collect()
     joined = scoring_norm.join(
-        ref_lookup.lazy(),
-        left_on=["chr_name_norm", "chr_pos_norm"],
-        right_on=["_u_chrom", "_u_pos"],
-        how="left",
+        lookup.lazy(), left_on=["chr_name_norm", "chr_pos_norm"], right_on=place, how="left", maintain_order="left",
     )
+    if universe.scope_frame is None:
+        joined = joined.with_columns(pl.lit(fill).alias("_in_scope"))
+    else:
+        scope = universe.scope_frame.select(
+            pl.col("chrom").alias("_u_chrom"), pl.col("pos").alias("_u_pos"), pl.lit(fill).alias("_in_scope")
+        ).unique()
+        joined = joined.join(
+            scope, left_on=["chr_name_norm", "chr_pos_norm"], right_on=place, how="left", maintain_order="left",
+        ).with_columns(pl.col("_in_scope").fill_null(False))
+
+    row_ref, outside = pl.lit(None, dtype=pl.Utf8), pl.lit(False)
     if universe.panel_rows_path is not None:
-        rows = pl.scan_parquet(universe.panel_rows_path).filter("matched")
-        if universe.scope_frame is not None:
-            rows = rows.join(universe.scope_frame, on=["chrom", "pos"], how="semi")
-        rows = rows.join(
-            scoring_positions, left_on=["chrom", "pos"], right_on=["_u_chrom", "_u_pos"], how="semi"
+        rows = pl.scan_parquet(universe.panel_rows_path).join(
+            scoring_positions, left_on=["chrom", "pos"], right_on=place, how="semi"
         ).collect()
         keys = {
             "chr_name_norm": pl.col("chrom"), "chr_pos_norm": pl.col("pos"), "_r_effect": pl.col("effect_allele"),
@@ -1377,29 +1384,54 @@ def _apply_reference_resolution(
                 pl.col("_has_other").alias("_r_has"),
             )
             .join(
-                rows.lazy().select(pl.col("ref").alias("_r_ref"), **keys),
+                rows.lazy().select(pl.col("ref").alias("_r_ref"), pl.col("matched").alias("_r_matched"), **keys),
                 on=list(keys), how="left", nulls_equal=True, maintain_order="left",
             )
-            .with_columns(
-                pl.coalesce("_r_ref", "_u_ref").alias("_u_ref"),
-                pl.when(pl.col("_r_ref").is_not_null()).then(pl.lit("panel")).otherwise("_u_src").alias("_u_src"),
+            .join(
+                rows.lazy().select("chrom", "pos", pl.lit(True).alias("_r_place")).unique(),
+                left_on=["chr_name_norm", "chr_pos_norm"], right_on=["chrom", "pos"], how="left", maintain_order="left",
             )
-            .drop("_r_ref", "_r_effect", "_r_other", "_r_candidates", "_r_has")
         )
-    return (
-        joined
-        .with_columns(
-            pl.when(fill_mask)
-            .then(pl.col("_u_ref"))
-            .otherwise(pl.col("reference_allele"))
-            .alias("reference_allele"),
-            pl.when(fill_mask)
-            .then(pl.col("_u_src"))
-            .otherwise(pl.lit(None, dtype=pl.Utf8))
-            .alias("ref_resolved_source"),
+        regions = PAR_REGIONS.get(universe.genome_build, PAR_REGIONS["GRCh38"])["X"]
+        in_par = (pl.col("chr_name_norm") == "X") & pl.any_horizontal(
+            pl.col("chr_pos_norm").is_between(start, end) for start, end in regions
         )
-        .drop("_u_ref", "_u_src")
+        row_ref = pl.col("_r_ref")
+        outside = pl.coalesce(
+            pl.col("_r_matched").not_(),
+            pl.col("_u_src").is_in(_NOT_A_PANEL_REF) & in_par.not_() & pl.col("_r_place").is_null(),
+            pl.lit(False),
+        )
+
+    ref_unknown = pl.col("reference_allele").is_null() | (pl.col("reference_allele").str.len_chars() == 0)
+    found = pl.coalesce(row_ref, "_u_ref")
+    fill_mask = ref_unknown & found.is_not_null() & pl.col("_in_scope")
+    source_name = pl.when(row_ref.is_not_null()).then(pl.lit("panel")).otherwise("_u_src")
+    return joined.with_columns(
+        pl.when(fill_mask).then(found).otherwise(pl.col("reference_allele")).alias("reference_allele"),
+        pl.when(fill_mask).then(source_name).otherwise(pl.lit(None, dtype=pl.Utf8)).alias("ref_resolved_source"),
+        outside.alias("_outside_panel"),
+    ).drop(
+        "_u_ref", "_u_src", "_in_scope", "_r_ref", "_r_matched", "_r_place", "_r_effect", "_r_other",
+        "_r_candidates", "_r_has", strict=False,
     )
+
+
+def _panel_score_fields(
+    universe: ReferenceUniverse | None, score: float, panel_score: float, n_outside: int, mass_outside: float,
+) -> dict[str, float | int | None]:
+    """The ``PRSResult`` fields of the sum a reference curve is compared with (#24, point 2).
+
+    None without the per-row panel table: a place alone does not say whether the panel
+    holds the row. With nothing left out it is the score itself, to the last digit.
+    """
+    if universe is None or universe.panel_rows_path is None:
+        return {"panel_score": None, "variants_outside_panel": None, "weight_mass_outside_panel": None}
+    return {
+        "panel_score": panel_score if n_outside else score,
+        "variants_outside_panel": n_outside,
+        "weight_mass_outside_panel": mass_outside,
+    }
 
 
 def _assert_sample_build_matches(
@@ -1543,8 +1575,11 @@ def compute_prs(
             resolved_mode=resolved_mode,
             genome_build=genome_build,
             cache_dir=cache_dir,
+            any_mode=True,
         )
-        scoring_norm = _apply_reference_resolution(scoring_norm, ref_universe)
+        scoring_norm = _apply_reference_resolution(
+            scoring_norm, ref_universe, fill=resolved_mode == GenotypeInputMode.VARIANT_ONLY
+        )
         karyotype = resolve_karyotype(
             sample_karyotype,
             genotypes_lf=genotypes_lf,
@@ -1695,6 +1730,10 @@ def compute_prs(
             (resolved_tier_expr & (pl.col("ref_resolved_source") == "panel")).cast(pl.Int64).sum().alias("variants_ref_resolved_panel"),
             (resolved_tier_expr & (pl.col("ref_resolved_source") == "fasta")).cast(pl.Int64).sum().alias("variants_ref_resolved_fasta"),
             pl.col("weighted_dosage").sum().alias("prs_score"),
+            pl.col("weighted_dosage").filter(pl.col("_outside_panel").not_()).sum().alias("panel_score"),
+            (pl.col("_outside_panel") & pl.col("resolved_dosage").is_not_null()).cast(pl.Int64).sum().alias("variants_outside_panel"),
+            variant_mass_expr.filter(pl.col("_outside_panel") & pl.col("resolved_dosage").is_not_null())
+            .sum().alias("weight_mass_outside_panel"),
             (
                 # A frequency-filled locus has an expected dose, not a genotype:
                 # its weight is not covered.
@@ -1729,6 +1768,11 @@ def compute_prs(
             prs_score = 0.0
         else:
             prs_score = float(agg["prs_score"][0] or 0.0)
+
+        panel_fields = _panel_score_fields(
+            ref_universe, prs_score, float(agg["panel_score"][0] or 0.0),
+            int(agg["variants_outside_panel"][0] or 0), float(agg["weight_mass_outside_panel"][0] or 0.0),
+        )
 
         match_rate = variants_matched / variants_total if variants_total > 0 else 0.0
         weight_mass_matched = float(agg["weight_mass_matched"][0] or 0.0)
@@ -1794,6 +1838,7 @@ def compute_prs(
             weight_mass_matched=weight_mass_matched,
             weight_mass_total=weight_mass_total,
             weight_mass_coverage=weight_mass_coverage,
+            **panel_fields,
             genotype_input_mode=resolved_mode.value,
             scoring_contract=contract.value,
             detected_genome_build=detected_build,
@@ -2055,10 +2100,16 @@ class _DuckDbScoreAgg:
     variants_hemizygous: int = 0
     variants_counted_once: int = 0
     variants_callable_reference: int = 0
+    panel_score: float = 0.0
+    variants_outside_panel: int = 0
+    weight_mass_outside_panel: float = 0.0
     matched_terms: _MatchedTermSums | None = None
 
     def add(self, other: _DuckDbScoreAgg) -> None:
         self.prs_score += other.prs_score
+        self.panel_score += other.panel_score
+        self.variants_outside_panel += other.variants_outside_panel
+        self.weight_mass_outside_panel += other.weight_mass_outside_panel
         self.observed_called += other.observed_called
         self.variants_observed += other.variants_observed
         self.variants_assumed_hom_ref += other.variants_assumed_hom_ref
@@ -2102,36 +2153,36 @@ class _UniverseSql:
 
     places: str
     rows: str | None = None
+    in_scope: str = "TRUE"
+    in_par: str = "FALSE"
 
 
 def _duckdb_universe_sql(
     conn: duckdb.DuckDBPyConnection, universe: ReferenceUniverse
 ) -> _UniverseSql:
-    """SQL for the eligible REF set, read straight from the universe parquet.
+    """SQL for the REF set, read straight from the universe parquet.
 
     ``read_parquet`` keeps the ~34M-row REF set inside DuckDB, which streams it
     under the connection's ``memory_limit`` and spills to disk if needed — the same
     reason the reference-panel path scans the 75M-row ``.pvar`` instead of loading
-    it into polars. A restoration scope is a semi-join against the registered
-    position set; scopes are small and bounded (a chip is ~648K positions), unlike
-    the universe itself.
+    it into polars. A restoration scope is a test of each scoring row against the
+    registered position set; scopes are small and bounded (a chip is ~648K positions),
+    unlike the universe itself.
     """
-    scope_sql = ""
+    in_scope = "TRUE"
     if universe.scope_frame is not None:
         conn.register("restoration_scope", universe.scope_frame.collect().to_arrow())
-        scope_sql = (
-            " AND EXISTS (SELECT 1 FROM restoration_scope rs"
-            " WHERE rs.chrom = u.chrom AND rs.pos = u.pos)"
+        in_scope = (
+            "EXISTS (SELECT 1 FROM restoration_scope rs"
+            " WHERE rs.chrom = sc.chr_name_norm AND rs.pos = sc.chr_pos_norm)"
         )
     places = (
-        "SELECT u.chrom AS _u_chrom, u.pos AS _u_pos,"
-        " u.ref AS _u_ref, u.ref_source AS _u_src"
+        "SELECT u.chrom AS _u_chrom, u.pos AS _u_pos, u.ref AS _u_ref, u.ref_source AS _u_src"
         f" FROM read_parquet('{universe.source_path}') u"
-        f" WHERE u.ref IS NOT NULL{scope_sql}"
     )
-    if universe.panel_rows_path is None:
-        return _UniverseSql(places)
-    return _UniverseSql(places, f"SELECT u.* FROM read_parquet('{universe.panel_rows_path}') u WHERE u.matched{scope_sql}")
+    rows = None if universe.panel_rows_path is None else f"read_parquet('{universe.panel_rows_path}')"
+    in_par = _in_par_x_sql("sc.chr_name_norm", "sc.chr_pos_norm", universe.genome_build)
+    return _UniverseSql(places, rows, in_scope, in_par)
 
 
 def _duckdb_callable_sql(conn: duckdb.DuckDBPyConnection, positions: pl.LazyFrame | None) -> str:
@@ -2151,42 +2202,66 @@ def _duckdb_callable_sql(conn: duckdb.DuckDBPyConnection, positions: pl.LazyFram
 
 
 def _duckdb_scoring_relation(
-    conn: duckdb.DuckDBPyConnection, *, universe_sql: _UniverseSql | None, callable_sql: str | None = None
+    conn: duckdb.DuckDBPyConnection,
+    *,
+    universe_sql: _UniverseSql | None,
+    callable_sql: str | None = None,
+    fill: bool = True,
 ) -> None:
     """Expose the registered ``scoring`` rows as ``scoring_resolved``.
 
     With restoration on, a null/empty ``reference_allele`` is filled by a SQL LEFT
     JOIN against the universe relation, or against the per-row panel table where the
-    place alone has no REF (#24), and ``ref_resolved_source`` records which tier supplied it. With restoration off the column is a typed null so the
-    scoring SQL can reference it unconditionally. ``callable_sql`` (strict contract
-    only, see :func:`_duckdb_callable_sql`) adds the per-row ``_in_callable`` flag.
+    place alone has no REF (#24), and ``ref_resolved_source`` records which tier supplied
+    it. With restoration off, or ``fill=False`` (a mode where an absent row is never
+    hom-ref), the column is a typed null so the scoring SQL can reference it
+    unconditionally. ``callable_sql`` (strict contract only, see
+    :func:`_duckdb_callable_sql`) adds the per-row ``_in_callable`` flag.
+
+    ``_outside_panel`` marks a row no reference curve counted (#24, point 2): the
+    per-row table says the panel did not match it, or the universe took the place's REF
+    from elsewhere than the panel and that table does not know the place. The universe's
+    source alone does not say it: it reads the panel's PAR1/PAR2 contigs as absent, and a
+    place with several REFs as unresolved or FASTA. So a pseudoautosomal place, a
+    place neither table knows, and every row without the per-row table stay False.
     """
     callable_column = "" if callable_sql is None else f", ({callable_sql}) AS _in_callable"
     if universe_sql is None:
         conn.execute(
             f"CREATE OR REPLACE TEMP VIEW {_DUCKDB_SCORING_RELATION} AS "
-            f"SELECT sc.*, CAST(NULL AS VARCHAR) AS ref_resolved_source{callable_column} FROM scoring sc"
+            f"SELECT sc.*, CAST(NULL AS VARCHAR) AS ref_resolved_source, FALSE AS _outside_panel{callable_column} FROM scoring sc"
         )
         return
-    row_ref, row_source, row_join = "NULL", "u._u_src", ""
+    row_ref, row_join, outside = "CAST(NULL AS VARCHAR)", "", "FALSE"
     if universe_sql.rows is not None:
         has_other = "other_allele" in conn.execute("SELECT * FROM scoring LIMIT 0").pl().columns
         other = "upper(sc.other_allele)" if has_other else "CAST(NULL AS VARCHAR)"
-        row_ref, row_source = "r.ref", "CASE WHEN r.ref IS NOT NULL THEN 'panel' ELSE u._u_src END"
+        row_ref = "r.ref"
         row_join = f"""
-        LEFT JOIN ({universe_sql.rows}) r
+        LEFT JOIN {universe_sql.rows} r
           ON r.chrom = sc.chr_name_norm AND r.pos = sc.chr_pos_norm AND r.has_other = sc._has_other
           AND r.effect_allele = upper(sc.effect_allele)
           AND r.other_allele IS NOT DISTINCT FROM {other}
-          AND r.other_candidates IS NOT DISTINCT FROM upper(sc.other_candidates)"""
+          AND r.other_candidates IS NOT DISTINCT FROM upper(sc.other_candidates)
+        LEFT JOIN (
+            SELECT DISTINCT k.chrom, k.pos FROM {universe_sql.rows} k
+            SEMI JOIN scoring sk ON sk.chr_name_norm = k.chrom AND sk.chr_pos_norm = k.pos
+        ) kp ON kp.chrom = sc.chr_name_norm AND kp.pos = sc.chr_pos_norm"""
+        not_panel = ", ".join(f"'{name}'" for name in _NOT_A_PANEL_REF)
+        outside = (
+            f"COALESCE(NOT r.matched, u._u_src IN ({not_panel}) AND NOT {universe_sql.in_par} AND kp.pos IS NULL, FALSE)"
+        )
+    found = f"COALESCE({row_ref}, u._u_ref)"
+    fills = f"sc._in_scope AND NULLIF(sc.reference_allele, '') IS NULL AND {found} IS NOT NULL"
     conn.execute(f"""
         CREATE OR REPLACE TEMP VIEW {_DUCKDB_SCORING_RELATION} AS
         SELECT
-            sc.* EXCLUDE (reference_allele),
-            COALESCE(NULLIF(sc.reference_allele, ''), {row_ref}, u._u_ref) AS reference_allele,
-            CASE WHEN NULLIF(sc.reference_allele, '') IS NULL THEN {row_source} END
-                AS ref_resolved_source{callable_column}
-        FROM scoring sc
+            sc.* EXCLUDE (reference_allele, _in_scope),
+            CASE WHEN {fills} THEN {found} ELSE NULLIF(sc.reference_allele, '') END AS reference_allele,
+            CASE WHEN {fills} THEN CASE WHEN {row_ref} IS NOT NULL THEN 'panel' ELSE u._u_src END END
+                AS ref_resolved_source,
+            {outside} AS _outside_panel{callable_column}
+        FROM (SELECT sc.*, ({universe_sql.in_scope if fill else 'FALSE'}) AS _in_scope FROM scoring sc) sc
         LEFT JOIN ({universe_sql.places}) u
           ON u._u_chrom = sc.chr_name_norm AND u._u_pos = sc.chr_pos_norm{row_join}
     """)
@@ -2265,20 +2340,24 @@ def _duckdb_score_registered(
             COALESCE(SUM(CASE WHEN resolved_dosage IS NOT NULL AND s._ploidy <> 2 THEN 1 ELSE 0 END), 0) AS variants_hemizygous,
             COALESCE(SUM(CASE WHEN resolved_dosage IS NOT NULL AND s._ploidy <> 2 AND s._dose_scale = 1 THEN 1 ELSE 0 END), 0)
                 AS variants_counted_once,
-            COALESCE(SUM(variants_callable_reference), 0) AS variants_callable_reference{matched_sql}
+            COALESCE(SUM(variants_callable_reference), 0) AS variants_callable_reference,
+            COALESCE(SUM({weighted_sql}) FILTER (WHERE NOT s._outside_panel), 0.0) AS panel_score,
+            COUNT(*) FILTER (WHERE s._outside_panel AND resolved_dosage IS NOT NULL) AS variants_outside_panel,
+            COALESCE(SUM(variant_mass) FILTER (WHERE s._outside_panel AND resolved_dosage IS NOT NULL), 0.0)
+                AS weight_mass_outside_panel{matched_sql}
         FROM resolved s
     """).fetchone()
     assert row is not None
     sums: _MatchedTermSums | None = None
     if matched_terms:
         shared_sites: dict[str, int] = {}
-        for site in row[19] or []:
+        for site in row[22] or []:
             shared_sites[site] = shared_sites.get(site, 0) + 1
         sums = _MatchedTermSums(
-            mean=float(row[15] or 0.0),
-            variance=float(row[16] or 0.0),
-            n_with_frequency=int(row[17]),
-            n_missing_frequency=int(row[18]),
+            mean=float(row[18] or 0.0),
+            variance=float(row[19] or 0.0),
+            n_with_frequency=int(row[20]),
+            n_missing_frequency=int(row[21]),
             shared_sites=shared_sites,
         )
     return _DuckDbScoreAgg(
@@ -2298,6 +2377,9 @@ def _duckdb_score_registered(
         variants_hemizygous=int(row[12]),
         variants_counted_once=int(row[13]),
         variants_callable_reference=int(row[14]),
+        panel_score=float(row[15]),
+        variants_outside_panel=int(row[16]),
+        weight_mass_outside_panel=float(row[17] or 0.0),
     )
 
 
@@ -2416,8 +2498,8 @@ def compute_prs_duckdb(
             geno_mode_lf = read_genotypes(vcf_path)
             resolved_mode = _resolve_genotype_input_mode(genotype_input_mode, geno_mode_lf)
 
-        # Resolve the REF universe handle (restoration only engages in variant_only
-        # mode). The fill itself happens in SQL against the universe parquet — see
+        # Resolve the REF universe handle (it fills a REF in variant_only mode only; in
+        # every mode it says which rows the reference curves counted). The fill itself happens in SQL against the universe parquet — see
         # ``_duckdb_scoring_relation``, which also supplies the ``ref_resolved_source``
         # column (typed null when restoration is off) that the scoring SQL reads.
         ref_universe = _resolve_reference_universe(
@@ -2427,6 +2509,7 @@ def compute_prs_duckdb(
             resolved_mode=resolved_mode,
             genome_build=genome_build,
             cache_dir=cache_dir,
+            any_mode=True,
         )
 
         if shared_tables is not None:
@@ -2573,13 +2656,14 @@ def compute_prs_duckdb(
                 "matched_terms": matched_terms,
                 "multi_row_sites": multi_row_sites,
             }
+            fill_refs = resolved_mode == GenotypeInputMode.VARIANT_ONLY
             agg = _DuckDbScoreAgg()
             if variants_total == 0:
                 pass
             elif not chunked:
                 scoring_df = scoring_norm.collect()
                 conn.register("scoring", scoring_df.to_arrow())
-                _duckdb_scoring_relation(conn, universe_sql=universe_sql, callable_sql=callable_sql)
+                _duckdb_scoring_relation(conn, universe_sql=universe_sql, callable_sql=callable_sql, fill=fill_refs)
                 agg = _duckdb_score_registered(conn, **score_kwargs)
                 del scoring_df
             else:
@@ -2598,7 +2682,7 @@ def compute_prs_duckdb(
                         karyotype, genome_build, x_coding,
                     ).collect()
                     conn.register("scoring", chunk_df.to_arrow())
-                    _duckdb_scoring_relation(conn, universe_sql=universe_sql, callable_sql=callable_sql)
+                    _duckdb_scoring_relation(conn, universe_sql=universe_sql, callable_sql=callable_sql, fill=fill_refs)
                     agg.add(_duckdb_score_registered(conn, **score_kwargs))
                     conn.unregister("scoring")
                     del chunk_df
@@ -2627,6 +2711,9 @@ def compute_prs_duckdb(
         variants_ref_resolved_panel = agg.variants_ref_resolved_panel
         variants_ref_resolved_fasta = agg.variants_ref_resolved_fasta
         weight_mass_matched = agg.weight_mass_matched
+        panel_fields = _panel_score_fields(
+            ref_universe, prs_score, agg.panel_score, agg.variants_outside_panel, agg.weight_mass_outside_panel
+        )
         variants_callable_reference = agg.variants_callable_reference
         variants_matched = (
             observed_called + variants_assumed_hom_ref + variants_maf_filled + variants_callable_reference
@@ -2696,6 +2783,7 @@ def compute_prs_duckdb(
             weight_mass_matched=weight_mass_matched,
             weight_mass_total=weight_mass_total,
             weight_mass_coverage=weight_mass_coverage,
+            **panel_fields,
             genotype_input_mode=resolved_mode.value,
             scoring_contract=contract.value,
             detected_genome_build=detected_build,

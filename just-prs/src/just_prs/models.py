@@ -392,6 +392,21 @@ class PRSResult(BaseModel):
         default=None,
         description="C_wt: weight_mass_matched / weight_mass_total — fraction of total effect-weight mass carried by matched variants",
     )
+    panel_score: float | None = Field(
+        default=None,
+        description=(
+            "The score summed over only the rows the reference curves counted (#24): what a "
+            "reference-panel percentile compares. Rows the panel does not hold count in "
+            "'score' and for nobody on the curve. None when the per-row panel table was not "
+            "used (restoration off, or the table is not on this host)"
+        ),
+    )
+    variants_outside_panel: int | None = Field(
+        default=None, description="Scored rows left out of panel_score; None when unknown"
+    )
+    weight_mass_outside_panel: float | None = Field(
+        default=None, description="Sum of |effect_weight| over the rows left out of panel_score; None when unknown"
+    )
     genotype_input_mode: str = Field(
         default="plink_present_only",
         description="How absent genotype loci were interpreted during scoring",

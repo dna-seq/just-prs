@@ -204,6 +204,7 @@ def enrich_prs_result(
             weight_mass_coverage=result.weight_mass_coverage,
             karyotype=result.karyotype,
             x_coding=result.x_coding,
+            panel_score=result.panel_score,
         )
         pct_value = pr.percentile
         pct_method = pr.method
@@ -238,7 +239,8 @@ def enrich_prs_result(
     all_pop_values: dict[str, float] = {}
     if compute_all_populations and percentile_allowed:
         all_pop_values = _all_population_percentiles(
-            catalog, result.score, result.pgs_id, karyotype=result.karyotype, x_coding=result.x_coding
+            catalog, result.score, result.pgs_id, karyotype=result.karyotype, x_coding=result.x_coding,
+            panel_score=result.panel_score,
         )
     all_pop_text = (
         ", ".join(f"{sp}: {pct:.1f}%" for sp, pct in sorted(all_pop_values.items()))
@@ -442,10 +444,13 @@ def _all_population_percentiles(
     pgs_id: str,
     karyotype: str | None = None,
     x_coding: str | None = None,
+    panel_score: float | None = None,
 ) -> dict[str, float]:
     values: dict[str, float] = {}
     for sp in SUPERPOPULATIONS:
-        pct, method = catalog.percentile(score, pgs_id, ancestry=sp, karyotype=karyotype, x_coding=x_coding)
+        pct, method = catalog.percentile(
+            score, pgs_id, ancestry=sp, karyotype=karyotype, x_coding=x_coding, panel_score=panel_score
+        )
         if pct is not None and method == "reference_panel":
             values[sp] = round(pct, 1)
     return values

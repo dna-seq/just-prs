@@ -845,7 +845,9 @@ def compute(
                 "1000G percentile is given.[/yellow]"
             )
         else:
-            percentiles = custom_percentiles(scoring_file, result.score)
+            percentiles = custom_percentiles(
+                scoring_file, result.score if result.panel_score is None else result.panel_score
+            )
             if percentiles:
                 custom_percentile_rows.append((label, percentiles))
     else:
@@ -3604,7 +3606,7 @@ def _compute_trait_results(
                 r.score, r.pgs_id, ancestry=ancestry,
                 weight_mass_coverage=r.weight_mass_coverage,
                 user_match_rate=r.match_rate,
-                karyotype=r.karyotype, x_coding=r.x_coding,
+                karyotype=r.karyotype, x_coding=r.x_coding, panel_score=r.panel_score,
             )
             pctl = pctl_result.percentile
             z_score = pctl_result.z_score
@@ -3839,7 +3841,7 @@ def plot_bell_curve_cmd(
                     result.score, result.pgs_id, ancestry=ancestry,
                     weight_mass_coverage=result.weight_mass_coverage,
                     user_match_rate=result.match_rate,
-                    karyotype=result.karyotype, x_coding=result.x_coding,
+                    karyotype=result.karyotype, x_coding=result.x_coding, panel_score=result.panel_score,
                 )
                 score = result.score
                 score_info = catalog.score_info_row(pgs_id, genome_build=sample_build)
@@ -3901,7 +3903,7 @@ def plot_bell_curve_cmd(
                         result.score, result.pgs_id, ancestry=ancestry,
                         weight_mass_coverage=result.weight_mass_coverage,
                         user_match_rate=result.match_rate,
-                        karyotype=result.karyotype, x_coding=result.x_coding,
+                        karyotype=result.karyotype, x_coding=result.x_coding, panel_score=result.panel_score,
                     )
                     multi_scores[label] = result.score
                     s_rd = {

@@ -217,6 +217,20 @@ gotcha: [reference-restoration.md](reference-restoration.md). Only positions who
 (`RefSource` StrEnum). Point-sets today; interval/range scopes (e.g. a callability BED)
 are a planned overlap-join extension.
 
+### What a reference curve is compared with (#24)
+
+A scoring row the reference panel does not hold counts in a person's `score` and for nobody
+on the curve. With a universe handle and its per-row panel table (`panel_rows[_<build>].parquet`)
+both engines also sum `PRSResult.panel_score` over only the rows the curves counted, and every
+reference-panel percentile (`percentile_full(..., panel_score=)`) uses it. `score` itself, and
+published or theoretical statistics, are untouched. `variants_outside_panel` and
+`weight_mass_outside_panel` say what was left out. On anton PGS000081 leaves out 2 of 14 rows
+and moves from the 99th to the 62nd percentile.
+
+The universe's `ref_source` alone does not say that the panel lacks a place (`fasta` also covers
+chrX PAR and places with several REFs), so without the table, or with restoration off, the three
+fields are None and the percentile is of `score`, as before.
+
 ### Build-gating (important)
 
 Restoration is correct only when the input build, the chip-manifest build, and the

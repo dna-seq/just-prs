@@ -35,9 +35,9 @@ PARTS_SUBDIR = "parts/runtime"
 CANARY_PARTS_SUBDIR = "parts/canary"
 QUARANTINE_DIRNAME = "_quarantine"
 META_SUFFIX = ".meta.json"
-PART_SCHEMA_VERSION = 2
+PART_SCHEMA_VERSION = 3
 """2: rows carry ``theoretical_basis`` and their statistics sum over the matched terms
-(B4). A part of an older schema is stale, so the next run rescores it rather than
+(B4). 3: rows carry ``panel_score``, what a reference curve is compared with (#24). A part of an older schema is stale, so the next run rescores it rather than
 publish two bases in one table."""
 
 RUNTIME_KEY = (

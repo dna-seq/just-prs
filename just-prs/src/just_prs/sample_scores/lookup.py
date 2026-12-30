@@ -118,20 +118,25 @@ def lookup_precomputed_prs(
         source = Path(vcf_path) if vcf_path else None
         if source is not None and source.suffix == ".parquet":
             source = None
+        # A caller's frame is what gets scored, so it, not the file beside it, says whose genome it is.
         genotypes: pl.LazyFrame | None = genotypes_lf
+        genotypes_path: Path | None = None
         if genotypes is None and genotypes_parquet:
             parquet = Path(genotypes_parquet)
             if parquet_cache_is_readable(parquet):
                 genotypes = pl.scan_parquet(parquet)
-        elif source is None and vcf_path and str(vcf_path).endswith(".parquet"):
+                genotypes_path = parquet
+        elif genotypes is None and source is None and vcf_path and str(vcf_path).endswith(".parquet"):
             parquet = Path(vcf_path)
             if parquet_cache_is_readable(parquet):
                 genotypes = pl.scan_parquet(parquet)
+                genotypes_path = parquet
 
         sample = resolve_sample(
             samples,
             source_path=source if source is not None and source.exists() else None,
             genotypes=genotypes,
+            genotypes_path=genotypes_path,
             alias=alias,
             cache_dir=root,
         )

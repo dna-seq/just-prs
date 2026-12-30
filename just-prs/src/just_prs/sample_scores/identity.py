@@ -4,6 +4,9 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
+import threading
+import weakref
 from pathlib import Path
 from collections.abc import Callable
 from typing import Any
@@ -18,6 +21,8 @@ from just_prs.sample_scores.models import (
 )
 
 _CHUNK = 1 << 20
+_HASH_ROWS = 500_000
+_SHOWN_ALLELE = 30
 _AUTOSOME = {str(i) for i in range(1, 23)}
 
 
@@ -58,16 +63,49 @@ def source_sha256(path: Path) -> str:
     return digest.hexdigest()
 
 
-def _genotype_token(value: Any) -> str:
-    if value is None:
+def _genotype_token(call: list[str | None] | str | None) -> str:
+    """The text one call is hashed as.
+
+    A list of alleles is written as polars 1.x prints a Series of them, in the call's own
+    order and with an allele cut after 30 characters. That was never meant (the format was
+    described as sorted alleles joined by ``/``), but every published
+    ``genotype_sha256_v1`` is made of it, so it is the format. It is spelled out here so
+    that no polars release or display setting can change a genome's identity.
+    """
+    if call is None:
         return "."
-    if isinstance(value, (list, tuple)):
-        alleles = [str(part) for part in value if part not in (None, "")]
-        if not alleles:
-            return "."
-        return "/".join(sorted(alleles))
-    text = str(value).strip()
-    return text if text else "."
+    if isinstance(call, str):
+        return call.strip() or "."
+    shown = []
+    for allele in call:
+        if allele is None:
+            shown.append("null")
+        elif len(allele) > _SHOWN_ALLELE:
+            shown.append(f'"{allele[:_SHOWN_ALLELE]}…')
+        else:
+            shown.append(f'"{allele}"')
+    lines = "".join(f"\t{allele}\n" for allele in shown)
+    return f"shape: ({len(call)},)\nSeries: '' [str]\n[\n{lines}]"
+
+
+def _genotype_tokens(calls: pl.Series) -> pl.Series:
+    """``_genotype_token`` of every call, worked out once per distinct call.
+
+    Millions of calls have some ten thousand distinct ones (indel alleles, mostly); a
+    Python call per row is what made hashing one genome take minutes.
+    """
+    if isinstance(calls.dtype, pl.Array):
+        calls = calls.arr.to_list()
+    is_list = isinstance(calls.dtype, pl.List)
+    calls = calls.cast(pl.List(pl.Utf8) if is_list else pl.Utf8)
+    distinct = calls.unique()
+    tokens = [_genotype_token(call) for call in distinct.to_list()]
+    known = pl.DataFrame({"call": distinct, "gt": pl.Series(tokens, dtype=pl.Utf8)})
+    return (
+        pl.DataFrame({"call": calls})
+        .join(known, on="call", how="left", nulls_equal=True, maintain_order="left")
+        .get_column("gt")
+    )
 
 
 def genotype_sha256_v1(
@@ -83,7 +121,7 @@ def genotype_sha256_v1(
         {chrom}\\t{pos}\\t{ref}\\t{alt}\\t{gt}\\n
 
     Rows are sorted by canonical chromosome, position, ref, alt. ``gt`` is
-    sorted alleles joined by ``/``, or ``.`` when missing. Independent of
+    the call as ``_genotype_token`` writes it, or ``.`` when missing. Independent of
     path, gzip, parquet compression, and row-group layout.
     """
     frame = genotypes.collect() if isinstance(genotypes, pl.LazyFrame) else genotypes
@@ -95,41 +133,62 @@ def genotype_sha256_v1(
     if gt_col is None:
         raise ValueError("Genotype frame must have a 'genotype' or 'GT' column")
 
-    work = frame.select(
-        pl.col("chrom").cast(pl.Utf8).alias("chrom"),
-        pl.col("pos").cast(pl.Int64).alias("pos"),
-        pl.col("ref").cast(pl.Utf8).alias("ref"),
-        pl.col("alt").cast(pl.Utf8).alias("alt"),
-        pl.col(gt_col).alias("gt_raw"),
+    chroms = frame.get_column("chrom").cast(pl.Utf8).unique().to_list()
+    names = {chrom: normalize_chrom(chrom) for chrom in chroms}
+    ranks = pl.DataFrame(
+        {
+            "chrom": chroms,
+            "chrom_norm": [names[chrom] for chrom in chroms],
+            "rank": [_chrom_sort_key(names[chrom])[0] for chrom in chroms],
+        },
+        schema={"chrom": pl.Utf8, "chrom_norm": pl.Utf8, "rank": pl.Int64},
     )
-    chroms = [normalize_chrom(value) for value in work["chrom"].to_list()]
-    work = work.with_columns(pl.Series("chrom_norm", chroms))
-    order = sorted(
-        range(work.height),
-        key=lambda idx: (
-            _chrom_sort_key(chroms[idx]),
-            int(work["pos"][idx]),
-            str(work["ref"][idx]),
-            str(work["alt"][idx]),
-        ),
+    work = frame.select(
+        pl.col("chrom").cast(pl.Utf8),
+        pl.col("pos").cast(pl.Int64),
+        # A missing allele is written "None": the digests published so far were.
+        pl.col("ref").cast(pl.Utf8).fill_null("None"),
+        pl.col("alt").cast(pl.Utf8).fill_null("None"),
+        _genotype_tokens(frame.get_column(gt_col)),
+    )
+    if work["pos"].null_count():
+        raise ValueError("Genotype frame has rows without a position; they cannot be hashed")
+    # Chromosomes outside 1-22, X, Y, MT share the last rank and sort by name.
+    work = work.join(ranks, on="chrom", how="left", nulls_equal=True, maintain_order="left").sort(
+        "rank", "chrom_norm", "pos", "ref", "alt", maintain_order=True
     )
 
     digest = hashlib.sha256()
     digest.update(
         f"genotype_sha256_v1\t{hash_schema_version}\t{normalization_profile_id}\n".encode()
     )
-    chrom_col = work["chrom_norm"]
-    pos_col = work["pos"]
-    ref_col = work["ref"]
-    alt_col = work["alt"]
-    gt_raw = work["gt_raw"]
-    for idx in order:
-        line = (
-            f"{chrom_col[idx]}\t{pos_col[idx]}\t{ref_col[idx]}\t"
-            f"{alt_col[idx]}\t{_genotype_token(gt_raw[idx])}\n"
-        )
-        digest.update(line.encode())
+    for part in work.iter_slices(_HASH_ROWS):
+        lines = part.select(
+            pl.format("{}\t{}\t{}\t{}\t{}\n", "chrom_norm", "pos", "ref", "alt", "gt").str.join("")
+        ).item()
+        digest.update(lines.encode())
     return digest.hexdigest()
+
+
+_frame_digests: dict[int, tuple[weakref.ref[pl.LazyFrame], str]] = {}
+
+
+def _frame_genotype_sha256(genotypes: pl.DataFrame | pl.LazyFrame) -> str:
+    """``genotype_sha256_v1``, once per LazyFrame object.
+
+    A caller scoring one genome passes the same LazyFrame for every score, and hashing
+    reads every row of it. A DataFrame can be changed in place, so it is hashed each time.
+    """
+    if not isinstance(genotypes, pl.LazyFrame):
+        return genotype_sha256_v1(genotypes)
+    key = id(genotypes)
+    known = _frame_digests.get(key)
+    if known is not None and known[0]() is genotypes:
+        return known[1]
+    digest = genotype_sha256_v1(genotypes)
+    # An id is reused once its object is gone, so the entry goes with the frame.
+    _frame_digests[key] = (weakref.ref(genotypes, lambda _: _frame_digests.pop(key, None)), digest)
+    return digest
 
 
 def identity_cache_path(cache_dir: Path) -> Path:
@@ -149,13 +208,20 @@ def _read_identity_cache(cache_dir: Path) -> list[dict[str, Any]]:
     cache_file = identity_cache_path(cache_dir)
     if not cache_file.exists():
         return []
-    return json.loads(cache_file.read_text())
+    try:
+        return json.loads(cache_file.read_text())
+    except json.JSONDecodeError:
+        # A write cut short: the digests are recomputed.
+        return []
 
 
 def _write_identity_cache(cache_dir: Path, records: list[dict[str, Any]]) -> None:
     cache_file = identity_cache_path(cache_dir)
     cache_file.parent.mkdir(parents=True, exist_ok=True)
-    cache_file.write_text(json.dumps(records, indent=2))
+    # Replaced whole: another process may be reading it.
+    whole = cache_file.with_name(f".{cache_file.name}.{os.getpid()}.{threading.get_ident()}")
+    whole.write_text(json.dumps(records, indent=2))
+    os.replace(whole, cache_file)
 
 
 def _cached_digest(path: Path, cache_dir: Path, field: str, compute: Callable[[], str]) -> str:
@@ -201,12 +267,15 @@ def resolve_sample(
     *,
     source_path: Path | None = None,
     genotypes: pl.DataFrame | pl.LazyFrame | None = None,
+    genotypes_path: Path | None = None,
     alias: str | None = None,
     cache_dir: Path | None = None,
 ) -> SampleRecord | None:
     """Return the registered sample whose hashes match, or None.
 
     An alias only selects candidates. A user-defined alias never proves identity.
+    ``genotypes_path`` is the parquet ``genotypes`` is a plain scan of, when it is one:
+    with a ``cache_dir`` its digest is then kept per file version, across processes.
     """
     with start_action(action_type="sample_scores:resolve_sample", alias=alias):
         candidates = samples
@@ -236,7 +305,11 @@ def resolve_sample(
                     return sample
 
         if genotypes is not None:
-            digest = genotype_sha256_v1(genotypes)
+            digest = (
+                cached_genotype_sha256(genotypes, genotypes_path, cache_dir)
+                if genotypes_path is not None and cache_dir is not None
+                else _frame_genotype_sha256(genotypes)
+            )
             for sample in candidates:
                 if sample.genotype_sha256_v1 == digest:
                     return sample

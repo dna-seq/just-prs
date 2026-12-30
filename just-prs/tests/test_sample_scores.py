@@ -2,6 +2,9 @@
 
 from __future__ import annotations
 
+import hashlib
+import json
+import os
 from pathlib import Path
 
 import polars as pl
@@ -30,11 +33,12 @@ from just_prs.sample_scores import (
     write_runtime_results,
     write_samples,
 )
+from just_prs.sample_scores import identity
 from just_prs.sample_scores.fingerprints import scoring_file_fingerprint
 from just_prs.sample_scores.models import SCORE_PROFILES
 from just_prs.sample_scores.models import PRIVATE_INGEST_ALIASES, published_aliases
 from just_prs.sample_scores.publish import PUBLIC_SAMPLE_SPECS
-from just_prs.scoring import scoring_parquet_path
+from just_prs.scoring import resolve_cache_dir, scoring_parquet_path
 
 
 def _genotypes() -> pl.DataFrame:
@@ -364,6 +368,105 @@ def test_a_genome_is_not_hashed_when_no_published_row_could_match(tmp_path: Path
     assert lookup_precomputed_prs(pgs_id="PGS000002", **keys) is None
     with pytest.raises(ValueError, match="missing columns"):
         lookup_precomputed_prs(pgs_id="PGS000001", **keys)
+
+
+def test_genotype_hash_keeps_the_published_format() -> None:
+    """The published digests are of a call as polars prints it, not of sorted alleles.
+
+    The bytes are written out here: a display setting or a polars release must not move them.
+    """
+    long = "ACGT" * 10
+    frame = pl.DataFrame(
+        {
+            "chrom": ["chrX", "2", "chr1", "chrUn_1", "10", "chrM"],
+            "pos": [5, 7, 9, 1, 3, 4],
+            "ref": ["A", "C", "G", "T", long, None],
+            "alt": ["G", "T", "A", "C", "A", "T"],
+            "genotype": [["G"], ["T", "C"], None, [], [long, "A"], ["T", None]],
+        }
+    )
+
+    def call(*alleles: str) -> str:
+        return f"shape: ({len(alleles)},)\nSeries: '' [str]\n[\n" + "".join(f"\t{a}\n" for a in alleles) + "]"
+
+    lines = [
+        "genotype_sha256_v1\t1\tpublic-wgs-pass-v1",
+        "1\t9\tG\tA\t.",
+        "2\t7\tC\tT\t" + call('"T"', '"C"'),
+        f"10\t3\t{long}\tA\t" + call(f'"{long[:30]}…', '"A"'),
+        "X\t5\tA\tG\t" + call('"G"'),
+        "MT\t4\tNone\tT\t" + call('"T"', "null"),
+        "Un_1\t1\tT\tC\t" + call(),
+    ]
+    expected = hashlib.sha256("".join(f"{line}\n" for line in lines).encode()).hexdigest()
+    with pl.Config(fmt_str_lengths=100, tbl_formatting="ASCII_FULL"):
+        assert genotype_sha256_v1(frame) == expected
+    assert genotype_sha256_v1(frame.lazy()) == expected
+
+
+def test_anton_hashes_to_the_published_digest() -> None:
+    """The real genome against the digest published for it on Hugging Face."""
+    genome = resolve_cache_dir() / "test-data" / "antonkulaga_pass_normalized.parquet"
+    if not genome.exists():
+        pytest.skip("anton's normalized genome is not cached")
+    assert genotype_sha256_v1(pl.scan_parquet(genome)) == (
+        "cc339fb54c647b429e402b828e7135fe0798822e40f4c278f5f26e3d7b0bc794"
+    )
+
+
+@pytest.mark.parametrize("as_path", [False, True])
+def test_one_genome_is_hashed_once_for_many_scores(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, as_path: bool,
+) -> None:
+    genome = tmp_path / "genome.parquet"
+    _genotypes().write_parquet(genome)
+    sample = _sample("a" * 64, genotype_sha256_v1(_genotypes()))
+    write_samples([sample], tmp_path)
+    row = _runtime_row(sample)
+    ids = ["PGS000001", "PGS000002", "PGS000003"]
+    write_runtime_results([row.model_copy(update={"pgs_id": pgs_id}) for pgs_id in ids], tmp_path)
+    hashed = []
+    monkeypatch.setattr(
+        identity, "genotype_sha256_v1", lambda frame: hashed.append(1) or genotype_sha256_v1(frame)
+    )
+    genotypes = {"genotypes_parquet": genome} if as_path else {"genotypes_lf": pl.scan_parquet(genome)}
+    for pgs_id in ids:
+        hit = lookup_precomputed_prs(pgs_id=pgs_id, cache_dir=tmp_path, pull=False, **genotypes)
+        assert hit is not None and hit.pgs_id == pgs_id
+    assert len(hashed) == 1
+
+    # Another genome is another digest: a new frame, or the file rewritten.
+    changed = _genotypes().with_columns(pl.col("pos") + 1)
+    changed.write_parquet(genome)
+    os.utime(genome, ns=(1, 1))
+    if not as_path:
+        genotypes = {"genotypes_lf": changed.lazy()}
+    assert lookup_precomputed_prs(pgs_id=ids[0], cache_dir=tmp_path, pull=False, **genotypes) is None
+    assert len(hashed) == 2
+
+
+def test_the_scored_frame_not_the_file_beside_it_says_whose_genome_it_is(tmp_path: Path) -> None:
+    genome = tmp_path / "genome.parquet"
+    _genotypes().write_parquet(genome)
+    sample = _sample("a" * 64, genotype_sha256_v1(_genotypes()))
+    write_samples([sample], tmp_path)
+    write_runtime_results([_runtime_row(sample)], tmp_path)
+    keys = {"pgs_id": "PGS000001", "vcf_path": genome, "cache_dir": tmp_path, "pull": False}
+    assert lookup_precomputed_prs(**keys) is not None
+    assert lookup_precomputed_prs(genotypes_lf=pl.scan_parquet(genome), **keys) is not None
+    part = pl.scan_parquet(genome).filter(pl.col("chrom") == "1")
+    assert lookup_precomputed_prs(genotypes_lf=part, **keys) is None
+
+
+def test_a_cut_identity_cache_is_rebuilt(tmp_path: Path) -> None:
+    vcf = tmp_path / "anton.vcf"
+    vcf.write_bytes(b"anton-source")
+    cache = identity.identity_cache_path(tmp_path)
+    cache.parent.mkdir(parents=True)
+    cache.write_text('[{"path": "/x", ')
+    assert identity.cached_source_sha256(vcf, tmp_path) == source_sha256(vcf)
+    assert [Path(record["path"]).name for record in json.loads(cache.read_text())] == ["anton.vcf"]
+    assert list(cache.parent.iterdir()) == [cache]
 
 
 def test_private_and_unknown_labels_are_not_published() -> None:

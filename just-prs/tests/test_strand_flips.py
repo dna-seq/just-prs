@@ -497,20 +497,12 @@ class TestSampleScoreFingerprints:
         }).write_parquet(path)
         return path
 
-    def test_no_flip_rows_keep_the_pre_16_digest(self, tmp_path: Path) -> None:
-        import hashlib
-
+    def test_an_empty_flip_table_changes_nothing(self, tmp_path: Path) -> None:
         from just_prs.sample_scores.fingerprints import scoring_file_fingerprint
 
         path = self._scoring_parquet(tmp_path / "scores", PGS)
-        # The version-1 digest as it was computed before #16: header, name, bytes.
-        legacy = hashlib.sha256()
-        legacy.update(b"scoring_file_fingerprint_v1\n")
-        legacy.update(path.name.encode() + b"\n")
-        legacy.update(path.read_bytes())
-        assert scoring_file_fingerprint(path) == legacy.hexdigest()
         empty = pl.DataFrame(schema=dict.fromkeys(STRAND_FLIP_COLUMNS, pl.Utf8))
-        assert scoring_file_fingerprint(path, empty) == legacy.hexdigest()
+        assert scoring_file_fingerprint(path, empty) == scoring_file_fingerprint(path)
 
     def test_flip_rows_change_the_digest_in_any_order(self, tmp_path: Path) -> None:
         from just_prs.sample_scores.fingerprints import scoring_file_fingerprint
@@ -528,7 +520,7 @@ class TestSampleScoreFingerprints:
     def test_engine_and_lookup_agree_and_ignore_other_scores(self, tmp_path: Path) -> None:
         from just_prs.sample_scores.engine import _scoring_fingerprint_for
         from just_prs.sample_scores.fingerprints import scoring_file_fingerprint
-        from just_prs.sample_scores.lookup import _optional_scoring_fingerprint
+        from just_prs.sample_scores.lookup import _scoring_fingerprint
         from just_prs.strand import flips_for_score
 
         scores = tmp_path / "scores"
@@ -542,7 +534,7 @@ class TestSampleScoreFingerprints:
         expected = scoring_file_fingerprint(path, flips_for_score(flips, PGS))
         assert expected != scoring_file_fingerprint(path)
         assert _scoring_fingerprint_for(PGS, "GRCh38", scores, {}, flips) == expected
-        assert _optional_scoring_fingerprint(PGS, "GRCh38", scores, tmp_path) == expected
+        assert _scoring_fingerprint(PGS, "GRCh38", scores, tmp_path, fetch=False) == expected
         other = scores / "PGS_OTHER_hmPOS_GRCh38.parquet"
         assert _scoring_fingerprint_for("PGS_OTHER", "GRCh38", scores, {}, flips) == scoring_file_fingerprint(other)
 

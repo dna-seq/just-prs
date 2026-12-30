@@ -141,6 +141,10 @@ CACHE_MANIFEST: dict[str, ManifestEntry] = {
         artifact_class=ArtifactClass.RUNTIME,
         note="Source records: the SHA-256 of each scoring .txt.gz as downloaded, kept when its parquet is parsed (#17)",
     ),
+    "scores.fingerprints": ManifestEntry(
+        artifact_class=ArtifactClass.RUNTIME,
+        note="Content hash of each scoring parquet, one small JSON per file, so a published result is checked quickly",
+    ),
     "scores": ManifestEntry(
         artifact_class=ArtifactClass.WARM_CATALOG,
         note="Scoring files — classified per file by build and extension",

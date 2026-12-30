@@ -25,7 +25,12 @@ from just_prs.sample_scores.store import (
     load_samples,
     lookup_runtime_row,
 )
-from just_prs.scoring import parquet_cache_is_readable, resolve_cache_dir, scoring_parquet_path
+from just_prs.scoring import (
+    ensure_scoring_file,
+    parquet_cache_is_readable,
+    resolve_cache_dir,
+    scoring_parquet_path,
+)
 
 
 class PrecomputedMiss(Exception):
@@ -37,23 +42,37 @@ def _restoration_enabled(reference_restoration: object) -> bool:
     return reference_restoration is True
 
 
-def _optional_scoring_fingerprint(
+def _scoring_fingerprint(
     pgs_id: str,
     genome_build: str,
     scores_cache: Path,
     cache_dir: Path,
+    *,
+    fetch: bool,
 ) -> str | None:
     """The scoring fingerprint the engine would publish, strand flips included (#16).
 
     The flip table is the one in ``<cache>/reference/`` (``PRSCatalog`` and
     ``prs compute`` pull it before looking up); without it a listed score's
     digest differs from the published one and the lookup misses.
+
+    A score's file can change after its results are published, so without the file nothing
+    says the result is still right. ``fetch`` gets it as computing the score would; None
+    when it cannot be had.
     """
     from just_prs.strand import flips_for_score
 
     path = scoring_parquet_path(pgs_id, scores_cache, genome_build)
     if not parquet_cache_is_readable(path):
-        return None
+        if not fetch:
+            return None
+        try:
+            path = ensure_scoring_file(pgs_id, scores_cache, genome_build)
+        except Exception as exc:
+            log_message(message_type="sample_scores:scoring_file_unavailable", pgs_id=pgs_id, error=str(exc))
+            return None
+        if not parquet_cache_is_readable(path):
+            return None
     flips = local_strand_flips_path(cache_dir, genome_build)
     return scoring_file_fingerprint(path, flips_for_score(flips, pgs_id))
 
@@ -77,7 +96,9 @@ def lookup_precomputed_prs(
     """Return a published ``PRSResult`` when identity, profile, and provenance match.
 
     Returns None on any miss (unknown genome, profile mismatch, fingerprint
-    mismatch, a row of another ``SCORE_ALGORITHM_VERSION``, missing local/HF dataset). Never writes an unknown genome.
+    mismatch, a row of another ``SCORE_ALGORITHM_VERSION``, missing local/HF dataset). A result is
+    returned only when the score's own file was checked against it: with ``pull`` a file not in the
+    cache is downloaded first, without it the lookup misses. Never writes an unknown genome.
     """
     root = cache_dir if cache_dir is not None else resolve_cache_dir()
     repo_id = os.environ.get("PRS_SAMPLE_SCORES_REPO") or repo_id
@@ -151,18 +172,11 @@ def lookup_precomputed_prs(
             if pgs_id.upper() in excluded:
                 return None
 
-        fingerprint = _optional_scoring_fingerprint(
-            pgs_id,
-            genome_build,
-            scores_cache if scores_cache is not None else root / "scores",
-            root,
-        )
         row = lookup_runtime_row(
             sample_id=sample.sample_id,
             pgs_id=pgs_id,
             scoring_build=genome_build,
             score_profile_id=profile.score_profile_id,
-            scoring_fingerprint=fingerprint,
             cache_dir=root,
         )
         if row is None:
@@ -170,6 +184,16 @@ def lookup_precomputed_prs(
         if row.sample_genotype_sha256 != sample.genotype_sha256_v1:
             return None
         if row.score_algorithm_version != SCORE_ALGORITHM_VERSION:
+            return None
+        # Last, since it may download the scoring file.
+        fingerprint = _scoring_fingerprint(
+            pgs_id,
+            genome_build,
+            scores_cache if scores_cache is not None else root / "scores",
+            root,
+            fetch=pull,
+        )
+        if fingerprint is None or row.scoring_fingerprint != fingerprint:
             return None
         return row.to_prs_result(repo_id=repo_id)
 

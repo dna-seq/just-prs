@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import shutil
 from pathlib import Path
 
 import polars as pl
@@ -33,12 +34,13 @@ from just_prs.sample_scores import (
     write_runtime_results,
     write_samples,
 )
-from just_prs.sample_scores import identity
+from just_prs.hf import pull_scoring_parquet
+from just_prs.sample_scores import fingerprints, identity
 from just_prs.sample_scores.fingerprints import scoring_file_fingerprint
 from just_prs.sample_scores.models import SCORE_PROFILES
 from just_prs.sample_scores.models import PRIVATE_INGEST_ALIASES, published_aliases
 from just_prs.sample_scores.publish import PUBLIC_SAMPLE_SPECS
-from just_prs.scoring import resolve_cache_dir, scoring_parquet_path
+from just_prs.scoring import ensure_scoring_file, resolve_cache_dir, scoring_parquet_path
 
 
 def _genotypes() -> pl.DataFrame:
@@ -64,6 +66,14 @@ def _sample(source_digest: str, genotype_digest: str) -> SampleRecord:
         source_sha256=source_digest,
         genotype_sha256_v1=genotype_digest,
     )
+
+
+def _local_scoring_file(cache_dir: Path, pgs_id: str = "PGS000001") -> str:
+    """Put a scoring file in the cache; its fingerprint is what a current published row carries."""
+    path = scoring_parquet_path(pgs_id, cache_dir / "scores", "GRCh38")
+    path.parent.mkdir(exist_ok=True)
+    _scoring_rows().write_parquet(path)
+    return scoring_file_fingerprint(path)
 
 
 def _runtime_row(sample: SampleRecord, fingerprint: str = "fp1") -> RuntimeResultRow:
@@ -168,21 +178,84 @@ def test_match_score_profile_wgs_only() -> None:
     ) is None
 
 
-def test_scoring_file_fingerprint_is_bytes_not_rows(tmp_path: Path) -> None:
+def _scoring_rows() -> pl.DataFrame:
+    return pl.DataFrame({
+        "hm_chr": ["1", "2"], "hm_pos": [10, 20], "effect_allele": ["A", "C"],
+        "other_allele": ["GT", None], "effect_weight": [0.1, -0.2],
+    })
 
-    path = tmp_path / "PGS000001_hmPOS_GRCh38.parquet"
-    pl.DataFrame({
-        "hm_chr": ["1"],
-        "hm_pos": [10],
-        "effect_allele": ["A"],
-        "effect_weight": [0.1],
-    }).write_parquet(path)
-    first = scoring_file_fingerprint(path)
-    again = scoring_file_fingerprint(path)
+
+def test_scoring_file_fingerprint_is_the_rows_not_the_bytes(tmp_path: Path) -> None:
+    """The bug: the same file parsed on two hosts had two fingerprints, so a published result never matched."""
+    rows = _scoring_rows()
+
+    def fingerprint(folder: str, frame: pl.DataFrame, **options: object) -> tuple[str, bytes]:
+        path = tmp_path / folder / "PGS000001_hmPOS_GRCh38.parquet"
+        path.parent.mkdir()
+        frame.write_parquet(path, **options)
+        return scoring_file_fingerprint(path), path.read_bytes()
+
+    first, first_bytes = fingerprint("a", rows)
+    again, other_bytes = fingerprint("b", rows, compression="snappy", row_group_size=1)
+    assert first_bytes != other_bytes
     assert first == again
-    assert len(first) == 64
-    path.write_bytes(path.read_bytes() + b"\n")
-    assert scoring_file_fingerprint(path) != first
+    assert fingerprint("c", rows.with_columns(pl.lit(None, pl.Utf8).alias("hm_match_chr")))[0] == first
+
+    changed = {
+        "weight": rows.with_columns(pl.col("effect_weight") + 1e-12),
+        "position": rows.with_columns(pl.col("hm_pos") + 1),
+        "missing_to_empty": rows.with_columns(pl.col("other_allele").fill_null("")),
+        "letters_moved": rows.with_columns(pl.Series("other_allele", ["G", "T"])),
+        "column_renamed": rows.rename({"other_allele": "reference_allele"}),
+        "row_dropped": rows.head(1),
+    }
+    digests = {name: fingerprint(name, frame)[0] for name, frame in changed.items()}
+    assert len({first, *digests.values()}) == len(changed) + 1, digests
+
+
+def test_a_remembered_fingerprint_follows_the_file(tmp_path: Path) -> None:
+    scores = tmp_path / "scores"
+    fingerprint = _local_scoring_file(tmp_path)
+    path = scoring_parquet_path("PGS000001", scores, "GRCh38")
+    record = tmp_path / "scores.fingerprints" / f"{path.stem}.json"
+    assert record.exists()
+    assert [p.name for p in scores.iterdir()] == [path.name]
+    for broken in ("", "[]", '{"version": 2}'):
+        record.write_text(broken)
+        assert scoring_file_fingerprint(path) == fingerprint
+    _scoring_rows().with_columns(pl.col("effect_weight") * 2).write_parquet(path)
+    os.utime(path, ns=(1, 1))
+    assert scoring_file_fingerprint(path) != fingerprint
+
+
+def test_a_mirrored_and_a_parsed_file_have_one_fingerprint(tmp_path: Path) -> None:
+    """Hugging Face's copy, written by the pipeline host, against one parsed here from EBI's file."""
+    mirrored = pull_scoring_parquet("PGS000001", tmp_path / "mirror")
+    parsed = ensure_scoring_file("PGS000001", tmp_path / "parsed")
+    assert mirrored is not None
+    assert scoring_file_fingerprint(mirrored) == scoring_file_fingerprint(parsed)
+
+
+def test_a_published_result_is_served_only_against_the_scores_own_file(tmp_path: Path) -> None:
+    """The bug: with no scoring file in the cache nothing was compared and any published row was served."""
+    reference = ensure_scoring_file("PGS000001", tmp_path / "elsewhere")
+    vcf = tmp_path / "anton.vcf"
+    vcf.write_bytes(b"anton-source")
+    sample = _sample(source_sha256(vcf), genotype_sha256_v1(_genotypes()))
+    write_samples([sample], tmp_path)
+    keys = {"pgs_id": "PGS000001", "vcf_path": vcf, "cache_dir": tmp_path}
+    current = _runtime_row(sample, scoring_file_fingerprint(reference))
+
+    write_runtime_results([current], tmp_path)
+    assert lookup_precomputed_prs(**keys, pull=False) is None
+    assert not (tmp_path / "scores").exists()
+    hit = lookup_precomputed_prs(**keys)
+    assert hit is not None and hit.score == current.score
+    assert lookup_precomputed_prs(**keys, pull=False) is not None
+
+    shutil.rmtree(tmp_path / "scores")
+    write_runtime_results([current.model_copy(update={"scoring_fingerprint": "of-an-older-file"})], tmp_path)
+    assert lookup_precomputed_prs(**keys) is None
 
 
 def test_scoring_fingerprint_is_logical(tmp_path: Path) -> None:
@@ -206,7 +279,7 @@ def test_lookup_hit_and_profile_miss(tmp_path: Path) -> None:
     geno = _genotypes()
     sample = _sample(source_sha256(vcf), genotype_sha256_v1(geno))
     write_samples([sample], tmp_path)
-    write_runtime_results([_runtime_row(sample)], tmp_path)
+    write_runtime_results([_runtime_row(sample, _local_scoring_file(tmp_path))], tmp_path)
 
     hit = lookup_precomputed_prs(
         pgs_id="PGS000001",
@@ -276,7 +349,7 @@ def test_resolve_official_prs_policy(tmp_path: Path) -> None:
     geno = _genotypes()
     sample = _sample(source_sha256(vcf), genotype_sha256_v1(geno))
     write_samples([sample], tmp_path)
-    write_runtime_results([_runtime_row(sample)], tmp_path)
+    write_runtime_results([_runtime_row(sample, _local_scoring_file(tmp_path))], tmp_path)
 
     computed = PRSResult(
         pgs_id="PGS000001",
@@ -325,31 +398,23 @@ def test_canonical_sample_id_maps_oksana_only() -> None:
 def test_a_result_of_another_engine_version_is_computed_not_served(tmp_path: Path) -> None:
     """The bug: the table published in 2026-08 (just-prs 0.9.0) was served after the engines changed.
 
-    Neither the scoring file's fingerprint nor its absence says so, in the lookup's two shapes.
+    The scoring file's fingerprint does not say so.
     """
     vcf = tmp_path / "anton.vcf"
     vcf.write_bytes(b"anton-source")
     sample = _sample(source_sha256(vcf), genotype_sha256_v1(_genotypes()))
     write_samples([sample], tmp_path)
-    scores = tmp_path / "scores"
-    scores.mkdir()
     keys = {"pgs_id": "PGS000001", "vcf_path": vcf, "cache_dir": tmp_path}
     fresh = PRSResult(pgs_id="PGS000001", score=9.0, variants_matched=1, variants_total=1, match_rate=1.0)
-    for scoring_file_is_local in (False, True):
-        fingerprint = "fp1"
-        if scoring_file_is_local:
-            path = scoring_parquet_path("PGS000001", scores, "GRCh38")
-            pl.DataFrame({"rsID": ["rs1"], "effect_allele": ["A"], "effect_weight": [0.1]}).write_parquet(path)
-            fingerprint = scoring_file_fingerprint(path)
-        row = _runtime_row(sample, fingerprint)
-        write_runtime_results([row], tmp_path)
-        assert lookup_precomputed_prs(**keys, pull=False) is not None
-        write_runtime_results([row.model_copy(update={"score_algorithm_version": "1"})], tmp_path)
-        assert lookup_precomputed_prs(**keys, pull=False) is None
-        auto = resolve_official_prs(policy=PrecomputedPolicy.AUTO, compute=lambda: fresh, **keys)
-        assert (auto.score, auto.computation_source) == (9.0, ComputationSource.COMPUTED.value)
-        with pytest.raises(PrecomputedMiss):
-            resolve_official_prs(policy=PrecomputedPolicy.REQUIRE, compute=lambda: fresh, **keys)
+    row = _runtime_row(sample, _local_scoring_file(tmp_path))
+    write_runtime_results([row], tmp_path)
+    assert lookup_precomputed_prs(**keys, pull=False) is not None
+    write_runtime_results([row.model_copy(update={"score_algorithm_version": "1"})], tmp_path)
+    assert lookup_precomputed_prs(**keys, pull=False) is None
+    auto = resolve_official_prs(policy=PrecomputedPolicy.AUTO, compute=lambda: fresh, **keys)
+    assert (auto.score, auto.computation_source) == (9.0, ComputationSource.COMPUTED.value)
+    with pytest.raises(PrecomputedMiss):
+        resolve_official_prs(policy=PrecomputedPolicy.REQUIRE, compute=lambda: fresh, **keys)
 
 
 def test_a_genome_is_not_hashed_when_no_published_row_could_match(tmp_path: Path) -> None:
@@ -424,7 +489,10 @@ def test_one_genome_is_hashed_once_for_many_scores(
     write_samples([sample], tmp_path)
     row = _runtime_row(sample)
     ids = ["PGS000001", "PGS000002", "PGS000003"]
-    write_runtime_results([row.model_copy(update={"pgs_id": pgs_id}) for pgs_id in ids], tmp_path)
+    write_runtime_results([
+        row.model_copy(update={"pgs_id": pgs_id, "scoring_fingerprint": _local_scoring_file(tmp_path, pgs_id)})
+        for pgs_id in ids
+    ], tmp_path)
     hashed = []
     monkeypatch.setattr(
         identity, "genotype_sha256_v1", lambda frame: hashed.append(1) or genotype_sha256_v1(frame)
@@ -450,7 +518,7 @@ def test_the_scored_frame_not_the_file_beside_it_says_whose_genome_it_is(tmp_pat
     _genotypes().write_parquet(genome)
     sample = _sample("a" * 64, genotype_sha256_v1(_genotypes()))
     write_samples([sample], tmp_path)
-    write_runtime_results([_runtime_row(sample)], tmp_path)
+    write_runtime_results([_runtime_row(sample, _local_scoring_file(tmp_path))], tmp_path)
     keys = {"pgs_id": "PGS000001", "vcf_path": genome, "cache_dir": tmp_path, "pull": False}
     assert lookup_precomputed_prs(**keys) is not None
     assert lookup_precomputed_prs(genotypes_lf=pl.scan_parquet(genome), **keys) is not None
@@ -540,7 +608,8 @@ def test_lookup_skips_quarantined_pgs(tmp_path: Path) -> None:
     geno = _genotypes()
     sample = _sample(source_sha256(vcf), genotype_sha256_v1(geno))
     write_samples([sample], tmp_path)
-    write_runtime_results([_runtime_row(sample)], tmp_path)
+    write_runtime_results([_runtime_row(sample, _local_scoring_file(tmp_path))], tmp_path)
+    assert lookup_precomputed_prs(pgs_id="PGS000001", vcf_path=vcf, cache_dir=tmp_path, pull=False) is not None
     flags = tmp_path / "metadata"
     flags.mkdir()
     pl.DataFrame(
@@ -572,7 +641,7 @@ def test_lookup_hits_both_profiles_when_fingerprints_match(tmp_path: Path) -> No
     geno = _genotypes()
     sample = _sample(source_sha256(vcf), genotype_sha256_v1(geno))
     write_samples([sample], tmp_path)
-    unrestored = _runtime_row(sample, "fp-current")
+    unrestored = _runtime_row(sample, _local_scoring_file(tmp_path))
     restored = unrestored.model_copy(
         update={"score_profile_id": RESTORED_PROFILE_ID, "score": 0.5}
     )
@@ -595,7 +664,7 @@ def test_lookup_hits_both_profiles_when_fingerprints_match(tmp_path: Path) -> No
     assert hit_on is not None and hit_on.score == 0.5
 
 
-def test_fingerprint_of_a_formula_score_moves_and_no_other(tmp_path: Path) -> None:
+def test_fingerprint_of_a_formula_score_moves_and_no_other(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """A result summed additively before #23 misses; every other score keeps its digest."""
     from just_prs.sample_scores.fingerprints import _models_formula, scoring_file_fingerprint
 
@@ -610,15 +679,7 @@ def test_fingerprint_of_a_formula_score_moves_and_no_other(tmp_path: Path) -> No
     assert not _models_formula(flagged_false)
     assert _models_formula(formula)
 
-    import hashlib
-
-    def bytes_only(path: Path) -> str:
-        digest = hashlib.sha256()
-        digest.update(b"scoring_file_fingerprint_v1\n")
-        digest.update(path.name.encode() + b"\n")
-        digest.update(path.read_bytes())
-        return digest.hexdigest()
-
-    assert scoring_file_fingerprint(plain) == bytes_only(plain)
-    assert scoring_file_fingerprint(flagged_false) == bytes_only(flagged_false)
-    assert scoring_file_fingerprint(formula) != bytes_only(formula)
+    with_formula = scoring_file_fingerprint(formula), scoring_file_fingerprint(flagged_false)
+    monkeypatch.setattr(fingerprints, "_models_formula", lambda _path: False)
+    assert scoring_file_fingerprint(formula) != with_formula[0]
+    assert scoring_file_fingerprint(flagged_false) == with_formula[1]

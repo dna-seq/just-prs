@@ -542,7 +542,7 @@ def _scoring_fingerprint_for(
     cache: dict[str, str],
     strand_flips: StrandFlips | None = None,
 ) -> str:
-    """File-byte fingerprint of one score plus its strand-flip rows (#16); cached per PGS ID."""
+    """Content fingerprint of one score plus its strand-flip rows (#16); cached per PGS ID."""
     from just_prs.sample_scores.fingerprints import scoring_file_fingerprint
 
     if pgs_id in cache:
@@ -707,7 +707,7 @@ def materialize_checkpoint_fingerprints(
     universe_fp: str | None,
     strand_flips: StrandFlips | None = None,
 ) -> CheckpointWork:
-    """Fill file-byte scoring fingerprints and the real checkpoint key."""
+    """Fill the scoring files' fingerprints and the real checkpoint key."""
     if work.scoring_fingerprints and work.meta.scoring_set_fingerprint != "deferred":
         return work
     fps = {

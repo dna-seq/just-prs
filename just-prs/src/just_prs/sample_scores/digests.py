@@ -1,7 +1,7 @@
 """The logical digest of a scoring file, published beside the file fingerprint (B3).
 
 ``runtime_results.parquet`` keys each row by ``scoring_fingerprint``, which holds
-``scoring_file_fingerprint``: the parquet's bytes plus the score's strand-flip rows.
+``scoring_file_fingerprint``: the parquet's contents plus the score's strand-flip rows.
 That key is right for planning and caching but says nothing a module consumer can
 compare against. just-dna-format pins a score by its own logical digest,
 ``jdf1:<hex>`` over six canonical columns (``pgs.scoring_digest_columns``, format 0.15),

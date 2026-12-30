@@ -27,6 +27,7 @@ from just_prs.prs import (
     RestorationScope,
     ScoringContract,
     _DUCKDB_CALLABLE_SCOPE,
+    _DUCKDB_MAF_FILLED_SQL,
     _DUCKDB_NO_CALL_SQL,
     _DUCKDB_REFERENCE_KNOWN_SQL,
     _DUCKDB_RESOLVED_DOSAGE_PRESENT_ONLY,
@@ -228,18 +229,14 @@ CASE
 {callable_branch}    ELSE 'unscorable'
 END"""
     if maf_fill:
-        maf = (
-            "(s.allelefrequency_effect IS NOT NULL AND s.allelefrequency_effect > 0.0 "
-            "AND s.allelefrequency_effect < 1.0)"
-        )
         return f"""
 CASE
     WHEN s.GT IS NOT NULL AND NOT ({no_call}) THEN 'observed'
+    WHEN {_DUCKDB_MAF_FILLED_SQL} THEN 'maf_filled'
     WHEN s.GT IS NOT NULL AND s.ploidy_conflict THEN 'ploidy_conflict'
     WHEN s.GT IS NOT NULL THEN 'no_call'
     WHEN s.allele_mismatch AND s.resolved_dosage IS NULL THEN 'allele_mismatch'
     WHEN {ref_known} THEN 'restored_hom_ref'
-    WHEN {maf} THEN 'maf_filled'
     ELSE 'unscorable'
 END"""
     return f"""

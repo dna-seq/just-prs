@@ -354,7 +354,7 @@ class PRSResult(BaseModel):
     )
     variants_maf_filled: int = Field(
         default=0,
-        description="Absent loci filled with population MAF dosage (2 * allelefrequency_effect) instead of being unscorable",
+        description="Loci given the population's average dose (ploidy * allelefrequency_effect): absent ones that would be unscorable, and unreadable ones (also counted in variants_no_call)",
     )
     variants_callable_reference: int = Field(
         default=0,

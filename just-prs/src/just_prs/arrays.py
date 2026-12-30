@@ -13,7 +13,8 @@ ref/alt + GT indices. We map each call so the existing
     - heterozygous ``a1≠a2`` → ``ref=a1, alt=a2, GT="0/1"``
     - homozygous   ``a1==a2`` → ``ref=a1, alt=a1, GT="1/1"``
     - one allele   ``a``      → ``ref=a, alt=a, GT="1"`` (male X/Y, MT: one copy)
-    - no-call               → ``GT="./.", genotype=[]``
+    - no-call               → ``ref=alt=".", GT="./.", genotype=[]``: the chip tested the place
+      and could not read it, which is neither a missing line nor a reference call
 Dosage = count of the effect allele among the two observed alleles, which this
 encoding reproduces exactly for both engines.
 
@@ -40,6 +41,8 @@ from just_prs.io_utils import open_maybe_compressed
 from just_prs.karyotype import infer_karyotype
 from just_prs.normalize import PROVENANCE_PREFIX
 
+# Raised when the normalized parquet changes for the same export (2: no-calls are kept).
+ARRAY_NORMALIZATION_VERSION = "2"
 # Tokens that denote a missing/no-call allele across vendors.
 _MISSING_ALLELES = ["-", "0", ".", "?", ""]
 
@@ -199,8 +202,8 @@ def normalize_array(
             chrom.alias("chrom"),
             pl.col("position").cast(pl.Int64, strict=False).alias("pos"),
             pl.col("rsid").cast(pl.Utf8).alias("rsid"),
-            pl.col("a1").alias("ref"),
-            pl.col("a2").fill_null(pl.col("a1")).alias("alt"),
+            pl.when(is_missing).then(pl.lit(".")).otherwise("a1").alias("ref"),
+            pl.when(is_missing).then(pl.lit(".")).otherwise(pl.col("a2").fill_null(pl.col("a1"))).alias("alt"),
             pl.when(is_missing)
             .then(pl.lit("./."))
             .when(is_haploid)
@@ -217,12 +220,11 @@ def normalize_array(
             .alias("genotype"),
         )
 
-        # Keep only mapped, parseable rows. Missing-genotype rows are dropped:
-        # they contribute zero dosage anyway and would only bloat the join.
-        df = df.filter(
-            pl.col("pos").is_not_null()
-            & (pl.col("pos") > 0)
-            & is_missing.not_()
+        # Keep only mapped rows. An unreadable marker stays unreadable (dropped, it would
+        # look like a line the file never had), unless the chip read the place elsewhere.
+        unread = pl.col("GT") == "./."
+        df = df.filter(pl.col("pos").is_not_null() & (pl.col("pos") > 0)).filter(
+            unread.not_() | (unread.all().over("chrom", "pos") & pl.struct("chrom", "pos").is_first_distinct())
         ).select("chrom", "pos", "rsid", "ref", "alt", "GT", "genotype")
 
         # Same provenance keys as normalize_vcf: an array's ploidy model is
@@ -230,6 +232,7 @@ def normalize_array(
         karyotype = infer_karyotype(df.lazy(), genome_build)
         provenance = {
             "caller": f"{fmt} array export",
+            "array_normalization_version": ARRAY_NORMALIZATION_VERSION,
             "genome_build": genome_build,
             "ploidy_model": "sex_aware" if (df["GT"] == "1").any() else "diploid",
             "karyotype": karyotype.karyotype.value,
@@ -272,8 +275,7 @@ def detect_chip_generation(
 ) -> "ChipGeneration":
     """Infer chip generation from marker count and vendor format.
 
-    Uses the number of markers after normalization (no-calls already dropped) to
-    determine which chip platform was used. When the marker count doesn't match
+    Uses the number of readable markers after normalization to determine which chip platform was used. When the marker count doesn't match
     any known generation, falls back to GSA v3 for post-2017 counts and
     OmniExpress for larger counts.
 
@@ -290,9 +292,10 @@ def detect_chip_generation(
     from just_prs.models import ChipGeneration
 
     if isinstance(normalized_df_or_path, Path):
-        marker_count = pl.scan_parquet(normalized_df_or_path).select(pl.len()).collect().item()
+        frame = pl.scan_parquet(normalized_df_or_path)
     else:
-        marker_count = normalized_df_or_path.height
+        frame = normalized_df_or_path.lazy()
+    marker_count = int(frame.select((pl.col("GT") != "./.").sum()).collect().item())
 
     for m_min, m_max, fmt, chip_id, platform, label, ld_avail in _CHIP_GENERATIONS:
         if m_min <= marker_count <= m_max:

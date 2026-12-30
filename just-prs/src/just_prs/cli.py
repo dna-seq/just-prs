@@ -1287,7 +1287,8 @@ def normalize_array_cmd(
     result_path = normalize_array(array, output, genome_build=build, array_format=array_format)
 
     df = pl.read_parquet(result_path)
-    console.print(f"[green]Wrote {df.height:,} typed variants to {result_path}[/green]")
+    n_unread = df.filter(pl.col("GT") == "./.").height
+    console.print(f"[green]Wrote {df.height - n_unread:,} typed variants and {n_unread:,} unreadable ones to {result_path}[/green]")
     console.print(
         "Compute a PRS with: "
         f"[cyan]prs compute --vcf {result_path} --pgs-id PGS000001 --build {build}[/cyan]"

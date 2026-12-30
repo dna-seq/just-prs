@@ -12,7 +12,8 @@ from pathlib import Path
 import polars as pl
 from eliot import log_message, start_action
 
-from just_prs.arrays import detect_chip_generation, normalize_array
+from just_prs.arrays import ARRAY_NORMALIZATION_VERSION, detect_chip_generation, normalize_array
+from just_prs.normalize import read_genotype_provenance
 from just_prs.chip_coverage import CHIPS_BY_ID, Chip, chip_manifest_dir, chip_typed_positions
 from just_prs.ld_proxy import apply_ld_proxies, ld_proxy_table_path
 from just_prs.liftover import lift_frame
@@ -286,7 +287,11 @@ def compute_array_prs(
             norm_dir = resolved_cache / "normalized" / "arrays"
             norm_dir.mkdir(parents=True, exist_ok=True)
             norm_path = norm_dir / f"{array_path.stem}.parquet"
-            if not norm_path.exists() or norm_path.stat().st_mtime < array_path.stat().st_mtime:
+            if (
+                not norm_path.exists()
+                or norm_path.stat().st_mtime < array_path.stat().st_mtime
+                or read_genotype_provenance(norm_path).get("array_normalization_version") != ARRAY_NORMALIZATION_VERSION
+            ):
                 normalize_array(array_path, norm_path, genome_build=source_build, array_format=array_format)
 
         # Chip detection reads the source-build normalized file (chip identity is

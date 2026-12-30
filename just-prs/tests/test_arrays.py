@@ -81,9 +81,9 @@ def test_23andme_normalization(tmp_path: Path) -> None:
     out = normalize_array(src, tmp_path / "norm.parquet")
     df = pl.read_parquet(out).sort("pos")
 
-    # No-call (rs400) dropped; 4 mapped calls remain.
-    assert df.height == 4
-    assert df["rsid"].to_list() == ["rs100", "rs200", "rs300", "rs500"]
+    # The unreadable marker (rs400) stays, as unreadable.
+    assert df["rsid"].to_list() == ["rs100", "rs200", "rs300", "rs400", "rs500"]
+    assert df.filter(pl.col("GT") == "./.")["rsid"].to_list() == ["rs400"]
     assert set(df.columns) == {"chrom", "pos", "rsid", "ref", "alt", "GT", "genotype"}
 
     by_rsid = {r["rsid"]: r for r in df.iter_rows(named=True)}
@@ -114,7 +114,7 @@ def test_gzip_input(tmp_path: Path) -> None:
     with gzip.open(src, "wt") as f:
         f.write(_23ANDME)
     df = pl.read_parquet(normalize_array(src, tmp_path / "g.parquet"))
-    assert df.height == 4
+    assert df.height == 5
 
 
 def test_dosage_via_compute_prs(tmp_path: Path) -> None:

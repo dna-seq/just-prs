@@ -1582,7 +1582,8 @@ def compute_prs(
             ``plink_present_only``.
         maf_fill: When True and the scoring file has ``allelefrequency_effect``,
             substitute ``dosage = 2 * MAF`` for absent variants that would
-            otherwise be unscorable. Tracked as ``variants_maf_filled``.
+            otherwise be unscorable and for places the file has but could not
+            read (``./.``). Tracked as ``variants_maf_filled``.
         sample_karyotype: XX / XY / XXY / X0 / ``unknown``, or a
             ``KaryotypeCall``. ``None`` (default) infers it from the genotypes
             (``just_prs.karyotype``); ``unknown`` scores every GT as written.
@@ -1708,7 +1709,11 @@ def compute_prs(
         elif resolved_mode == GenotypeInputMode.VARIANT_ONLY:
             ref_known = _reference_usable_expr()
             absent = pl.col("is_present").not_()
-            maf_eligible = _formula_one_copy_expr().not_()
+            frequency = pl.col("allelefrequency_effect")
+            unreadable = (
+                pl.col("is_present") & pl.col("is_no_call") & pl.col("is_ploidy_conflict").not_() & (pl.col("_ploidy") > 0)
+            )
+            fillable = ((absent & ref_known.not_()) | unreadable) & _formula_one_copy_expr().not_()
 
             dosage_chain = (
                 pl.when(pl.col("is_present") & pl.col("is_no_call").not_())
@@ -1719,19 +1724,14 @@ def compute_prs(
                 .then(pl.lit(0))
             )
             if do_maf_fill:
-                maf_available = maf_eligible & pl.col("allelefrequency_effect").is_not_null() & (pl.col("allelefrequency_effect") > 0.0) & (pl.col("allelefrequency_effect") < 1.0)
-                dosage_chain = dosage_chain.when(absent & ref_known.not_() & maf_available).then(
-                    (pl.col("_ploidy") * pl.col("allelefrequency_effect")).cast(pl.Float64)
-                )
+                maf_filled = (fillable & (frequency > 0.0) & (frequency < 1.0)).fill_null(False)
+                dosage_chain = dosage_chain.when(maf_filled).then((pl.col("_ploidy") * frequency).cast(pl.Float64))
             dosage_chain = dosage_chain.otherwise(pl.lit(None, dtype=pl.Float64))
 
             joined = joined.with_columns((dosage_chain * pl.col("_dose_scale")).alias("resolved_dosage"))
 
             if do_maf_fill:
-                joined = joined.with_columns(
-                    (absent & ref_known.not_() & maf_eligible & pl.col("allelefrequency_effect").is_not_null() & (pl.col("allelefrequency_effect") > 0.0) & (pl.col("allelefrequency_effect") < 1.0) & pl.col("resolved_dosage").is_not_null())
-                    .alias("is_maf_filled")
-                )
+                joined = joined.with_columns(maf_filled.alias("is_maf_filled"))
             else:
                 joined = joined.with_columns(pl.lit(False).alias("is_maf_filled"))
         else:
@@ -1952,6 +1952,7 @@ _DUCKDB_OTHER_ALLELES_SQL = (
 _DUCKDB_ALLELE_OK_SQL = f"""\
 CASE
     WHEN g.GT IS NULL THEN FALSE
+    WHEN g.ref = '.' AND g.alt = '.' THEN TRUE
     WHEN sr.effect_is_snv AND length(g.ref) = 1 AND length(g.alt) = 1 THEN TRUE
     ELSE COALESCE(CASE
         WHEN sr.effect_is_snv THEN
@@ -2163,12 +2164,20 @@ _DUCKDB_MAF_AVAILABLE_SQL = """\
 (s.allelefrequency_effect IS NOT NULL AND s.allelefrequency_effect > 0.0 AND s.allelefrequency_effect < 1.0
  AND NOT (s._formula <> 0 AND s._ploidy <> 2))"""
 
+# A place the file has and could not read. A call the karyotype forbids is a wrong
+# call, not an unreadable one, and is never filled.
+_DUCKDB_UNREADABLE_SQL = f"(s.GT IS NOT NULL AND {_DUCKDB_NO_CALL_SQL} AND NOT s.ploidy_conflict AND s._ploidy > 0)"
+
+# The rows ``maf_fill`` gives the population's average dose, ploidy x frequency.
+_DUCKDB_MAF_FILLED_SQL = f"""\
+((s.GT IS NULL AND NOT ({_DUCKDB_REFERENCE_KNOWN_SQL}) OR {_DUCKDB_UNREADABLE_SQL}) AND {_DUCKDB_MAF_AVAILABLE_SQL})"""
+
 _DUCKDB_RESOLVED_DOSAGE_VARIANT_ONLY_MAF = f"""\
 CASE
     WHEN s.GT IS NOT NULL AND NOT ({_DUCKDB_NO_CALL_SQL}) THEN ({_DUCKDB_DOSAGE_SQL})
     WHEN s.GT IS NULL AND {_DUCKDB_REFERENCE_KNOWN_SQL} AND s.effect_allele = s.reference_allele THEN s._ploidy
     WHEN s.GT IS NULL AND {_DUCKDB_REFERENCE_KNOWN_SQL} THEN 0
-    WHEN s.GT IS NULL AND NOT ({_DUCKDB_REFERENCE_KNOWN_SQL}) AND {_DUCKDB_MAF_AVAILABLE_SQL} THEN s._ploidy * s.allelefrequency_effect
+    WHEN {_DUCKDB_MAF_FILLED_SQL} THEN s._ploidy * s.allelefrequency_effect
     ELSE NULL
 END"""
 
@@ -2179,7 +2188,7 @@ _DUCKDB_RESOLVED_DOSAGE_VARIANT_ONLY = _with_formula_sql(_DUCKDB_RESOLVED_DOSAGE
 _DUCKDB_RESOLVED_DOSAGE_VARIANT_ONLY_STRICT = _with_formula_sql(_DUCKDB_RESOLVED_DOSAGE_VARIANT_ONLY_STRICT)
 _DUCKDB_RESOLVED_DOSAGE_VARIANT_ONLY_MAF = _with_formula_sql(
     _DUCKDB_RESOLVED_DOSAGE_VARIANT_ONLY_MAF,
-    f"(s.GT IS NULL AND NOT ({_DUCKDB_REFERENCE_KNOWN_SQL}) AND {_DUCKDB_MAF_AVAILABLE_SQL})",
+    _DUCKDB_MAF_FILLED_SQL,
 )
 
 # The dose the reference curve would give this person for the row (#24). It replaces only a
@@ -2618,7 +2627,8 @@ def compute_prs_duckdb(
             ``plink_present_only``.
         maf_fill: When True and the scoring file has ``allelefrequency_effect``,
             substitute ``dosage = 2 * MAF`` for absent variants that would
-            otherwise be unscorable. Tracked as ``variants_maf_filled``.
+            otherwise be unscorable and for places the file has but could not
+            read (``./.``). Tracked as ``variants_maf_filled``.
         sample_karyotype: As in :func:`compute_prs`; inferred (cached per
             parquet) when ``None``.
         x_coding: As in :func:`compute_prs`.
@@ -2780,7 +2790,7 @@ def compute_prs_duckdb(
                         (CASE WHEN s.GT IS NULL AND NOT ({_DUCKDB_REFERENCE_KNOWN_SQL}) AND NOT ({_DUCKDB_MAF_AVAILABLE_SQL}) THEN 1 ELSE 0 END) AS variants_unscorable_absent,
                         (CASE WHEN s.GT IS NOT NULL AND {_DUCKDB_NO_CALL_SQL} THEN 1 ELSE 0 END) AS variants_no_call,
                         (CASE WHEN s.allele_mismatch THEN 1 ELSE 0 END) AS variants_allele_mismatch,
-                        (CASE WHEN s.GT IS NULL AND NOT ({_DUCKDB_REFERENCE_KNOWN_SQL}) AND {_DUCKDB_MAF_AVAILABLE_SQL} THEN 1 ELSE 0 END) AS variants_maf_filled,
+                        (CASE WHEN {_DUCKDB_MAF_FILLED_SQL} THEN 1 ELSE 0 END) AS variants_maf_filled,
                         (CASE WHEN s.GT IS NULL AND s.ref_resolved_source = 'panel' THEN 1 ELSE 0 END) AS variants_ref_resolved_panel,
                         (CASE WHEN s.GT IS NULL AND s.ref_resolved_source = 'fasta' THEN 1 ELSE 0 END) AS variants_ref_resolved_fasta,
                         0 AS variants_callable_reference

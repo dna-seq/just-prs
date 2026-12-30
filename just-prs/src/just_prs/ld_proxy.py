@@ -24,6 +24,8 @@ from typing import Any, Callable, Iterator
 import polars as pl
 from eliot import log_message, start_action
 
+from just_prs.vcf import gt_no_call_expr
+
 LD_PROXY_TABLE_COLUMNS = [
     "target_chr",
     "target_pos",
@@ -285,7 +287,8 @@ def apply_ld_proxies(
 
         ld_lf = ld_lf.filter(pl.col("r_squared") >= min_r2)
 
-        geno_pos_df = genotypes_lf.select("chrom", "pos").unique().collect()
+        # An unreadable marker says nothing: its place may be proxied, and it proxies none.
+        geno_pos_df = genotypes_lf.filter(gt_no_call_expr().not_()).select("chrom", "pos").unique().collect()
 
         typed_set_lf = geno_pos_df.rename({"chrom": "chr_name_norm", "pos": "chr_pos_norm"}).lazy()
 

@@ -361,6 +361,9 @@ def allele_compatible_expr(
       of those too. A record with fewer than two distinct alleles (a consumer
       array's homozygous ``ref=alt`` encoding) skips the other-allele check.
 
+    * An array's unreadable marker (``ref=alt="."``) names no allele, so it is any
+      row's: that place was tested and not read.
+
     The row-side columns come from ``prs._normalize_scoring_columns``. This
     splits lists, so engines apply it only to rows that
     :func:`biallelic_snv_record_expr` does not already decide.
@@ -372,7 +375,8 @@ def allele_compatible_expr(
     monomorphic = alleles.list.unique().list.len() < 2
     indel_ok = alleles.list.contains(pl.col(effect_allele_col)) & (no_other | monomorphic | other_present)
     return (
-        pl.when(pl.col(effect_is_snv_col))
+        pl.when((pl.col(ref_col) == ".") & (pl.col(alt_col) == ".")).then(pl.lit(True))
+        .when(pl.col(effect_is_snv_col))
         .then(record_is_snv_expr(ref_col, alt_col))
         .otherwise(indel_ok)
         .fill_null(False)

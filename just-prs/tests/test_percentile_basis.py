@@ -45,6 +45,19 @@ def test_real_people_lead_and_the_calculated_one_is_kept(catalog: PRSCatalog) ->
     assert "calculated" not in shown.summary and shown.summary != calculated.summary
 
 
+@pytest.mark.parametrize(("coverage", "said"), [(0.52, True), (0.94, True), (0.95, False), (1.0, False)])
+def test_a_partial_sum_among_full_ones_is_said(catalog: PRSCatalog, coverage: float, said: bool) -> None:
+    """Half of PGS000056 on anton: 0.3 among real people, 63.4 calculated for the places the file has."""
+    result = _result(catalog, "PGS000056", -2.7, 63.4, weight_mass_coverage=coverage)
+    shown = _enrich(catalog, result)
+    assert shown.percentile < 1 and shown.percentile_method == "reference_panel"
+    for text in (shown.summary, shown.percentile_caveat):
+        assert (f"covers {coverage:.0%} of this score's weight" in text and "63.4%" in text) == said
+    assert "partial sum" not in _enrich(catalog, result, percentile_basis="theoretical").summary
+    alone = _enrich(catalog, _result(catalog, "PGS000056", -2.7, None, weight_mass_coverage=coverage))
+    assert "partial sum" not in alone.summary
+
+
 @pytest.mark.parametrize("basis", list(PercentileBasis))
 def test_the_other_one_is_the_fallback(catalog: PRSCatalog, basis: PercentileBasis) -> None:
     only_people = _enrich(catalog, _result(catalog, "PGS000056", 0.0, None), percentile_basis=basis)

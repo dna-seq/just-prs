@@ -48,6 +48,20 @@ SUPERPOPULATION_LABELS: dict[str, str] = {
     "SAS": "South Asian",
 }
 MIN_PERCENTILE_MATCH_RATE = 0.50
+# Below this share of a score's weight, a partial sum set against real people's full sums
+# is said beside the percentile when the calculated one, free of that, exists (desk #1531).
+FULL_ENOUGH_WEIGHT_COVERAGE = 0.95
+
+
+def _partial_sum_note(coverage: float | None, panel: float | None, theoretical: float | None, method: str) -> str:
+    if method != PercentileMethod.REFERENCE_PANEL or panel is None or theoretical is None:
+        return ""
+    if coverage is None or coverage >= FULL_ENOUGH_WEIGHT_COVERAGE:
+        return ""
+    return (
+        f"Your file covers {coverage * 100:.0f}% of this score's weight, and this percentile compares your partial sum "
+        f"with other people's full sums, so it can be far off. Calculated for just the places you have, it is {theoretical:.1f}%."
+    )
 
 
 def _percentile_allowed(weight_mass_coverage: float | None, match_rate: float) -> bool:
@@ -318,6 +332,10 @@ def enrich_prs_result(
         reliable=pct_reliable,
         caveat=pct_caveat,
     )
+    partial_note = _partial_sum_note(result.weight_mass_coverage, pct_panel, pct_theoretical, pct_method)
+    if partial_note:
+        pct_caveat = f"{pct_caveat} {partial_note}".strip()
+        interp["summary"] = f"{interp['summary']} {partial_note}"
     # Coarse High still requires well-covered + AUROC ≥ 0.7.  Continuous
     # traits without AUROC land Moderate even when the compound score is high.
     quality_label, quality_color = classify_model_quality(

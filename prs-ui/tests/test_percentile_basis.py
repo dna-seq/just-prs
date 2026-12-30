@@ -91,3 +91,8 @@ def test_the_compute_event_gives_both_and_the_switch_shows_the_other(monkeypatch
     (switched,) = state.prs_results
     assert (switched["percentile"], switched["percentile_method"]) == (row["percentile_theoretical"], CALCULATED)
     assert switched["score"] == row["score"] and switched["summary"] != row["summary"]
+    # The chart keeps the real people's curve, and the panel under it says so.
+    assert row["percentile"] in state._build_result_info(switched)["chart_note"]
+    assert state._build_result_info(row)["chart_note"] == ""
+    (shown,), _, _ = mixin.build_results_grid([switched])
+    assert "calculated" in shown.values() and "theoretical" not in shown.values()

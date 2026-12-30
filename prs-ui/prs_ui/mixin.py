@@ -634,6 +634,17 @@ def _one_decimal(value: float | None) -> str:
     return f"{value:.1f}" if value is not None else ""
 
 
+def _chart_note(row: dict[str, Any]) -> str:
+    """Why the chart's percentile is not the row's: the chart always draws the real people's curve."""
+    people = row.get("percentile_reference_panel")
+    if row.get("percentile_method") != PercentileBasis.THEORETICAL.value or not people:
+        return ""
+    return (
+        f"The chart always shows real people, where you are at {people}. "
+        f"The {row.get('percentile')} here is the calculated percentile, chosen under \"Percentile from\"."
+    )
+
+
 def row_with_other_basis(row: dict[str, Any], other: dict[str, Any]) -> dict[str, Any]:
     """``row`` carrying the fields ``other``, the same result under the other percentile basis, has different."""
     return {**row, "other_basis": {key: value for key, value in other.items() if row.get(key) != value}}
@@ -1317,7 +1328,7 @@ def _percentile_method_tone(method_label: str) -> str:
     if method_label == "1000G ref":
         return "good"
     if method_label in (
-        "theoretical", "theoretical (scored variants)", "published mean/SD", "published quantiles",
+        "calculated", "calculated (scored variants)", "published mean/SD", "published quantiles",
     ):
         return "info"
     if method_label == "No calibration":
@@ -3256,7 +3267,7 @@ def build_results_grid(
             cell_renderer_config={
                 "colorMap": {
                     "1000G ref": "#2e7d32",
-                    "theoretical": "#1565c0",
+                    "calculated": "#1565c0",
                     "published mean/SD": "#1565c0",
                     "published quantiles": "#1565c0",
                     "No calibration": "#e65100",
@@ -3265,7 +3276,7 @@ def build_results_grid(
                 },
                 "bgColorMap": {
                     "1000G ref": "#e8f5e9",
-                    "theoretical": "#e3f2fd",
+                    "calculated": "#e3f2fd",
                     "published mean/SD": "#e3f2fd",
                     "published quantiles": "#e3f2fd",
                     "No calibration": "#fff3e0",
@@ -3373,8 +3384,8 @@ def build_results_grid(
         method_raw = r.get("percentile_method", "")
         method_label = {
             "reference_panel": "1000G ref",
-            "theoretical": "theoretical",
-            "theoretical_matched_terms": "theoretical (scored variants)",
+            "theoretical": "calculated",
+            "theoretical_matched_terms": "calculated (scored variants)",
             "published_statistics": "published mean/SD",
             "published_quantiles": "published quantiles",
             "auroc_approx": "No calibration",
@@ -5426,6 +5437,7 @@ class PRSComputeStateMixin(rx.State, mixin=True):
             "effect_size": result.get("effect_size", ""),
             "classification": result.get("classification", ""),
             "summary": result.get("summary", ""),
+            "chart_note": _chart_note(result),
             "absolute_risk_percent": result.get("absolute_risk_percent"),
             "population_average_percent": result.get("population_average_percent"),
             "risk_ratio_value": result.get("risk_ratio_value"),

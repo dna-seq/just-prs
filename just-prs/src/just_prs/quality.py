@@ -330,9 +330,9 @@ def resolve_quality_key(
 
 _PERCENTILE_METHOD_DESC: dict[str, str] = {
     "reference_panel": "from a reference-panel population distribution",
-    "theoretical": "theoretical, from the scoring file's allele frequencies of the variants scored",
+    "theoretical": "calculated from the scoring file's allele frequencies of the variants scored",
     "theoretical_matched_terms": (
-        "theoretical, from allele frequencies of only the variants this genome scored"
+        "calculated from allele frequencies of only the variants this genome scored"
     ),
     "published_statistics": "from a published mean and SD of the score",
     "published_quantiles": "between published quantiles of the score",

@@ -242,7 +242,7 @@ def prs_percentile_basis_selector(state: type[rx.State]) -> rx.Component:
                 "A percentile says where you stand among others: 90 means your score is higher than that of 90 in 100. "
                 "Most scores have only the one from real people. Where both exist, this chooses which one leads; "
                 "where the chosen one is missing, the other is shown. The Pct. Method column names the one you see. "
-                "Switching recomputes nothing. The per-population percentiles are always from real people."
+                "Switching recomputes nothing. The chart and the per-population percentiles are always from real people."
             ),
         ),
         spacing="2",
@@ -1148,6 +1148,10 @@ def _result_info_panel(state: type[rx.State]) -> rx.Component:
             rx.cond(
                 info["summary"].to(str) != "",  # type: ignore[union-attr]
                 rx.text(info["summary"], size="1", color="var(--gray-11)"),  # type: ignore[index]
+            ),
+            rx.cond(
+                info["chart_note"],  # type: ignore[index]  # absent on a trait group
+                rx.text(info["chart_note"], size="1", weight="medium"),  # type: ignore[index]
             ),
             spacing="2",
             width="100%",

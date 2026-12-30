@@ -15,6 +15,7 @@ import os
 import tempfile
 import urllib.parse
 from collections.abc import Iterable
+from functools import partial
 from pathlib import Path
 from typing import Any, Literal
 from uuid import uuid4
@@ -31,6 +32,7 @@ from reflex_mui_datagrid.lazyframe_grid import (
 from just_prs.contributions import extract_prs_contributions
 from just_prs.enrich import enrich_prs_result, refresh_row_absolute_risk
 from just_prs.ftp import METADATA_FILES
+from just_prs.models import PercentileBasis
 from just_prs.prs import PRSEngine, compute_prs, compute_prs_duckdb
 from just_prs.prs_catalog import PRSCatalog
 from just_prs.reference import SUPERPOPULATIONS
@@ -628,6 +630,31 @@ def _warm_selector_pair(catalog: PRSCatalog, build: str, harmonized: bool) -> No
         trait_group_frame(catalog, build, harmonized, mode)
 
 
+def _one_decimal(value: float | None) -> str:
+    return f"{value:.1f}" if value is not None else ""
+
+
+def row_with_other_basis(row: dict[str, Any], other: dict[str, Any]) -> dict[str, Any]:
+    """``row`` carrying the fields ``other``, the same result under the other percentile basis, has different."""
+    return {**row, "other_basis": {key: value for key, value in other.items() if row.get(key) != value}}
+
+
+def rows_on_basis(rows: list[dict[str, Any]], basis: str) -> list[dict[str, Any]]:
+    """The rows led by ``basis`` (``PercentileBasis``), swapped without recomputing.
+
+    A row that has only one percentile keeps it, whichever basis is chosen.
+    """
+    out = []
+    for row in rows:
+        other = row.get("other_basis") or {}
+        if other and row.get("percentile_basis") != basis:
+            swapped = {**row, **other}
+            swapped["other_basis"] = {key: row.get(key) for key in other}
+            row = swapped
+        out.append(row)
+    return out
+
+
 def _enriched_to_row_dict(enriched: Any) -> dict[str, Any]:
     """Convert an ``EnrichedPRSResult`` to the dict format ``_build_prs_results_grid`` expects.
 
@@ -643,6 +670,9 @@ def _enriched_to_row_dict(enriched: Any) -> dict[str, Any]:
         "score": enriched.score,
         "percentile": f"{enriched.percentile:.1f}" if enriched.percentile is not None else "",
         "percentile_method": enriched.percentile_method,
+        "percentile_basis": enriched.percentile_basis.value,
+        "percentile_reference_panel": _one_decimal(enriched.percentile_reference_panel),
+        "percentile_theoretical": _one_decimal(enriched.percentile_theoretical),
         "percentile_reliable": enriched.percentile_reliable,
         "percentile_caveat": enriched.percentile_caveat,
         "weight_mass_coverage": enriched.weight_mass_coverage,
@@ -4015,6 +4045,7 @@ class PRSComputeStateMixin(rx.State, mixin=True):
     # result rows are stored in separate lists so the checkbox can switch
     # without recomputing when both caches already cover the selection.
     reference_restoration: bool = False
+    percentile_basis: str = PercentileBasis.REFERENCE_PANEL.value
     prs_results_unrestored: list[dict] = []
     prs_results_restored: list[dict] = []
     _reuse_restoration_cache: bool = False
@@ -4361,6 +4392,18 @@ class PRSComputeStateMixin(rx.State, mixin=True):
         yield
         yield from self.compute_selected_prs()
 
+    def set_percentile_basis(self, value: str | list[str]) -> None:
+        """Choose which percentile leads: real people's or the calculated one. Recomputes nothing."""
+        basis = PercentileBasis(value if isinstance(value, str) else value[0]).value
+        if basis == self.percentile_basis:
+            return
+        self.percentile_basis = basis
+        self.prs_results_restored = rows_on_basis(self.prs_results_restored, basis)
+        self.prs_results_unrestored = rows_on_basis(self.prs_results_unrestored, basis)
+        self.prs_results = rows_on_basis(self.prs_results, basis)
+        if self.prs_results:
+            self._refresh_displayed_prs_results()
+
     def set_include_harmonized(self, value: bool) -> Any:
         """Enable/disable including harmonized (cross-build) scores."""
         self.include_harmonized = bool(value)
@@ -4509,19 +4552,6 @@ class PRSComputeStateMixin(rx.State, mixin=True):
         if self.prs_genotypes_path and Path(self.prs_genotypes_path).exists():
             return _normalize_genotypes_lf(read_genotypes(self.prs_genotypes_path))
         return None
-
-    def _reference_percentiles_all_populations(
-        self,
-        prs_score: float,
-        pgs_id: str,
-    ) -> dict[str, float]:
-        """Return available 1000G reference percentiles for all superpopulations."""
-        values: dict[str, float] = {}
-        for superpop in SUPERPOPULATIONS:
-            pct, method = _catalog.percentile(prs_score, pgs_id, ancestry=superpop)
-            if pct is not None and method == "reference_panel":
-                values[superpop] = round(pct, 1)
-        return values
 
     def _quality_rank(self, label: str) -> int:
         """Map quality labels to sortable ranks for representative-row selection."""
@@ -5109,7 +5139,8 @@ class PRSComputeStateMixin(rx.State, mixin=True):
                 pgs_id,
                 fallback=self.selected_ancestry,
             )
-            enriched = enrich_prs_result(
+            enrich = partial(
+                enrich_prs_result,
                 result,
                 _catalog,
                 best_perf_df,
@@ -5118,8 +5149,12 @@ class PRSComputeStateMixin(rx.State, mixin=True):
                 compute_all_populations=True,
                 is_harmonized=harmonized_lookup.get(pgs_id, False),
             )
+            enriched = enrich(percentile_basis=self.percentile_basis)
 
             row = _enriched_to_row_dict(enriched)
+            if enriched.percentile_reference_panel is not None and enriched.percentile_theoretical is not None:
+                other = next(basis for basis in PercentileBasis if basis != self.percentile_basis)
+                row = row_with_other_basis(row, _enriched_to_row_dict(enrich(percentile_basis=other)))
             if info:
                 reported = str(info.get("trait_reported") or "")
                 if reported:
@@ -5219,6 +5254,7 @@ class PRSComputeStateMixin(rx.State, mixin=True):
             return
         columns = [
             "pgs_id", "trait", "trait_reported", "trait_efo", "trait_efo_id", "is_harmonized", "score", "percentile", "absolute_risk",
+            "percentile_method", "percentile_reference_panel", "percentile_theoretical",
             "percentile_reliable", "percentile_caveat", "weight_mass_coverage",
             "z_score", "reference_mean", "reference_std",
             "reference_panel_ancestry", "reference_panel",

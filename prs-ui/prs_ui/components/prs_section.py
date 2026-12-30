@@ -27,6 +27,7 @@ from reflex_mui_datagrid import (
     lazyframe_grid_stats_bar,
 )
 
+from just_prs.models import PercentileBasis
 from just_prs.prs import PRSEngine
 from just_prs.reference import SUPERPOPULATIONS
 from prs_ui.components.vega_chart import VegaLiteChart
@@ -177,6 +178,18 @@ def prs_engine_selector(state: type[rx.State]) -> rx.Component:
     )
 
 
+REAL_PEOPLE_EXPLANATION = (
+    "Your place among about 3,200 real people of the 1000 Genomes project, compared with those of your ancestry. "
+    "Most scores have it. If your file covers only part of a score, your partial "
+    "sum is still compared with their full sums."
+)
+CALCULATED_EXPLANATION = (
+    "Worked out without any people: the average and the spread are calculated from how common each letter is, "
+    "as listed in the score file. Only about 5 in 100 score files list that. It covers just the places your file "
+    "has, but it can be far off when the listed frequencies do not fit your ancestry."
+)
+
+
 def prs_restoration_selector(state: type[rx.State]) -> rx.Component:
     """WGS reference-allele recovery toggle for a consumer state.
 
@@ -200,6 +213,36 @@ def prs_restoration_selector(state: type[rx.State]) -> rx.Component:
                 "variant-only WGS — not arrays, WES, or gVCF. Default is off. "
                 "If you already computed both settings, this switches caches "
                 "instead of recomputing."
+            ),
+        ),
+        spacing="2",
+        align="center",
+    )
+
+
+def prs_percentile_basis_selector(state: type[rx.State]) -> rx.Component:
+    """Which percentile leads: the one among real people (default) or the calculated one."""
+
+    def option(label: str, value: PercentileBasis, explanation: str) -> rx.Component:
+        return rx.segmented_control.item(rx.tooltip(rx.text(label, size="1"), content=explanation), value=value.value)
+
+    return rx.hstack(
+        rx.text("Percentile from", size="2"),
+        rx.segmented_control.root(
+            option("Real people", PercentileBasis.REFERENCE_PANEL, REAL_PEOPLE_EXPLANATION),
+            option("Calculated", PercentileBasis.THEORETICAL, CALCULATED_EXPLANATION),
+            value=state.percentile_basis,
+            on_change=state.set_percentile_basis,
+            disabled=state.prs_computing,
+            size="1",
+        ),
+        rx.tooltip(
+            rx.icon("info", size=14, color="gray"),
+            content=(
+                "A percentile says where you stand among others: 90 means your score is higher than that of 90 in 100. "
+                "Most scores have only the one from real people. Where both exist, this chooses which one leads; "
+                "where the chosen one is missing, the other is shown. The Pct. Method column names the one you see. "
+                "Switching recomputes nothing. The per-population percentiles are always from real people."
             ),
         ),
         spacing="2",
@@ -545,9 +588,10 @@ def _prs_disclaimers(state: type[rx.State]) -> rx.Component:
                     color="gray",
                 ),
                 rx.text(
-                    "Percentiles use 1000 Genomes reference distributions matched to your "
-                    "selected ancestry when available; otherwise a theoretical or AUROC-based "
-                    "approximation is used (shown in the Pct. Method column).",
+                    "Percentiles compare you with the people of the 1000 Genomes project of your "
+                    "selected ancestry. Some scores also have a calculated percentile, from the letter "
+                    "frequencies in the score file; \"Percentile from\" above chooses which one leads, and the "
+                    "Pct. Method column names it.",
                     size="1",
                     color="gray",
                 ),
@@ -1767,6 +1811,8 @@ def _workbench_mode_controls(state: type[rx.State]) -> rx.Component:
         rx.separator(orientation="vertical", size="2"),
         prs_restoration_selector(state),
         rx.separator(orientation="vertical", size="2"),
+        prs_percentile_basis_selector(state),
+        rx.separator(orientation="vertical", size="2"),
         prs_ancestry_selector(state),
         spacing="4",
         align="center",
@@ -2021,6 +2067,8 @@ def prs_section(
                 prs_engine_selector(state),
                 rx.separator(orientation="vertical", size="2"),
                 prs_restoration_selector(state),
+                rx.separator(orientation="vertical", size="2"),
+                prs_percentile_basis_selector(state),
                 rx.separator(orientation="vertical", size="2"),
                 prs_ancestry_selector(state),
                 spacing="4",

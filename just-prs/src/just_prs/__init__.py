@@ -33,6 +33,7 @@ from just_prs.models import (
     ArrayPRSResult,
     ChipGeneration,
     EnrichedPRSResult,
+    PercentileBasis,
     PercentileMethod,
     PercentileResult,
     PerformanceInfo,

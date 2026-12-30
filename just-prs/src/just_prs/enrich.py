@@ -12,7 +12,7 @@ from typing import TYPE_CHECKING, Any
 import polars as pl
 
 from just_prs.absolute_risk import NO_POPULATION_PREVALENCE, WITHHELD_CAVEAT, _norm_ppf
-from just_prs.models import AbsoluteRiskStatus, EnrichedPRSResult, PRSResult
+from just_prs.models import AbsoluteRiskStatus, EnrichedPRSResult, PercentileBasis, PercentileMethod, PRSResult
 from just_prs.prs import (
     MATCHED_TERMS_PERCENTILE_METHOD,
     FormulaStatus,
@@ -76,6 +76,7 @@ def enrich_prs_result(
     selected_ancestry: str = "EUR",
     compute_all_populations: bool = True,
     is_harmonized: bool = False,
+    percentile_basis: PercentileBasis | str = PercentileBasis.REFERENCE_PANEL,
 ) -> EnrichedPRSResult:
     """Enrich a raw PRS computation result with quality, percentile, risk and reference data.
 
@@ -93,6 +94,10 @@ def enrich_prs_result(
         selected_ancestry: Default ancestry for percentile lookup.
         compute_all_populations: If True, fetch percentiles for all 1000G
             superpopulations.
+        percentile_basis: Which percentile leads when the score has both: the
+            reference panel's (default, real people) or the one calculated from
+            the scoring file's allele frequencies. The other is the fallback, and
+            both are kept on the result.
 
     Returns:
         Fully enriched result with all fields populated.
@@ -143,7 +148,10 @@ def enrich_prs_result(
         "percentile is of a slightly different score."
     )
 
-    # --- Percentile resolution: result's own (theoretical) → catalog reference panel ---
+    # --- Percentile resolution: the preferred basis, else the other ---
+    basis = PercentileBasis(percentile_basis)
+    pct_panel: float | None = None
+    pct_theoretical = result.percentile if percentile_allowed or matched_terms_percentile else None
     pct_value = result.percentile
     pct_method = result.percentile_method or (
         "theoretical" if result.has_allele_frequencies else ""
@@ -188,15 +196,16 @@ def enrich_prs_result(
                 "of this score's effect-weight mass, and a partial sum has no population "
                 "percentile."
             )
-    elif pct_value is None and curve_sums_modelled_rows and result.scoring_contract == ScoringContract.STRICT:
-        # Strict places a score only on a distribution of that score (#23).
-        pct_value = None
-        pct_method = "strict_unsupported_formula"
-        z_val = ref_mean = ref_std = None
-        pct_reliable = False
-        pct_caveat = curve_mismatch_caveat
+    elif curve_sums_modelled_rows and result.scoring_contract == ScoringContract.STRICT:
+        # Strict places a score only on a distribution of that score (#23): its own
+        # calculated one, never a curve that summed other terms.
         percentile_allowed = False
-    elif pct_value is None:
+        if pct_value is None:
+            pct_method = "strict_unsupported_formula"
+            z_val = ref_mean = ref_std = None
+            pct_reliable = False
+            pct_caveat = curve_mismatch_caveat
+    else:
         pr = catalog.percentile_full(
             result.score,
             result.pgs_id,
@@ -206,17 +215,20 @@ def enrich_prs_result(
             x_coding=result.x_coding,
             panel_score=result.panel_score,
         )
-        pct_value = pr.percentile
-        pct_method = pr.method
-        z_val = pr.z_score
-        ref_mean = pr.reference_mean
-        ref_std = pr.reference_std
-        ref_panel_ancestry = pr.ancestry
-        ref_panel = pr.panel
-        pct_reliable = pr.reliable
-        pct_caveat = pr.caveat
-        if curve_sums_modelled_rows and pct_value is not None:
-            pct_caveat = f"{pct_caveat} {curve_mismatch_caveat}".strip()
+        if pr.method == PercentileMethod.REFERENCE_PANEL:
+            pct_panel = pr.percentile
+        if pct_value is None or (pct_panel is not None and basis == PercentileBasis.REFERENCE_PANEL):
+            pct_value = pr.percentile
+            pct_method = pr.method
+            z_val = pr.z_score
+            ref_mean = pr.reference_mean
+            ref_std = pr.reference_std
+            ref_panel_ancestry = pr.ancestry
+            ref_panel = pr.panel
+            pct_reliable = pr.reliable
+            pct_caveat = pr.caveat
+            if curve_sums_modelled_rows and pct_value is not None:
+                pct_caveat = f"{pct_caveat} {curve_mismatch_caveat}".strip()
 
     # The theoretical percentile carried on the result (has_allele_frequencies)
     # bypasses percentile_full, so apply the same C_wt reliability flag here so
@@ -383,6 +395,9 @@ def enrich_prs_result(
         quality_tier_metric=q_tier_metric,
         percentile=pct_value,
         percentile_method=pct_method or "",
+        percentile_basis=basis,
+        percentile_reference_panel=pct_panel,
+        percentile_theoretical=pct_theoretical,
         z_score=z_val,
         reference_mean=ref_mean,
         reference_std=ref_std,

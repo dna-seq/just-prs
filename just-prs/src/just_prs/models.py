@@ -28,6 +28,18 @@ class PercentileMethod(StrEnum):
     UNAVAILABLE = "unavailable"
 
 
+class PercentileBasis(StrEnum):
+    """Which percentile leads when a score has both (``enrich_prs_result``, desk #1531).
+
+    The other one leads where the preferred one does not exist, and both stay on the result.
+    """
+
+    REFERENCE_PANEL = "reference_panel"
+    """Real people: the reference panel's curve for the ancestry (default)."""
+    THEORETICAL = "theoretical"
+    """Calculated from the scoring file's own allele frequencies, without any people."""
+
+
 class AbsoluteRiskStatus(StrEnum):
     """Whether an ``AbsoluteRiskBundle`` holds absolute figures (``AbsoluteRiskBundle.status``)."""
 
@@ -632,9 +644,18 @@ class EnrichedPRSResult(BaseModel):
     quality_tier: str = Field("", description="Quality tier: T1a_auroc, T1b_beta, T2_or_hr, T3_none")
     quality_tier_metric: str = Field("", description="Primary metric for this tier, e.g. 'AUROC=0.72', 'Beta=0.24'")
 
-    # Resolved percentile (reference > theoretical > AUROC fallback)
+    # Resolved percentile: the one ``percentile_basis`` prefers, else the other
     percentile: float | None = None
     percentile_method: str = ""
+    percentile_basis: PercentileBasis = Field(
+        PercentileBasis.REFERENCE_PANEL, description="Which percentile was preferred; percentile_method says which one leads",
+    )
+    percentile_reference_panel: float | None = Field(
+        None, description="Percentile among the reference panel's people of the selected ancestry, whichever leads",
+    )
+    percentile_theoretical: float | None = Field(
+        None, description="Percentile calculated from the scoring file's allele frequencies, whichever leads",
+    )
     z_score: float | None = None
     reference_mean: float | None = None
     reference_std: float | None = None

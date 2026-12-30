@@ -699,6 +699,10 @@ def _term_statuses(
     return doses
 
 
+#: How the format (0.16, RM732) names a pooled cohort's ancestry; it is no one person's.
+POOLED_ANCESTRY = "MULTI"
+
+
 def _place(model: ModuleModel, result: PRSResult, ancestry: str | None, coverage: float | None) -> list[ModuleReferenceResult]:
     """A model's score against the references the sample's ancestry has (none without one)."""
     from just_prs.models import PercentileMethod
@@ -706,7 +710,7 @@ def _place(model: ModuleModel, result: PRSResult, ancestry: str | None, coverage
     from just_prs.prs_catalog import published_percentile
 
     placed: list[ModuleReferenceResult] = []
-    if ancestry is None:
+    if ancestry is None or ancestry.upper() == POOLED_ANCESTRY:
         return placed
     target = ancestry.upper()
     for ref in model.references:
@@ -758,7 +762,7 @@ def score_module(
             an absent locus of a variant-only input is hom-ref; outside it, missing. None: present
             calls only.
         ancestry: The sample's inferred superpopulation. Only references of exactly that ancestry
-            are used; None uses none (no default ancestry).
+            are used; None uses none (no default ancestry), and so does ``multi``, a pooled cohort's.
         sample_karyotype, x_coding: As in ``compute_prs_duckdb``.
         reference_universe: A prepared reference-allele universe (``prepare_reference_universe``).
             A term without its own REF (a Catalog term) takes the universe's, so inside the

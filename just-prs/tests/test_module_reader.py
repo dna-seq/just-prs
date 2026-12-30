@@ -817,6 +817,20 @@ class TestReferenceExamples:
             brackets[dose] = (pct.percentile_lower, pct.percentile_upper)
         assert brackets == {0.0: (0.0, 99.9), 1.0: (50.0, 100.0), 2.0: (99.9, 100.0)}
 
+    @pytest.mark.parametrize("ancestry", ["multi", "MULTI", "EUR"])
+    def test_a_cohort_marked_multi_is_placed_for_no_ancestry(self, compiled: dict[str, Path], tmp_path: Path, ancestry: str) -> None:
+        """Format 0.16 (RM732) writes ``multi`` for a pooled cohort; a caller naming it gets no reference either."""
+        chrom, pos = RS334_SITE
+        genome = _genome(tmp_path, "rs334", [f"{chrom}\t{pos}\t.\tT\tA\t50\tPASS\t.\tGT\t0/1"])
+        module = read_module(compiled["rs334_dosage"])
+        model = module.models["rs334_dosage"]
+        [ref] = model.references
+        pooled = model.model_copy(update={"references": [ref.model_copy(update={"ancestry": "multi"})]})
+        module = module.model_copy(update={"models": {"rs334_dosage": pooled}})
+        [result] = score_module(module, genome, ancestry=ancestry)
+        assert result.prs_result is not None
+        assert result.references == []
+
     @pytest.mark.parametrize("ancestry", ["AFR", "EUR", None])
     def test_a_pooled_reference_is_placed_for_no_ancestry(self, compiled: dict[str, Path], tmp_path: Path, ancestry: str | None) -> None:
         """References are of exactly the sample's ancestry; a cohort that states none matches no

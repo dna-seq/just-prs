@@ -95,7 +95,7 @@ def test_truncated_part_is_quarantined_and_recomputed(tmp_path: Path) -> None:
     assert completed_pgs_for_profile(tmp_path, UNRESTORED_PROFILE_ID) == {"PGS000001"}
 
 
-@pytest.mark.parametrize("older", [{"schema_version": 1}, {"score_algorithm_version": "1"}])
+@pytest.mark.parametrize("older", [{"schema_version": 1}, {"schema_version": 3}, {"score_algorithm_version": "1"}])
 def test_a_part_of_an_older_schema_or_engine_is_rescored(tmp_path: Path, older: dict[str, object]) -> None:
     """Never reused, and never counted as done: its scores would then not be rescored at all."""
     sample = _sample()

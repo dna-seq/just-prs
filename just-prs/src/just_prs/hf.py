@@ -802,13 +802,12 @@ def push_strand_flips(
     other_allele`` → flipped alleles), decided once from the 1000G panel's sites
     (``just_prs.strand``) and applied by every matcher.
     """
-    filename = strand_flips_filename(genome_build)
+    _push_reference_table(parquet_path, strand_flips_filename(genome_build), "strand_flips", repo_id, token)
+
+
+def _push_reference_table(parquet_path: Path, filename: str, label: str, repo_id: str, token: str | None) -> None:
     resolved_token = _resolve_token(token)
-    with start_action(
-        action_type="hf:push_strand_flips",
-        repo_id=repo_id,
-        genome_build=genome_build,
-    ):
+    with start_action(action_type=f"hf:push_{label}", repo_id=repo_id, filename=filename):
         _configure_hf_timeouts()
         api = HfApi(token=resolved_token)
         api.create_repo(repo_id=repo_id, repo_type="dataset", exist_ok=True)
@@ -830,15 +829,16 @@ def pull_strand_flips(
 
     Returns the local path, or None if the repo does not host it yet.
     """
+    return _pull_reference_table(local_dir, strand_flips_filename(genome_build), "strand_flips", repo_id, token)
+
+
+def _pull_reference_table(
+    local_dir: Path, filename: str, label: str, repo_id: str, token: str | None
+) -> Path | None:
     from huggingface_hub.errors import EntryNotFoundError, RepositoryNotFoundError
 
-    filename = strand_flips_filename(genome_build)
     resolved_token = _resolve_token(token)
-    with start_action(
-        action_type="hf:pull_strand_flips",
-        repo_id=repo_id,
-        genome_build=genome_build,
-    ):
+    with start_action(action_type=f"hf:pull_{label}", repo_id=repo_id, filename=filename):
         local_dir.mkdir(parents=True, exist_ok=True)
         try:
             return _pull_flat(
@@ -870,13 +870,22 @@ def ensure_strand_flips(
     was pulled. A failed check or pull keeps the local copy. Returns None only when no
     readable table exists locally.
     """
-    filename = strand_flips_filename(genome_build)
+    return _ensure_reference_table(
+        local_dir, strand_flips_filename(genome_build), "strand_flips", max_age_hours, repo_id, token,
+        pull=lambda: pull_strand_flips(local_dir, repo_id=repo_id, token=token, genome_build=genome_build),
+    )
+
+
+def _ensure_reference_table(
+    local_dir: Path, filename: str, label: str, max_age_hours: float, repo_id: str, token: str | None,
+    *, pull: Callable[[], Path | None],
+) -> Path | None:
     path = local_dir / filename
     if needs_pull(path):
         try:
-            pull_strand_flips(local_dir, repo_id=repo_id, token=token, genome_build=genome_build)
-        except Exception as exc:  # offline / not published: nothing flips
-            log_message(message_type="hf:strand_flips_pull_failed", genome_build=genome_build, error=str(exc))
+            pull()
+        except Exception as exc:  # offline / not published: scored without it
+            log_message(message_type=f"hf:{label}_pull_failed", filename=filename, error=str(exc))
         return None if needs_pull(path) else path
 
     stamp = local_dir / f".{filename}.checked_at"
@@ -886,11 +895,41 @@ def ensure_strand_flips(
     try:
         published = published_file_time(f"{HF_REFERENCE_PREFIX}/{filename}", repo_id, token)
         if published is not None and published > path.stat().st_mtime:
-            pull_strand_flips(local_dir, repo_id=repo_id, token=token, genome_build=genome_build)
-            log_message(message_type="hf:strand_flips_refreshed", genome_build=genome_build, published=published)
+            pull()
+            log_message(message_type=f"hf:{label}_refreshed", filename=filename, published=published)
     except Exception as exc:  # keep the local copy
-        log_message(message_type="hf:strand_flips_check_failed", genome_build=genome_build, error=str(exc))
+        log_message(message_type=f"hf:{label}_check_failed", filename=filename, error=str(exc))
     return path
+
+
+def push_panel_rows(
+    parquet_path: Path,
+    repo_id: str = DEFAULT_HF_CATALOG_REPO,
+    token: str | None = None,
+    genome_build: str = "GRCh38",
+) -> None:
+    """Upload the per-row panel table (``just_prs.panel_rows``, #24) beside the reference-allele universe."""
+    from just_prs.panel_rows import panel_rows_filename
+
+    _push_reference_table(parquet_path, panel_rows_filename(genome_build), "panel_rows", repo_id, token)
+
+
+def ensure_panel_rows(
+    local_dir: Path,
+    genome_build: str = "GRCh38",
+    *,
+    max_age_hours: float = 24.0,
+    repo_id: str = DEFAULT_HF_CATALOG_REPO,
+    token: str | None = None,
+) -> Path | None:
+    """The local per-row panel table (#24), pulled and kept current as ``ensure_strand_flips`` does."""
+    from just_prs.panel_rows import panel_rows_filename
+
+    filename = panel_rows_filename(genome_build)
+    return _ensure_reference_table(
+        local_dir, filename, "panel_rows", max_age_hours, repo_id, token,
+        pull=lambda: _pull_reference_table(local_dir, filename, "panel_rows", repo_id, token),
+    )
 
 
 HF_METADATA_PREFIX = "data/metadata"

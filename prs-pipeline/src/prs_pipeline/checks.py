@@ -659,6 +659,40 @@ def check_strand_flips_valid(
 
 
 @asset_check(
+    asset="panel_rows",
+    blocking=True,
+    description=(
+        "Validate the per-row panel table (#24) before it is published: its columns, one row per key "
+        "(null-safe), a REF exactly on the rows the panel matched, and rows of both kinds."
+    ),
+)
+def check_panel_rows_valid(
+    cache_dir_resource: CacheDirResource,
+) -> AssetCheckResult:
+    from just_prs.panel_rows import PANEL_ROW_COLUMNS, PANEL_ROW_KEY, panel_rows_filename
+
+    build = os.environ.get("PRS_PIPELINE_GENOME_BUILD", "GRCh38").strip() or "GRCh38"
+    path = cache_dir_resource.get_path() / "percentiles" / panel_rows_filename(build)
+    if not path.exists():
+        return AssetCheckResult(passed=False, severity=AssetCheckSeverity.ERROR, metadata={"error": f"missing {path}"})
+    df = pl.read_parquet(path)
+    issues: list[str] = []
+    if tuple(df.columns) != PANEL_ROW_COLUMNS:
+        issues.append(f"columns {df.columns} != {list(PANEL_ROW_COLUMNS)}")
+    else:
+        if n_dupes := df.height - df.select(PANEL_ROW_KEY).unique().height:
+            issues.append(f"{n_dupes} duplicate keys")
+        if n_bad := df.filter(pl.col("ref").is_not_null() != pl.col("matched")).height:
+            issues.append(f"{n_bad} rows whose REF and match disagree")
+        if not df["matched"].any() or df["matched"].all():
+            issues.append("rows of only one kind")
+    return AssetCheckResult(
+        passed=not issues, severity=AssetCheckSeverity.ERROR,
+        metadata={"genome_build": build, "n_rows": df.height, "issues": str(issues) if issues else "none"},
+    )
+
+
+@asset_check(
     asset="reference_allele_universe",
     description=(
         "Validate the reference-allele universe: resolved REF bases are clean "
@@ -1066,6 +1100,7 @@ ALL_ASSET_CHECKS = [
     check_ld_proxy_table_valid,
     check_reference_allele_universe_valid,
     check_strand_flips_valid,
+    check_panel_rows_valid,
     check_sample_score_evidence_valid,
     check_public_sample_runtime_complete,
     check_sample_score_integration_valid,

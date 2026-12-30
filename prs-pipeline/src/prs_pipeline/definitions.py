@@ -15,6 +15,7 @@ from prs_pipeline.assets import (
     hf_prs_percentiles,
     hf_reference_allele_universe,
     hf_strand_flips,
+    hf_panel_rows,
     illumina_gsa_manifest,
     ld_proxy_table,
     public_sample_score_parts,
@@ -36,6 +37,7 @@ from prs_pipeline.assets import (
     nice_public_guidance,
     reference_allele_universe,
     strand_flips,
+    panel_rows,
     reference_fasta,
     reference_percentile_audit,
     reference_panel,
@@ -78,13 +80,13 @@ _score_and_push_assets = dg.AssetSelection.assets(
     "hf_pgs_catalog_risk_metadata", "hf_prs_percentiles",
     # New scores get their strand flips (#16) in the run that scores their curves,
     # so samples and curves never disagree on them.
-    "strand_flips", "hf_strand_flips",
+    "strand_flips", "hf_strand_flips", "panel_rows", "hf_panel_rows",
 )
 
 score_and_push = dg.define_asset_job(
     name="score_and_push",
     selection=_score_and_push_assets | dg.AssetSelection.checks_for_assets(
-        "reference_scores", "hf_prs_percentiles", "cleaned_pgs_metadata", "strand_flips",
+        "reference_scores", "hf_prs_percentiles", "cleaned_pgs_metadata", "strand_flips", "panel_rows",
     ),
     description=(
         "Score all PGS IDs against the reference panel in a single batch, "
@@ -190,8 +192,8 @@ reference_allele_pipeline = dg.define_asset_job(
     selection=dg.AssetSelection.assets(
         "reference_panel", "scoring_files", "scoring_files_parquet",
         "reference_fasta", "reference_allele_universe", "hf_reference_allele_universe",
-        "strand_flips", "hf_strand_flips",
-    ) | dg.AssetSelection.checks_for_assets("reference_allele_universe", "strand_flips"),
+        "strand_flips", "hf_strand_flips", "panel_rows", "hf_panel_rows",
+    ) | dg.AssetSelection.checks_for_assets("reference_allele_universe", "strand_flips", "panel_rows"),
     description=(
         "Precompute the reference-allele universe: faidx the GRCh38 FASTA + reference "
         "panel .pvar to resolve REF at every catalog scoring position lacking a "
@@ -222,7 +224,7 @@ _full_pipeline_assets = dg.AssetSelection.assets(
     "reference_panel", "scoring_files", "scoring_files_parquet",
     "chip_coverage", "hf_chip_coverage",
     "reference_fasta", "reference_allele_universe", "hf_reference_allele_universe",
-    "strand_flips", "hf_strand_flips",
+    "strand_flips", "hf_strand_flips", "panel_rows", "hf_panel_rows",
     "reference_scores",
     "raw_pgs_metadata", "cleaned_pgs_metadata",
     "gwas_studies", "trait_prevalence", "trait_heritability",
@@ -233,7 +235,7 @@ full_pipeline = dg.define_asset_job(
     name="full_pipeline",
     selection=_full_pipeline_assets | dg.AssetSelection.checks_for_assets(
         "reference_scores", "hf_prs_percentiles", "cleaned_pgs_metadata", "chip_coverage",
-        "reference_allele_universe", "strand_flips",
+        "reference_allele_universe", "strand_flips", "panel_rows",
     ),
     description=(
         "Full pipeline: download reference panel, batch-score all PGS IDs, "
@@ -298,7 +300,9 @@ _assets = [
     reference_allele_universe,
     hf_reference_allele_universe,
     strand_flips,
+    panel_rows,
     hf_strand_flips,
+    hf_panel_rows,
     pgsc_reference_panel,
     ancestry_pca_model,
     hf_ancestry_model,

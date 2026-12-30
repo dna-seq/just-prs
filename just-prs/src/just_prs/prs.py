@@ -52,6 +52,7 @@ from just_prs.karyotype import (
 from just_prs.models import PRSResult
 from just_prs.strand import StrandFlips, apply_strand_flips, flips_for_score
 from just_prs.scoring import (
+    parquet_cache_is_readable,
     DEFAULT_CACHE_DIR,
     ensure_scoring_file,
     load_scoring,
@@ -104,6 +105,10 @@ class ReferenceUniverse:
     typed positions, or a custom set) applied as a SQL semi-join; ``scoped`` records
     that a restriction is in force. When ``scoped`` is False the whole universe is
     eligible (WGS).
+
+    ``panel_rows_path`` is the per-row panel table (``just_prs.panel_rows``, #24): the REF
+    of the panel record a curve used, for rows at a place whose records have several REFs,
+    where the universe has none.
     """
 
     frame: pl.LazyFrame
@@ -111,6 +116,7 @@ class ReferenceUniverse:
     scoped: bool = False
     source_path: Path | None = None
     scope_frame: pl.LazyFrame | None = None
+    panel_rows_path: Path | None = None
 
     @property
     def n_positions(self) -> int:
@@ -141,6 +147,7 @@ def prepare_reference_universe(
     *,
     genome_build: str = "GRCh38",
     scope: pl.DataFrame | pl.LazyFrame | None = None,
+    panel_rows: Path | str | None = None,
 ) -> ReferenceUniverse:
     """Resolve the reference-allele universe once into a lazy :class:`ReferenceUniverse`.
 
@@ -160,14 +167,23 @@ def prepare_reference_universe(
         scope: Optional ``(chrom, pos)`` position set restricting the eligible REF
             set (chip ∩ universe). Accepts ``chrom`` or ``chr_norm``. Kept as a
             separate small frame and applied as a semi-join by the engine.
+        panel_rows: The per-row panel table (``just_prs.panel_rows``). Left out, the
+            build's table beside a ``source`` path is used when it is there; a frame
+            source has none unless it is given.
 
     Returns:
         A :class:`ReferenceUniverse` over the eligible REF set.
     """
     source_path: Path | None = None
+    panel_rows_path = Path(panel_rows) if panel_rows is not None else None
     if isinstance(source, (str, Path)):
         source_path = Path(source)
         universe_lf = pl.scan_parquet(source)
+        if panel_rows_path is None:
+            from just_prs.panel_rows import panel_rows_filename
+
+            beside = source_path.with_name(panel_rows_filename(genome_build))
+            panel_rows_path = beside if parquet_cache_is_readable(beside) else None
     elif isinstance(source, pl.DataFrame):
         universe_lf = source.lazy()
     elif isinstance(source, pl.LazyFrame):
@@ -202,6 +218,7 @@ def prepare_reference_universe(
         scoped=scope_lf is not None,
         source_path=source_path,
         scope_frame=scope_lf,
+        panel_rows_path=panel_rows_path,
     )
 
 
@@ -616,6 +633,9 @@ def _normalize_scoring_columns(scoring_lf: pl.LazyFrame) -> pl.LazyFrame:
     if "other_allele" in columns:
         rename_exprs.append(pl.col("other_allele").cast(pl.Utf8))
     rename_exprs.extend(_other_allele_exprs(columns))
+    # Whether the file has the column at all: the curve reads an empty cell and a missing column
+    # differently (``panel_rows``), and a later step may add an empty one.
+    rename_exprs.append(pl.lit("other_allele" in columns).alias("_has_other"))
 
     if "reference_allele" in columns:
         rename_exprs.append(pl.col("reference_allele").cast(pl.Utf8))
@@ -1331,13 +1351,43 @@ def _apply_reference_resolution(
         pl.col("reference_allele").str.len_chars() == 0
     )
     fill_mask = ref_unknown & pl.col("_u_ref").is_not_null()
-    return (
-        scoring_norm.join(
-            ref_lookup.lazy(),
-            left_on=["chr_name_norm", "chr_pos_norm"],
-            right_on=["_u_chrom", "_u_pos"],
-            how="left",
+    joined = scoring_norm.join(
+        ref_lookup.lazy(),
+        left_on=["chr_name_norm", "chr_pos_norm"],
+        right_on=["_u_chrom", "_u_pos"],
+        how="left",
+    )
+    if universe.panel_rows_path is not None:
+        rows = pl.scan_parquet(universe.panel_rows_path).filter("matched")
+        if universe.scope_frame is not None:
+            rows = rows.join(universe.scope_frame, on=["chrom", "pos"], how="semi")
+        rows = rows.join(
+            scoring_positions, left_on=["chrom", "pos"], right_on=["_u_chrom", "_u_pos"], how="semi"
+        ).collect()
+        keys = {
+            "chr_name_norm": pl.col("chrom"), "chr_pos_norm": pl.col("pos"), "_r_effect": pl.col("effect_allele"),
+            "_r_other": pl.col("other_allele"), "_r_candidates": pl.col("other_candidates"), "_r_has": pl.col("has_other"),
+        }
+        other = pl.col("other_allele") if "other_allele" in schema else pl.lit(None, dtype=pl.Utf8)
+        joined = (
+            joined.with_columns(
+                pl.col("effect_allele").str.to_uppercase().alias("_r_effect"),
+                other.str.to_uppercase().alias("_r_other"),
+                pl.col("other_candidates").str.to_uppercase().alias("_r_candidates"),
+                pl.col("_has_other").alias("_r_has"),
+            )
+            .join(
+                rows.lazy().select(pl.col("ref").alias("_r_ref"), **keys),
+                on=list(keys), how="left", nulls_equal=True, maintain_order="left",
+            )
+            .with_columns(
+                pl.coalesce("_r_ref", "_u_ref").alias("_u_ref"),
+                pl.when(pl.col("_r_ref").is_not_null()).then(pl.lit("panel")).otherwise("_u_src").alias("_u_src"),
+            )
+            .drop("_r_ref", "_r_effect", "_r_other", "_r_candidates", "_r_has")
         )
+    return (
+        joined
         .with_columns(
             pl.when(fill_mask)
             .then(pl.col("_u_ref"))
@@ -2046,9 +2096,17 @@ _DUCKDB_SCORING_RELATION = "scoring_resolved"
 _DUCKDB_MULTI_ROW_SITES = "_prs_multi_row_sites"
 
 
+@dataclass(frozen=True)
+class _UniverseSql:
+    """The REF relations of a universe: one row per place, and one per scoring row (``panel_rows``)."""
+
+    places: str
+    rows: str | None = None
+
+
 def _duckdb_universe_sql(
     conn: duckdb.DuckDBPyConnection, universe: ReferenceUniverse
-) -> str:
+) -> _UniverseSql:
     """SQL for the eligible REF set, read straight from the universe parquet.
 
     ``read_parquet`` keeps the ~34M-row REF set inside DuckDB, which streams it
@@ -2065,12 +2123,15 @@ def _duckdb_universe_sql(
             " AND EXISTS (SELECT 1 FROM restoration_scope rs"
             " WHERE rs.chrom = u.chrom AND rs.pos = u.pos)"
         )
-    return (
+    places = (
         "SELECT u.chrom AS _u_chrom, u.pos AS _u_pos,"
         " u.ref AS _u_ref, u.ref_source AS _u_src"
         f" FROM read_parquet('{universe.source_path}') u"
         f" WHERE u.ref IS NOT NULL{scope_sql}"
     )
+    if universe.panel_rows_path is None:
+        return _UniverseSql(places)
+    return _UniverseSql(places, f"SELECT u.* FROM read_parquet('{universe.panel_rows_path}') u WHERE u.matched{scope_sql}")
 
 
 def _duckdb_callable_sql(conn: duckdb.DuckDBPyConnection, positions: pl.LazyFrame | None) -> str:
@@ -2090,13 +2151,13 @@ def _duckdb_callable_sql(conn: duckdb.DuckDBPyConnection, positions: pl.LazyFram
 
 
 def _duckdb_scoring_relation(
-    conn: duckdb.DuckDBPyConnection, *, universe_sql: str | None, callable_sql: str | None = None
+    conn: duckdb.DuckDBPyConnection, *, universe_sql: _UniverseSql | None, callable_sql: str | None = None
 ) -> None:
     """Expose the registered ``scoring`` rows as ``scoring_resolved``.
 
     With restoration on, a null/empty ``reference_allele`` is filled by a SQL LEFT
-    JOIN against the universe relation, and ``ref_resolved_source`` records which
-    tier supplied it. With restoration off the column is a typed null so the
+    JOIN against the universe relation, or against the per-row panel table where the
+    place alone has no REF (#24), and ``ref_resolved_source`` records which tier supplied it. With restoration off the column is a typed null so the
     scoring SQL can reference it unconditionally. ``callable_sql`` (strict contract
     only, see :func:`_duckdb_callable_sql`) adds the per-row ``_in_callable`` flag.
     """
@@ -2107,16 +2168,27 @@ def _duckdb_scoring_relation(
             f"SELECT sc.*, CAST(NULL AS VARCHAR) AS ref_resolved_source{callable_column} FROM scoring sc"
         )
         return
+    row_ref, row_source, row_join = "NULL", "u._u_src", ""
+    if universe_sql.rows is not None:
+        has_other = "other_allele" in conn.execute("SELECT * FROM scoring LIMIT 0").pl().columns
+        other = "upper(sc.other_allele)" if has_other else "CAST(NULL AS VARCHAR)"
+        row_ref, row_source = "r.ref", "CASE WHEN r.ref IS NOT NULL THEN 'panel' ELSE u._u_src END"
+        row_join = f"""
+        LEFT JOIN ({universe_sql.rows}) r
+          ON r.chrom = sc.chr_name_norm AND r.pos = sc.chr_pos_norm AND r.has_other = sc._has_other
+          AND r.effect_allele = upper(sc.effect_allele)
+          AND r.other_allele IS NOT DISTINCT FROM {other}
+          AND r.other_candidates IS NOT DISTINCT FROM upper(sc.other_candidates)"""
     conn.execute(f"""
         CREATE OR REPLACE TEMP VIEW {_DUCKDB_SCORING_RELATION} AS
         SELECT
             sc.* EXCLUDE (reference_allele),
-            COALESCE(NULLIF(sc.reference_allele, ''), u._u_ref) AS reference_allele,
-            CASE WHEN NULLIF(sc.reference_allele, '') IS NULL THEN u._u_src END
+            COALESCE(NULLIF(sc.reference_allele, ''), {row_ref}, u._u_ref) AS reference_allele,
+            CASE WHEN NULLIF(sc.reference_allele, '') IS NULL THEN {row_source} END
                 AS ref_resolved_source{callable_column}
         FROM scoring sc
-        LEFT JOIN ({universe_sql}) u
-          ON u._u_chrom = sc.chr_name_norm AND u._u_pos = sc.chr_pos_norm
+        LEFT JOIN ({universe_sql.places}) u
+          ON u._u_chrom = sc.chr_name_norm AND u._u_pos = sc.chr_pos_norm{row_join}
     """)
 
 

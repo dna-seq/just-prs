@@ -119,7 +119,7 @@ CACHE_MANIFEST: dict[str, ManifestEntry] = {
     ),
     "reference": ManifestEntry(
         artifact_class=ArtifactClass.RUNTIME,
-        note="Reference-allele universes and strand-flip tables (strand_flips[_<build>].parquet) pulled from HF",
+        note="Reference-allele universes, strand-flip tables (strand_flips[_<build>].parquet) and per-row panel tables (panel_rows[_<build>].parquet) pulled from HF",
     ),
     "ancestry": ManifestEntry(
         artifact_class=ArtifactClass.RUNTIME,

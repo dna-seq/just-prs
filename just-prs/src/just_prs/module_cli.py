@@ -178,7 +178,9 @@ def _bed_hits(path: Path, placed: "pl.DataFrame") -> "pl.DataFrame":
 
 def _universe(cache_dir: Path):
     """The GRCh38 reference-allele universe, pulled when missing; None when unavailable."""
-    from just_prs.hf import needs_pull, pull_reference_allele_universe, reference_allele_universe_filename
+    from just_prs.hf import (
+        ensure_panel_rows, needs_pull, pull_reference_allele_universe, reference_allele_universe_filename,
+    )
     from just_prs.prs import prepare_reference_universe
 
     ref_dir = cache_dir / "reference"
@@ -194,6 +196,7 @@ def _universe(cache_dir: Path):
             "even inside the callable set.[/yellow]"
         )
         return None
+    ensure_panel_rows(ref_dir, SCORING_BUILD)
     return prepare_reference_universe(path, genome_build=SCORING_BUILD)
 
 

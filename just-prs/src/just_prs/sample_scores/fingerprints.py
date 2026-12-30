@@ -115,14 +115,17 @@ def reference_universe_fingerprint(universe: pl.DataFrame | pl.LazyFrame | Path)
     digest = hashlib.sha256()
     digest.update(f"reference_universe_fingerprint_v{UNIVERSE_FINGERPRINT_VERSION}\n".encode())
     if isinstance(universe, Path):
-        digest.update(b"file\n")
-        digest.update(universe.name.encode() + b"\n")
-        with universe.open("rb") as handle:
-            while True:
-                chunk = handle.read(1024 * 1024)
-                if not chunk:
-                    break
-                digest.update(chunk)
+        # The per-row panel table (#24) beside the universe restores rows too; without it the digest is as before.
+        from just_prs.panel_rows import panel_rows_filename
+
+        build = universe.stem.removeprefix("reference_allele_universe").removeprefix("_") or "GRCh38"
+        rows = universe.with_name(panel_rows_filename(build))
+        for path in (universe, *([rows] if rows.exists() else [])):
+            digest.update(b"file\n")
+            digest.update(path.name.encode() + b"\n")
+            with path.open("rb") as handle:
+                while chunk := handle.read(1024 * 1024):
+                    digest.update(chunk)
         return digest.hexdigest()
     lf = universe.lazy() if isinstance(universe, pl.DataFrame) else universe
     stats = lf.select(

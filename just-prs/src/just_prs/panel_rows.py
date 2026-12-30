@@ -35,6 +35,11 @@ PANEL_ROW_COLUMNS = (*PANEL_ROW_KEY, "ref", "matched")
 _MAX_ALLELE_LEN = 1000  # reference._ResolvedRefPanel.match_scoring drops longer alleles
 
 
+def panel_rows_filename(genome_build: str = "GRCh38") -> str:
+    """Build-aware filename: GRCh38 unsuffixed, others ``_<build>``, as the universe's."""
+    return "panel_rows.parquet" if genome_build == "GRCh38" else f"panel_rows_{genome_build}.parquet"
+
+
 class PanelRowBuildStats(BaseModel):
     """What ``build_panel_row_table`` did, for the pipeline's output metadata."""
 

@@ -287,6 +287,7 @@ class PRSCatalog:
         self._ref_dist_refresh_attempted: set[str] = set()
         self._ref_dist_source: dict[str, str] = {}
         self._strand_flips_checked: set[str] = set()
+        self._panel_rows_checked: set[str] = set()
 
     def __getstate__(self) -> dict[str, Path]:
         """Send configuration only. Locks, scans and materialized data are process-local."""
@@ -1722,6 +1723,7 @@ class PRSCatalog:
         """
         from just_prs.hf import (
     CURATION_FILES,
+            ensure_panel_rows,
             pull_reference_allele_universe,
             reference_allele_universe_filename,
         )
@@ -1733,6 +1735,10 @@ class PRSCatalog:
                 pull_reference_allele_universe(ref_dir, genome_build=genome_build)
             except Exception as exc:
                 logger.debug("Reference-allele universe HF pull failed: %s", exc)
+        if genome_build not in self._panel_rows_checked:
+            # ``prepare_reference_universe`` reads the per-row panel table (#24) from beside the universe.
+            self._panel_rows_checked.add(genome_build)
+            ensure_panel_rows(ref_dir, genome_build, max_age_hours=_catalog_max_age_hours())
         return path if path.exists() else None
 
     def strand_flips_path(self, genome_build: str = "GRCh38") -> Path | None:

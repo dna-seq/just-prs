@@ -1142,6 +1142,98 @@ def hf_strand_flips(
     return Output(url)
 
 
+@asset(
+    group_name="compute",
+    deps=[AssetDep("reference_panel"), AssetDep("scoring_files_parquet")],
+    description=(
+        "Builds panel_rows[_<build>].parquet (#24): for a scoring row at a place whose panel records "
+        "have several REFs, the REF of the record the curves use; and the rows at a panel place that "
+        "no record matches. Same scoring parquets and panel as the strand flips."
+    ),
+)
+def panel_rows(
+    context: AssetExecutionContext,
+    cache_dir_resource: CacheDirResource,
+) -> Output[Path]:
+    """Build the catalog-wide per-row panel table for the pipeline's genome build."""
+    from just_prs.panel_rows import build_panel_row_table, panel_rows_filename
+    from just_prs.reference import _pvar_parquet_cache_path, _resolve_duckdb_memory_limit, parse_pvar
+    from just_prs.scoring import ensure_scoring_file
+
+    cache_dir = cache_dir_resource.get_path()
+    build = _pipeline_genome_build()
+    scores_dir = cache_dir / "scores"
+    out_path = cache_dir / "percentiles" / panel_rows_filename(build)
+    panel = os.environ.get("PRS_PIPELINE_PANEL", DEFAULT_PANEL)
+    pvar_zst = _find_reference_panel_file(reference_panel_dir(cache_dir, panel=panel), build, ".pvar.zst")
+    pvar_parquet = _pvar_parquet_cache_path(pvar_zst)
+    if not pvar_parquet.exists():
+        parse_pvar(pvar_zst)
+
+    with resource_tracker("panel_rows", context=context):
+        for attempt in (1, 2):
+            stats = build_panel_row_table(
+                scores_dir, pvar_parquet, out_path, build,
+                memory_limit=_resolve_duckdb_memory_limit(), log=context.log.info,
+            )
+            if not stats.failed_ids or attempt == 2:
+                break
+            context.log.warning(f"{len(stats.failed_ids)} scoring parquets unreadable; re-fetching: {stats.failed_ids[:20]}")
+            for pgs_id in stats.failed_ids:
+                try:
+                    ensure_scoring_file(pgs_id, scores_dir, build)
+                except Exception as exc:
+                    context.log.warning(f"{pgs_id}: re-fetch failed: {exc}")
+        if stats.failed_ids:
+            raise Failure(
+                description=f"Panel-row table misses {len(stats.failed_ids)} unreadable scores: {stats.failed_ids[:50]}",
+                metadata={"failed_ids": str(stats.failed_ids)},
+            )
+    context.add_output_metadata({
+        "genome_build": build, "panel": panel, "n_total": stats.n_files, "n_ok": stats.n_ok,
+        "n_failed": stats.n_failed, "n_skipped": stats.n_skipped, "n_cached": 0,
+        "coverage_ratio": round(stats.n_ok / stats.n_files, 4) if stats.n_files else 0.0,
+        "n_row_keys": stats.n_keys, "n_with_ref": stats.n_with_ref, "n_unmatched": stats.n_unmatched,
+        "panel_rows_path": str(out_path),
+    })
+    return Output(out_path)
+
+
+@asset(
+    group_name="upload",
+    deps=[AssetDep("panel_rows")],
+    description=(
+        "Uploads panel_rows[_<build>].parquet to the HuggingFace dataset just-dna-seq/pgs-catalog "
+        "(data/reference/), where PRSCatalog pulls it beside the reference-allele universe."
+    ),
+)
+def hf_panel_rows(
+    context: AssetExecutionContext,
+    cache_dir_resource: CacheDirResource,
+    hf_resource: HuggingFaceResource,
+) -> Output[str]:
+    """Publish the per-row panel table to HuggingFace."""
+    from just_prs.hf import push_panel_rows
+    from just_prs.panel_rows import panel_rows_filename
+
+    build = _pipeline_genome_build()
+    path = cache_dir_resource.get_path() / "percentiles" / panel_rows_filename(build)
+    if not path.exists():
+        raise FileNotFoundError(f"{path} is missing. Materialize panel_rows first.")
+    metadata = {"genome_build": build, "panel_rows_path": str(path), "n_rows": pl.scan_parquet(path).select(pl.len()).collect().item()}
+    if os.environ.get("PRS_PIPELINE_TEST_IDS", "").strip():
+        context.log.info(f"TEST MODE: skipping HuggingFace push of {path.name}.")
+        context.add_output_metadata({**metadata, "test_mode": True, "hf_push_skipped": True})
+        return Output(str(path))
+    repo_id = hf_resource.catalog_repo
+    with resource_tracker("hf_panel_rows", context=context):
+        push_panel_rows(path, repo_id=repo_id, token=hf_resource.get_token(), genome_build=build)
+    url = f"https://huggingface.co/datasets/{repo_id}"
+    context.log.info(f"Pushed {path.name} ({metadata['n_rows']} rows) to {url}")
+    context.add_output_metadata({**metadata, "repo_id": repo_id, "url": url})
+    return Output(url)
+
+
 # ---------------------------------------------------------------------------
 # Download asset — fetch reference panel into local cache
 # ---------------------------------------------------------------------------

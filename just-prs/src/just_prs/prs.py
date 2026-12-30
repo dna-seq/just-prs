@@ -818,7 +818,7 @@ def _panel_copies_polars(pairs: pl.DataFrame) -> pl.DataFrame:
     """``_srow, panel_copies``: the polars twin of :func:`_record_events_sql`, summed per row."""
     has_other = "other_allele" in pairs.columns
     known = pairs.filter(pl.col("_panel_ref").is_not_null() & pl.col("_gt_raw").is_not_null()).select(
-        "_srow", "ref", "alt", "effect_allele", "effect_is_snv", "_ploidy", "_panel_ref",
+        "_srow", "ref", "alt", "effect_allele", "_ploidy", "_panel_ref", "_panel_snv",
         (pl.when("_has_other").then("other_allele") if has_other else pl.lit(None, dtype=pl.Utf8)).alias("_named_other"),
         *(index.alias(name) for index, name in zip(gt_allele_indices("_gt_raw"), ("_i1", "_i2"), strict=True)),
     )
@@ -840,7 +840,7 @@ def _panel_copies_polars(pairs: pl.DataFrame) -> pl.DataFrame:
             if target is not None:
                 return int(event == target)
             is_snv = len(event[0]) == len(event[1]) == 1
-            return int(not set(one) & set("<*.") and event[0] == panel_ref and is_snv == row["effect_is_snv"])
+            return int(not set(one) & set("<*.") and event[0] == panel_ref and is_snv == row["_panel_snv"])
 
         return counts(row["_i1"]) + (counts(row["_i2"]) if row["_ploidy"] == 2 else 0)
 
@@ -848,7 +848,7 @@ def _panel_copies_polars(pairs: pl.DataFrame) -> pl.DataFrame:
     plain = biallelic_snv_record_expr() & (pl.col("_panel_ref").str.len_chars() == 1) & (pl.col("ref") != pl.col("alt"))
     named = pl.when(pl.col("effect_allele") == pl.col("_panel_ref")).then("_named_other").otherwise("effect_allele")
     hit = (
-        pl.when(named.is_null() | (named == "")).then(pl.col("effect_is_snv") & ~pl.col("alt").is_in([".", "*"]))
+        pl.when(named.is_null() | (named == "")).then(pl.col("_panel_snv") & ~pl.col("alt").is_in([".", "*"]))
         .otherwise(named == pl.col("alt"))
     )
     simple = known.filter(plain).select(
@@ -1396,7 +1396,7 @@ def _apply_reference_resolution(
     if universe is None:
         return scoring_norm.with_columns(
             pl.lit(None, dtype=pl.Utf8).alias("ref_resolved_source"), pl.lit(False).alias("_outside_panel"),
-            pl.lit(None, dtype=pl.Utf8).alias("_panel_ref"),
+            pl.lit(None, dtype=pl.Utf8).alias("_panel_ref"), pl.col("effect_is_snv").alias("_panel_snv"),
         )
 
     place = ["_u_chrom", "_u_pos"]
@@ -1423,6 +1423,7 @@ def _apply_reference_resolution(
         ).with_columns(pl.col("_in_scope").fill_null(False))
 
     row_ref, outside, panel_ref = pl.lit(None, dtype=pl.Utf8), pl.lit(False), pl.lit(None, dtype=pl.Utf8)
+    panel_snv = pl.col("effect_is_snv")
     if universe.panel_rows_path is not None:
         rows = pl.scan_parquet(universe.panel_rows_path).join(
             scoring_positions, left_on=["chrom", "pos"], right_on=place, how="semi"
@@ -1440,7 +1441,8 @@ def _apply_reference_resolution(
                 pl.col("_has_other").alias("_r_has"),
             )
             .join(
-                rows.lazy().select(pl.col("ref").alias("_r_ref"), pl.col("matched").alias("_r_matched"), **keys),
+                rows.lazy().select(pl.col("ref").alias("_r_ref"), pl.col("matched").alias("_r_matched"),
+                                   pl.col("counted_snv").alias("_r_snv"), **keys),
                 on=list(keys), how="left", nulls_equal=True, maintain_order="left",
             )
             .join(
@@ -1453,6 +1455,7 @@ def _apply_reference_resolution(
             pl.col("chr_pos_norm").is_between(start, end) for start, end in regions
         )
         row_ref = pl.col("_r_ref")
+        panel_snv = pl.coalesce("_r_snv", "effect_is_snv")
         panel_ref = (
             pl.when(pl.col("_r_matched")).then("_r_ref")
             .when(pl.col("_r_matched").is_null() & (pl.col("_u_src") == "panel")).then("_u_ref")
@@ -1472,8 +1475,9 @@ def _apply_reference_resolution(
         pl.when(fill_mask).then(source_name).otherwise(pl.lit(None, dtype=pl.Utf8)).alias("ref_resolved_source"),
         outside.alias("_outside_panel"),
         panel_ref.alias("_panel_ref"),
+        panel_snv.alias("_panel_snv"),
     ).drop(
-        "_u_ref", "_u_src", "_in_scope", "_r_ref", "_r_matched", "_r_place", "_r_effect", "_r_other",
+        "_u_ref", "_u_src", "_in_scope", "_r_ref", "_r_matched", "_r_snv", "_r_place", "_r_effect", "_r_other",
         "_r_candidates", "_r_has", strict=False,
     )
 
@@ -1991,7 +1995,8 @@ def _record_events_sql() -> str:
     both T>TTTTA and TTTTA>T, and a person with the deletion is 0/0 in the insertion's record
     (#24). So a person's allele counts only when it is the same change from the same REF.
     A row whose file names no other allele, on its REF, loses a copy to every ALT of its own
-    kind (SNV or not) from that REF, as ``reference._count_rows_once`` subtracts them.
+    kind (SNV or not) from that REF, as ``reference._count_rows_once`` subtracts them;
+    ``_panel_snv`` is the kind of the record the curve counted, not of the row's letters.
 
     A record whose ``ref`` is not a REF (a consumer array writes the two observed letters)
     cannot be compared; its row keeps the dose the score uses.
@@ -2004,7 +2009,7 @@ def _record_events_sql() -> str:
             WHEN w._panel_event IS NOT NULL THEN CAST(coalesce({event} = w._panel_event, FALSE) AS INTEGER)
             ELSE CAST(coalesce(
                 NOT regexp_matches({alt}, '[<*.]') AND starts_with({event}, w._panel_ref || '>')
-                AND (length({event}) = 3) = w.effect_is_snv, FALSE) AS INTEGER)
+                AND (length({event}) = 3) = w._panel_snv, FALSE) AS INTEGER)
         END"""
     return f"""
         CASE WHEN w._gt_raw IS NOT NULL AND w._panel_ref IS NOT NULL
@@ -2374,23 +2379,25 @@ def _duckdb_scoring_relation(
 
     ``_panel_ref`` is the REF of the panel record the curve counted the row on (null without
     the per-row table or where neither says), and ``_panel_event`` that record's change, null
-    where the row names only its REF. See :func:`_record_events_sql`.
+    where the row names only its REF; ``_panel_snv`` then says whether that record is an SNV.
+    See :func:`_record_events_sql`.
     """
     callable_column = "" if callable_sql is None else f", ({callable_sql}) AS _in_callable"
     if universe_sql is None:
         conn.execute(
             f"CREATE OR REPLACE TEMP VIEW {_DUCKDB_SCORING_RELATION} AS "
             f"SELECT sc.*, CAST(NULL AS VARCHAR) AS ref_resolved_source, FALSE AS _outside_panel,"
-            f" CAST(NULL AS VARCHAR) AS _panel_ref, CAST(NULL AS VARCHAR) AS _panel_event{callable_column} FROM scoring sc"
+            f" CAST(NULL AS VARCHAR) AS _panel_ref, CAST(NULL AS VARCHAR) AS _panel_event,"
+            f" sc.effect_is_snv AS _panel_snv{callable_column} FROM scoring sc"
         )
         return
-    row_ref, row_join, outside = "CAST(NULL AS VARCHAR)", "", "FALSE"
+    row_ref, row_join, outside, panel_snv = "CAST(NULL AS VARCHAR)", "", "FALSE", "sc.effect_is_snv"
     panel_ref, panel_alt = "CAST(NULL AS VARCHAR)", "CAST(NULL AS VARCHAR)"
     conn.execute(_DUCKDB_EVENT_MACRO)
     if universe_sql.rows is not None:
         has_other = "other_allele" in conn.execute("SELECT * FROM scoring LIMIT 0").pl().columns
         other = "upper(sc.other_allele)" if has_other else "CAST(NULL AS VARCHAR)"
-        row_ref = "r.ref"
+        row_ref, panel_snv = "r.ref", "COALESCE(r.counted_snv, sc.effect_is_snv)"
         row_join = f"""
         LEFT JOIN {universe_sql.rows} r
           ON r.chrom = sc.chr_name_norm AND r.pos = sc.chr_pos_norm AND r.has_other = sc._has_other
@@ -2419,7 +2426,8 @@ def _duckdb_scoring_relation(
                 AS ref_resolved_source,
             {outside} AS _outside_panel,
             {panel_ref} AS _panel_ref,
-            prs_event({panel_ref}, {panel_alt}) AS _panel_event{callable_column}
+            prs_event({panel_ref}, {panel_alt}) AS _panel_event,
+            {panel_snv} AS _panel_snv{callable_column}
         FROM (SELECT sc.*, ({universe_sql.in_scope if fill else 'FALSE'}) AS _in_scope FROM scoring sc) sc
         LEFT JOIN ({universe_sql.places}) u
           ON u._u_chrom = sc.chr_name_norm AND u._u_pos = sc.chr_pos_norm{row_join}

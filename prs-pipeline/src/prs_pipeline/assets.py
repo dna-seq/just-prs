@@ -1194,7 +1194,7 @@ def panel_rows(
         "n_failed": stats.n_failed, "n_skipped": stats.n_skipped, "n_cached": 0,
         "coverage_ratio": round(stats.n_ok / stats.n_files, 4) if stats.n_files else 0.0,
         "n_row_keys": stats.n_keys, "n_with_ref": stats.n_with_ref, "n_unmatched": stats.n_unmatched,
-        "panel_rows_path": str(out_path),
+        "n_other_kind": stats.n_other_kind, "panel_rows_path": str(out_path),
     })
     return Output(out_path)
 

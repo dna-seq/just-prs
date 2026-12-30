@@ -686,6 +686,9 @@ def check_panel_rows_valid(
             issues.append(f"{n_bad} rows whose REF and match disagree")
         if not df["matched"].any() or df["matched"].all():
             issues.append("rows of only one kind")
+        named_only_ref = pl.col("matched") & ~pl.col("has_other") & (pl.col("effect_allele") == pl.col("ref"))
+        if n_kind := df.filter(pl.col("counted_snv").is_not_null() != named_only_ref).height:
+            issues.append(f"{n_kind} rows whose record kind is given or missing against the rule")
     return AssetCheckResult(
         passed=not issues, severity=AssetCheckSeverity.ERROR,
         metadata={"genome_build": build, "n_rows": df.height, "issues": str(issues) if issues else "none"},

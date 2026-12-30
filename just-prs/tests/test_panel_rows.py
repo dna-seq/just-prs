@@ -119,7 +119,14 @@ def test_the_table_holds_exceptions_only(built: tuple[pl.DataFrame, pl.DataFrame
     assert not table.select(PANEL_ROW_KEY).is_duplicated().any()
     assert (table["ref"].is_not_null() == table["matched"]).all()
     several = {p for p, records in SITES.items() if len({r for r, _ in records}) > 1}
-    assert set(table.filter("matched", pl.col("chrom") == "1")["pos"]) == several
+    looks_snv = (pl.col("effect_allele").str.len_chars() == 1) & pl.col("other_candidates").fill_null("").str.contains(r"^[^/]?(/[^/]?)*$")
+    told = table.filter("matched", pl.col("chrom") == "1")
+    assert several <= set(told["pos"])
+    # Elsewhere the place gives the REF, and a row is listed for the kind of record it was counted on.
+    elsewhere = told.filter(~pl.col("pos").is_in(several))
+    assert elsewhere.height and (elsewhere["counted_snv"] != elsewhere.select(looks_snv).to_series()).all()
+    names_its_ref_only = pl.col("matched") & ~pl.col("has_other") & (pl.col("effect_allele") == pl.col("ref"))
+    assert table.filter(pl.col("counted_snv").is_not_null()).equals(table.filter(names_its_ref_only))
     assert ABSENT not in set(table["pos"])
 
 
@@ -281,13 +288,16 @@ def test_the_curve_is_compared_with_the_rows_it_counted(
     scored = [(w, d) for w, d in pl.read_parquet(out).select("effect_weight", "dosage").iter_rows() if d is not None]
     left_out = [w for w, _ in scored if w not in counted]
     # On the curve the person's A>G is that change or none. Not compared: a record from another
-    # REF, and a PAR place, whose REF the universe does not have from the panel. A row that names
-    # no other allele loses a copy of its REF to any ALT of the kind (SNV or not) it is taken for.
+    # REF, and a PAR place, whose REF the universe does not have from the panel, unless the table
+    # lists the row for its record's kind. A row that names no other allele loses a copy of its
+    # REF to any ALT of the kind (SNV or not) it was counted on.
     names_other = pgs_id != "PGS900002"
+    is_snv = (pl.col("REF").str.len_chars() == 1) & (pl.col("ALT").str.len_chars() == 1)
+    listed = pl.lit(not names_other) & ~pl.col("effect_is_alt") & (is_snv != pl.col("effect_is_snv"))
     on_curve = {
-        w: (float(alt == "G") if is_alt else 2.0 - ((alt == "G") if names_other else is_snv))
-        for w, ref, alt, is_alt, is_snv in own.filter(pl.col("chrom") == "1")
-        .select("effect_weight", "REF", "ALT", "effect_is_alt", "effect_is_snv").iter_rows()
+        w: (float(alt == "G") if is_alt else 2.0 - ((alt == "G") if names_other else len(ref) == len(alt) == 1))
+        for w, ref, alt, is_alt in own.filter((pl.col("chrom") == "1") | listed)
+        .select("effect_weight", "REF", "ALT", "effect_is_alt").iter_rows()
         if ref == "A"
     }
     assert left_out and (len(left_out) < len(scored)) == bool(counted)
@@ -404,15 +414,6 @@ def test_a_member_of_the_panel_gets_the_score_the_curve_gave_them(tmp_path: Path
         pl.col("other").alias("other_allele" if pgs_id == "PGS900001" else "hm_inferOtherAllele"),
         (pl.col("n") + 1).cast(pl.Float64).sqrt().alias("effect_weight"),
     )
-    if pgs_id == "PGS900002":
-        # Known gap: on its REF, with no other allele named, the counted record is the place's SNV
-        # if it has one. The table does not say which, so the row's inferred allele is believed.
-        snv_from = [(pos, ref) for pos, _, ref, alt in records if len(ref) == len(alt) == 1]
-        any_from = [(pos, ref) for pos, _, ref, _ in records]
-        place = pl.struct("hm_pos", "effect_allele").map_elements(lambda r: (r["hm_pos"], r["effect_allele"]) in snv_from, return_dtype=pl.Boolean)
-        on_ref = pl.struct("hm_pos", "effect_allele").map_elements(lambda r: (r["hm_pos"], r["effect_allele"]) in any_from, return_dtype=pl.Boolean)
-        inferred_snv = (pl.col("effect_allele").str.len_chars() == 1) & (pl.col("hm_inferOtherAllele").str.len_chars() == 1)
-        scoring = scoring.filter(~on_ref | (place == inferred_snv))
     (tmp_path / "scores").mkdir()
     scoring_path = tmp_path / "scores" / f"{pgs_id}_hmPOS_GRCh38.parquet"
     scoring.write_parquet(scoring_path)

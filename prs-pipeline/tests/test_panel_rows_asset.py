@@ -49,6 +49,7 @@ def test_asset_builds_the_table_and_the_check_passes(tmp_path: Path) -> None:
         good.with_columns(pl.lit(True).alias("matched")),
         good.filter("matched"),
         good.drop("has_other"),
+        good.with_columns(pl.lit(True).alias("counted_snv")),
     ):
         bad.write_parquet(out)
         assert not check_panel_rows_valid(cache_dir_resource=resource).passed

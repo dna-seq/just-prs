@@ -7,8 +7,13 @@ record ``reference._count_rows_once`` picks. This table carries that record's RE
 whether the panel matched the row at all, for exactly those rows:
 
 - the place has several REFs and a record matches the row: ``ref``, ``matched`` True;
-- the panel has the place and no record matches the row: ``ref`` null, ``matched`` False.
+- the panel has the place and no record matches the row: ``ref`` null, ``matched`` False;
+- the row names only the REF it counts (``has_other`` false) and the panel record is of the
+  other kind (SNV or not) than the row's letters say: ``counted_snv`` tells which. The curve
+  took an insertion record for a base whose place has no SNV record, and a reader who took
+  the row for an SNV gave a person with the insertion a copy too many.
 
+``counted_snv`` is given on every listed row that names only its REF, and null elsewhere.
 Every other row is told by its place: matched, with the universe's REF, where the panel is
 the source, and unmatched where the panel lacks the place. The key is the row after strand
 flips (``strand.apply_strand_flips``), without a PGS ID: the panel reads the same alleles at
@@ -31,7 +36,7 @@ from pydantic import BaseModel, Field
 from just_prs.strand import PANEL_CHROM_SQL, flip_case_sql, register_macros, site_bits_sql
 
 PANEL_ROW_KEY = ("chrom", "pos", "effect_allele", "other_allele", "other_candidates", "has_other")
-PANEL_ROW_COLUMNS = (*PANEL_ROW_KEY, "ref", "matched")
+PANEL_ROW_COLUMNS = (*PANEL_ROW_KEY, "ref", "matched", "counted_snv")
 _MAX_ALLELE_LEN = 1000  # reference._ResolvedRefPanel.match_scoring drops longer alleles
 
 
@@ -52,6 +57,7 @@ class PanelRowBuildStats(BaseModel):
     n_keys: int = 0
     n_with_ref: int = 0
     n_unmatched: int = 0
+    n_other_kind: int = 0
     failed_ids: list[str] = Field(default_factory=list)
 
 
@@ -125,15 +131,21 @@ def _decide_sql() -> str:
                 NOT coalesce(list_contains(string_split(other_candidates, '/'), CASE WHEN effect_is_alt THEN ref ELSE alt END), false),
                 ref, alt
         ) = 1
+    ),
+    kinds AS (
+        SELECT *, CASE WHEN NOT has_other AND NOT effect_is_alt THEN length(ref) = 1 AND length(alt) = 1 END AS counted_snv,
+            length(effect_allele) = 1 AND coalesce(regexp_full_match(other_candidates, '[^/]?(/[^/]?)*'), true) AS looks_snv
+        FROM own
     )
     SELECT r.pos, r.effect_allele, r.other_allele, r.other_candidates, r.has_other,
-        any_value(o.ref) AS ref, bool_or(o.ref IS NOT NULL) AS matched
+        any_value(o.ref) AS ref, bool_or(o.ref IS NOT NULL) AS matched,
+        any_value(o.counted_snv) AS counted_snv
     FROM rows r
     JOIN several s ON s.pos = r.pos
-    LEFT JOIN own o ON o.pos = r.pos AND o.has_other = r.has_other AND o.effect_allele = r.effect_allele
+    LEFT JOIN kinds o ON o.pos = r.pos AND o.has_other = r.has_other AND o.effect_allele = r.effect_allele
         AND o.other_allele IS NOT DISTINCT FROM r.other_allele
         AND o.other_candidates IS NOT DISTINCT FROM r.other_candidates
-    WHERE s.many OR o.ref IS NULL
+    WHERE s.many OR o.ref IS NULL OR o.counted_snv <> o.looks_snv
     GROUP BY ALL
     """
 
@@ -220,18 +232,22 @@ def build_panel_row_table(
             )
             parts.append(part)
             n_keys = con.execute("SELECT count(*) FROM row_keys").fetchone()[0]
-            n_ref, n_out = con.execute(
-                f"SELECT count(*) FILTER (matched), count(*) FILTER (NOT matched) FROM read_parquet('{part}')"
+            n_ref, n_out, n_kind = con.execute(
+                "SELECT count(*) FILTER (matched), count(*) FILTER (NOT matched), "
+                "count(*) FILTER (NOT counted_snv AND length(effect_allele) = 1) "
+                f"FROM read_parquet('{part}')"
             ).fetchone()
             stats.n_keys += n_keys
             stats.n_with_ref += n_ref
             stats.n_unmatched += n_out
+            stats.n_other_kind += n_kind
             emit(
                 f"Panel rows {genome_build}: chr{chrom} {index}/{len(chroms)} ({index / len(chroms):.0%}), {n_keys} row keys, "
-                f"{n_ref} with their own REF, {n_out} the panel does not match, {time.monotonic() - started:.0f}s"
+                f"{n_ref} with their own REF, {n_out} the panel does not match, "
+                f"{n_kind} bases counted on an insertion, {time.monotonic() - started:.0f}s"
             )
         tmp_out = out_path.with_name(f".{out_path.name}.tmp")
-        schema = {c: pl.Utf8 for c in PANEL_ROW_COLUMNS} | {"pos": pl.Int64, "has_other": pl.Boolean, "matched": pl.Boolean}
+        schema = {c: pl.Utf8 for c in PANEL_ROW_COLUMNS} | {"pos": pl.Int64, "has_other": pl.Boolean, "matched": pl.Boolean, "counted_snv": pl.Boolean}
         if parts:
             pl.scan_parquet(parts).select(PANEL_ROW_COLUMNS).cast(schema).sink_parquet(tmp_out, compression="zstd", compression_level=9)
         else:

@@ -3499,7 +3499,12 @@ def _compute_trait_results(
         n = scores_df.filter(pl.col("trait_reported") == t).height
         console.print(f"  - {t} ({n} scores)")
 
-    from just_prs.absolute_risk import NO_POPULATION_PREVALENCE, sex_from_karyotype, sex_specific_text
+    from just_prs.absolute_risk import (
+        NO_POPULATION_PREVALENCE,
+        SEVERAL_TRAITS,
+        sex_from_karyotype,
+        sex_specific_text,
+    )
     from just_prs.karyotype import infer_karyotype_from_file
     from just_prs.models import AbsoluteRiskStatus
     from just_prs.prs import compute_prs_duckdb
@@ -3548,6 +3553,8 @@ def _compute_trait_results(
             rd["prevalence_basis"] = bundle.prevalence_basis
         elif bundle.status == AbsoluteRiskStatus.WITHHELD_SEX_SPECIFIC:
             rd["absolute_risk_text"] = sex_specific_text(bundle.prevalence_sex)
+        elif bundle.status == AbsoluteRiskStatus.WITHHELD_SEVERAL_TRAITS:
+            rd["absolute_risk_text"] = SEVERAL_TRAITS
         rd["absolute_risk_status"] = str(bundle.status)
         if bundle.odds_ratio_vs_average is not None:
             rd["odds_ratio_vs_average"] = bundle.odds_ratio_vs_average

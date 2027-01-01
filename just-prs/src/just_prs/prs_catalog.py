@@ -64,6 +64,7 @@ from just_prs.ontology import (
     enrich_with_trait_aliases,
     icd10_to_efo_map,
     requested_icd_aliases,
+    names_several_traits,
     normalize_trait_id,
     trait_iri,
 )
@@ -2761,6 +2762,11 @@ class PRSCatalog:
         raw = traits.get(pgs_id.upper())
         return [] if raw is None else [item.strip() for item in str(raw).split(",")]
 
+    @staticmethod
+    def _several_traits(efo_ids: list[str]) -> bool:
+        """True when the score's ``trait_efo_id`` names several traits; the lookups match the first only."""
+        return names_several_traits(",".join(efo_ids))
+
     def _risk_effects(self) -> dict[str, dict[str, Any]]:
         return self._best_performance_frame().rows_by_key("pgs_id", named=True, unique=True)
 
@@ -2933,10 +2939,15 @@ class PRSCatalog:
             base_caveats.append(WITHHELD_CAVEAT)
         base_caveats.append("This is an estimate, not a clinical diagnosis")
 
-        if other_sex_row is not None:
+        # One trait's prevalence is not that of a score mapped to several ("age at diagnosis|diabetes").
+        several_traits = self._several_traits(efo_ids) and is_population_prevalence(prevalence_type)
+        if other_sex_row is not None or several_traits:
             odds = odds_ratio_vs_average(z_score, or_per_sd=or_estimate, auroc=auroc_estimate)
             bundle = AbsoluteRiskBundle(
-                status=AbsoluteRiskStatus.WITHHELD_SEX_SPECIFIC,
+                status=(
+                    AbsoluteRiskStatus.WITHHELD_SEVERAL_TRAITS if several_traits
+                    else AbsoluteRiskStatus.WITHHELD_SEX_SPECIFIC
+                ),
                 odds_ratio_vs_average=round(odds[0], 6) if odds is not None else None,
                 odds_ratio_method=odds[1] if odds is not None else None,
                 prevalence_type=prevalence_type,
@@ -3002,7 +3013,7 @@ class PRSCatalog:
         # The single-estimate API historically uses exact IDs and the first match.
         table = self._risk_table("prevalence", allow_network=allow_network)
         prev_rows = self._prevalence_rows(table, efo_ids, sex)
-        if not prev_rows:
+        if not prev_rows or self._several_traits(efo_ids):
             return None
         prev_row = prefer_prevalence_row(prev_rows, None) or prev_rows[0]
         prevalence = prev_row.get("prevalence")

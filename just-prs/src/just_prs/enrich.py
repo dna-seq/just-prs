@@ -13,6 +13,8 @@ import polars as pl
 
 from just_prs.absolute_risk import (
     NO_POPULATION_PREVALENCE,
+    SEVERAL_TRAITS,
+    SEVERAL_TRAITS_CAVEAT,
     WITHHELD_CAVEAT,
     _norm_ppf,
     absolute_risk_text,
@@ -652,7 +654,11 @@ def _enrich_absolute_risk(
         pgs_id, z_score, sex=sex, selected_ancestry=selected_ancestry, allow_network=allow_network,
     )
     sex_specific = bundle.status == AbsoluteRiskStatus.WITHHELD_SEX_SPECIFIC
-    withheld_text = sex_specific_text(bundle.prevalence_sex) if sex_specific else NO_POPULATION_PREVALENCE
+    several_traits = bundle.status == AbsoluteRiskStatus.WITHHELD_SEVERAL_TRAITS
+    withheld_text = (
+        sex_specific_text(bundle.prevalence_sex) if sex_specific
+        else SEVERAL_TRAITS if several_traits else NO_POPULATION_PREVALENCE
+    )
 
     # --- Heritability ---
     from just_prs.trait_summary import sort_by_selected_ancestry
@@ -683,7 +689,8 @@ def _enrich_absolute_risk(
             })
             h_parts_withheld.append(f"{(ancestry + ' ') if ancestry else ''}h²={h2_val:.3f} ({source_label})")
         h_parts_withheld.append("No h²-liability risk: the population prevalence is for one sex only and does not apply here."
-            if sex_specific else "No h²-liability risk: the trait has no population prevalence.")
+            if sex_specific else "No h²-liability risk: the score covers several traits, the prevalence one of them."
+            if several_traits else "No h²-liability risk: the trait has no population prevalence.")
         out["heritability_detail"] = " | ".join(h_parts_withheld)
     elif h2_estimates:
         h_parts: list[str] = []
@@ -795,14 +802,15 @@ def _enrich_absolute_risk(
 
     elif bundle.status in (
         AbsoluteRiskStatus.WITHHELD_NO_POPULATION_PREVALENCE, AbsoluteRiskStatus.WITHHELD_SEX_SPECIFIC,
+        AbsoluteRiskStatus.WITHHELD_SEVERAL_TRAITS,
     ):
-        # The only prevalence is a study's share of cases (#19) or another sex's (#22). No absolute
+        # The only prevalence is a study's share of cases (#19), another sex's (#22) or one of several traits'. No absolute
         # figure, no risk ratio against it; the odds ratio against the average person stays.
         out["absolute_risk_text"] = withheld_text
         why = (
             "Absolute risk withheld: the population prevalence is for one sex, and this sample is of "
             "the other or its sex could not be determined"
-            if sex_specific else WITHHELD_CAVEAT
+            if sex_specific else SEVERAL_TRAITS_CAVEAT if several_traits else WITHHELD_CAVEAT
         )
         detail_parts = [why + f" (source: {bundle.prevalence_source or 'unknown'})"]
         if bundle.odds_ratio_vs_average is not None:

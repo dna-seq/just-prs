@@ -1252,9 +1252,18 @@ SEX_SPECIFIC_PREVALENCE_HINT = (
 )
 
 
+SEVERAL_TRAITS_HINT = (
+    "The PGS Catalog maps this score to several traits at once, and the population figure is for one of them, "
+    "so no absolute figure is given"
+)
+
+
 def _withheld_risk_hint(row: dict[str, Any]) -> str:
     """Why a row has no absolute figure."""
-    sex_specific = row.get("absolute_risk_status") == AbsoluteRiskStatus.WITHHELD_SEX_SPECIFIC.value
+    status = row.get("absolute_risk_status")
+    if status == AbsoluteRiskStatus.WITHHELD_SEVERAL_TRAITS.value:
+        return SEVERAL_TRAITS_HINT
+    sex_specific = status == AbsoluteRiskStatus.WITHHELD_SEX_SPECIFIC.value
     return SEX_SPECIFIC_PREVALENCE_HINT if sex_specific else NO_POPULATION_PREVALENCE_HINT
 
 

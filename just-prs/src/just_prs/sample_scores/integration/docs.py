@@ -306,8 +306,10 @@ Examples: {missing}.
   selected-population z-score plus pinned prevalence and OR/AUROC, only where
   that prevalence is a population one (lifetime or point). A study's share of
   cases (`prevalence_type` cohort) gives none: `unavailable_reason`
-  `no_population_prevalence`. A figure for one sex only is given to nobody
-  (`prevalence_for_one_sex`), since a sample's sex is not in these tables. Missing science is `N/A` / null, not zero. A risk
+  `no_population_prevalence`. A score mapped to several
+  traits gets no one trait's figure either, for the same stated reason. A figure
+  for one sex only is given to nobody (`prevalence_for_one_sex`), since a
+  sample's sex is not in these tables. Missing science is `N/A` / null, not zero. A risk
   ratio of 1 is the population average.
 - h² is population-level SNP heritability: the fraction of trait variation
   statistically associated with genetic differences in a studied population. It

@@ -141,6 +141,7 @@ A curated CSV shipped inside the package (`just_prs/trait_prevalence_seed.csv`) 
 
 - **Lifetime or point.** `lifetime` is a risk over a life (some from a stated age); `point` is the share of people who have the disease or have had it so far. The two do not compare, so every shown figure says which it is, with the sex and ages (`prevalence_basis`, e.g. "lifetime risk, women"), and a trait summary aggregates rows of one kind only.
 - **One sex.** Breast and ovarian cancer have a figure for women, prostate and testicular cancer one for men. Such a figure is given to that sex only. For the other sex, or where the sex is not known, the bundle's `status` is `withheld_sex_specific`: no absolute figure, and the odds ratio against the average person stays. Result rows take the sex from the sample's karyotype (XX or XY; any other gives none). The pipeline's `abs_risk_at_mean` leaves these traits empty, since its rows describe both sexes, and the sample-score integration gives `unavailable_reason` `prevalence_for_one_sex`.
+- **Several traits.** The PGS Catalog maps some scores to several traits at once, for example "diabetes mellitus" and "endocrine system disorder". How common one of them is does not say how common the combination is, so such a score gets no absolute figure, only the odds ratio (status `withheld_several_traits`).
 - **Mostly one country.** Nearly all figures are for the United States (atrial fibrillation: Denmark), whatever the ancestry of the sample.
 
 | Column | Description |

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import re
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -17,7 +18,8 @@ from just_prs.ontology import (
 )
 from just_prs.sample_scores.evidence.models import ScoreTraitLink, TraitRecord
 
-_TRAIT_ID_SPLIT = ","
+#: The cleaned score list joins a score's traits with ``|``; a comma is read too, and may stand inside a label.
+_TRAIT_ID_SPLIT = re.compile(r"[|,]")
 
 
 def explode_catalog_trait_ids(raw: object) -> list[str]:
@@ -27,7 +29,7 @@ def explode_catalog_trait_ids(raw: object) -> list[str]:
     if isinstance(raw, list):
         parts = [str(item) for item in raw]
     else:
-        parts = str(raw).split(_TRAIT_ID_SPLIT)
+        parts = _TRAIT_ID_SPLIT.split(str(raw))
     ids: list[str] = []
     for part in parts:
         normalized = normalize_trait_id(part.strip())
@@ -126,7 +128,9 @@ def build_trait_tables(
             reported = row.get("trait_reported")
             reported_text = str(reported).strip() if reported else None
             efo_ids = explode_catalog_trait_ids(row.get("trait_efo_id"))
-            efo_labels = [part.strip() for part in str(row.get("trait_efo") or "").split(",") if part.strip()]
+            efo_labels = [part.strip() for part in str(row.get("trait_efo") or "").split("|") if part.strip()]
+            if len(efo_labels) != len(efo_ids):  # which label belongs to which ID is not known
+                efo_labels = []
             if not efo_ids and reported_text:
                 efo_ids = [reported_trait_id(reported_text)]
             for index, trait_id in enumerate(efo_ids):

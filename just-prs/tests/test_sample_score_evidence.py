@@ -53,6 +53,23 @@ def test_explode_multi_trait_ids() -> None:
         "EFO_0001360",
         "MONDO_0005148",
     ]
+    # The cleaned score list joins them with "|" (PGS000140).
+    assert explode_catalog_trait_ids("EFO_0009820|MONDO_0002050") == ["EFO_0009820", "MONDO_0002050"]
+
+
+def test_each_trait_of_a_score_gets_its_own_label() -> None:
+    nerves = "seeing a general practitioner for nerves, anxiety, tension or depression, self-reported"
+    scores = pl.DataFrame({
+        "pgs_id": ["PGS000140", "PGS000002"], "trait_reported": ["Depression (GP)", "Nerves"],
+        "trait_efo_id": ["EFO_0009820|MONDO_0002050", "EFO_0009820"], "trait_efo": [f"{nerves}|depressive disorder", nerves],
+    })
+    traits, links = build_trait_tables(scores, allow_network=False)
+    assert {trait.trait_id: trait.label for trait in traits} == {
+        "EFO_0009820": nerves, "MONDO_0002050": "depressive disorder",
+    }
+    assert {(link.pgs_id, link.trait_id) for link in links} == {
+        ("PGS000140", "EFO_0009820"), ("PGS000140", "MONDO_0002050"), ("PGS000002", "EFO_0009820"),
+    }
 
 
 def test_build_trait_tables_keeps_multi_trait_and_unresolved() -> None:

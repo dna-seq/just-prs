@@ -436,6 +436,28 @@ def test_risk_and_h2_null_is_not_zero(tmp_path: Path) -> None:
             assert risk["risk_ratio"] is None
 
 
+def test_a_score_of_several_traits_gets_no_one_traits_figure(tmp_path: Path) -> None:
+    dest = write_analysis_sources(tmp_path)
+
+    def reasons(pgs_id: str) -> set[tuple[str | None, bool]]:
+        rows = build_model_analysis(tmp_path).filter((pl.col("pgs_id") == pgs_id) & pl.col("analysis_eligible"))
+        return {
+            (risk["unavailable_reason"], risk["absolute_risk"] is None)
+            for row in rows.iter_rows(named=True) for trait in row["traits"] if trait["trait_id"] == "EFO_0001360"
+            for risk in trait["population_risks"]
+        }
+
+    assert reasons("PGS000001") == {(None, False)}
+    path = dest / "score_trait_links.parquet"
+    # An ontology alias is another name of the same trait, not a second one.
+    links = pl.read_parquet(path)
+    alias = pl.when(pl.col("trait_id") == "MONDO_0005148").then(pl.lit("ontology_alias")).otherwise(pl.lit("pgs_catalog"))
+    links.with_columns(relationship_source=alias).write_parquet(path)
+    assert reasons("PGS000001") == {(None, False)}
+    links.with_columns(relationship_source=pl.lit("pgs_catalog")).write_parquet(path)
+    assert reasons("PGS000001") == {("no_population_prevalence", True)}
+
+
 def test_summaries_exclude_ineligible_and_match_canonical_aggregation(tmp_path: Path) -> None:
     write_analysis_sources(tmp_path)
     analysis = build_model_analysis(tmp_path)

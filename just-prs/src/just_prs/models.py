@@ -50,6 +50,8 @@ class AbsoluteRiskStatus(StrEnum):
     it follows how the study recruited, so no absolute figure is given (#19)."""
     WITHHELD_SEX_SPECIFIC = "withheld_sex_specific"
     """The population prevalence is for one sex, and the person is of the other or their sex is not known (#22)."""
+    WITHHELD_SEVERAL_TRAITS = "withheld_several_traits"
+    """The catalog maps the score to several traits at once, and a population prevalence is one trait's."""
     UNAVAILABLE = "unavailable"
     """No prevalence row, or no effect size and no h² to estimate from."""
 
@@ -245,6 +247,7 @@ class AbsoluteRiskBundle(BaseModel):
             "'withheld_no_population_prevalence' (the only prevalence is a study's share of cases, "
             "so no absolute figure is given; odds_ratio_vs_average may still be set), "
             "'withheld_sex_specific' (the prevalence is for one sex and does not apply to this person), "
+            "'withheld_several_traits' (the score is mapped to several traits, the prevalence is for one), "
             "or 'unavailable'"
         ),
     )

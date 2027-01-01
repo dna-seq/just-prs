@@ -552,6 +552,14 @@ def _nest_traits(
             pl.lit(None).alias("prevalence_source"),
             pl.lit(None).alias("prevalence_type"),
         )
+    # One trait's prevalence is not that of a score the catalog maps to several: no figure, as in PRSCatalog.
+    several = (
+        links.filter(pl.col("relationship_source") == "pgs_catalog")
+        .group_by("pgs_id").agg(pl.col("trait_id").n_unique().alias("n")).filter(pl.col("n") > 1)["pgs_id"]
+    )
+    exploded = exploded.with_columns(
+        pl.when(~pl.col("pgs_id").is_in(several.implode())).then(pl.col("prevalence_type")).alias("prevalence_type")
+    )
     if "join_id" in h2_lookup.columns and h2_lookup.height:
         exploded = exploded.join(h2_lookup, left_on="trait_id_norm", right_on="join_id", how="left")
     if exploded.height != before_onto:

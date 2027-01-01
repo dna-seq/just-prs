@@ -31,6 +31,16 @@ WITHHELD_CAVEAT = (
 )
 
 
+#: What a result shows for a score the catalog maps to several traits at once.
+SEVERAL_TRAITS = "N/A (the score covers several traits)"
+
+#: Caveat carried by such a score's bundle.
+SEVERAL_TRAITS_CAVEAT = (
+    "Absolute risk withheld: the PGS Catalog maps this score to several traits at once, "
+    "and the population prevalence is for one of them only"
+)
+
+
 def is_population_prevalence(prevalence_type: str | None) -> bool:
     """True when an absolute risk may be measured against a prevalence of this type.
 

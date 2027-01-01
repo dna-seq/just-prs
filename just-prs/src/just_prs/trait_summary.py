@@ -43,6 +43,7 @@ NO_RISK_DATA_USABLE = "N/A (no usable model with risk data)"
 _WITHHELD_STATUSES = frozenset({
     AbsoluteRiskStatus.WITHHELD_NO_POPULATION_PREVALENCE.value,
     AbsoluteRiskStatus.WITHHELD_SEX_SPECIFIC.value,
+    AbsoluteRiskStatus.WITHHELD_SEVERAL_TRAITS.value,
 })
 NO_MAPPED_H2 = "No mapped h²"
 COMBINED_POPULATION_LABEL = "Combined population"
@@ -358,7 +359,8 @@ def row_has_absolute_risk(row: dict[str, Any]) -> bool:
 
 
 def row_risk_withheld(row: dict[str, Any]) -> bool:
-    """True when the row's absolute risk was withheld: its prevalence is a study's case share (#19) or another sex's (#22)."""
+    """True when the row's absolute risk was withheld: its prevalence is a study's case share (#19),
+    another sex's (#22), or only one of the several traits the score covers."""
     if str(row.get("absolute_risk_status") or "") in _WITHHELD_STATUSES:
         return True
     text = str(row.get("absolute_risk") or row.get("absolute_risk_text") or "").strip()

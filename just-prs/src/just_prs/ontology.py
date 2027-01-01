@@ -84,6 +84,15 @@ def extract_ontology_ids(value: object) -> list[str]:
     return ids
 
 
+def names_several_traits(value: object) -> bool:
+    """True when a catalog ``trait_efo_id`` cell names more than one trait.
+
+    The cell joins them with ``|``. ``normalize_trait_id`` returns the first one only, so a
+    caller about to give such a score one trait's figure asks here first.
+    """
+    return len(extract_ontology_ids(value)) > 1
+
+
 def _ols_cache_file(cache_dir: Path, efo_id: str) -> Path:
     return cache_dir / f"{normalize_trait_id(efo_id) or efo_id}.json"
 

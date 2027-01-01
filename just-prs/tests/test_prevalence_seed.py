@@ -7,6 +7,8 @@ import pytest
 
 from just_prs.absolute_risk import (
     POPULATION_PREVALENCE_TYPES,
+    SEVERAL_TRAITS,
+    SEVERAL_TRAITS_CAVEAT,
     absolute_risk_text,
     prevalence_basis_text,
     sex_from_karyotype,
@@ -156,6 +158,29 @@ def test_a_figure_for_everyone_needs_no_sex(catalog: PRSCatalog) -> None:
     risks = [catalog.absolute_risk_bundle("PGS000004", 1.0, sex=sex, allow_network=False) for sex in (None, "male", "female")]
     assert {bundle.status for bundle in risks} == {AbsoluteRiskStatus.ESTIMATED}
     assert len({bundle.best_estimate.absolute_risk for bundle in risks if bundle.best_estimate}) == 1
+
+
+@pytest.mark.parametrize("pgs_id", ["PGS000001", "PGS000003", "PGS000004"])
+def test_a_score_of_several_traits_gets_no_one_traits_figure(catalog: PRSCatalog, pgs_id: str) -> None:
+    """PGS002324's "diabetes mellitus|endocrine system disorder": the lookups match the first ID only."""
+    alone = catalog.absolute_risk_bundle(pgs_id, 1.0, sex="female", allow_network=False)
+    assert alone.status == AbsoluteRiskStatus.ESTIMATED
+
+    path = catalog.metadata_dir / "scores.parquet"
+    pl.read_parquet(path).with_columns(trait_efo_id=pl.col("trait_efo_id") + "|MONDO_0005151").write_parquet(path)
+    several = PRSCatalog(catalog.cache_dir)
+    for sex in ("female", "male", None):
+        bundle = several.absolute_risk_bundle(pgs_id, 1.0, sex=sex, allow_network=False)
+        assert bundle.status == AbsoluteRiskStatus.WITHHELD_SEVERAL_TRAITS
+        assert bundle.estimates == [] and bundle.prevalence_basis == ""
+        assert bundle.odds_ratio_vs_average == pytest.approx(OR_PER_SD)
+        assert several.absolute_risk(pgs_id, 1.0, sex=sex, allow_network=False) is None
+    row = {"pgs_id": pgs_id, "percentile": 84.1344746, "karyotype": "XX", "match_rate": 0.99}
+    out = refresh_row_absolute_risk(row, several, allow_network=False)
+    assert out["absolute_risk_text"] == SEVERAL_TRAITS and SEVERAL_TRAITS_CAVEAT in out["absolute_risk_detail"]
+    assert out["absolute_risk_percent"] is None and out["risk_ratio_value"] is None
+    stats = summarize_trait_rows([out], model_scope="usable", selected_ancestry="EUR")
+    assert stats.absolute_risk == SEVERAL_TRAITS and stats.n_risk_models == 0
 
 
 def test_sex_from_karyotype() -> None:

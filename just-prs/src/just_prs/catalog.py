@@ -14,6 +14,8 @@ DEFAULT_TIMEOUT = 30.0
 _RETRY_STATUSES = {429, 500, 502, 503, 504}
 _MAX_RETRIES = 4
 _RETRY_BACKOFF_BASE = 2.0
+# A refused or cut connection is tried fewer times: offline, every request fails this way.
+_MAX_CONNECTION_ATTEMPTS = 3
 
 
 class PGSCatalogClient:
@@ -38,12 +40,31 @@ class PGSCatalogClient:
         self.close()
 
     def _get_json(self, endpoint: str, params: dict[str, str | int] | None = None) -> dict:
-        """Make a GET request and return JSON response, with exponential-backoff retry on transient errors."""
+        """Make a GET request and return JSON response, with exponential-backoff retry on transient errors.
+
+        A refused or cut connection is retried too. A timeout is not: it already waited.
+        """
         url = f"{self.base_url}/{endpoint.lstrip('/')}"
         merged_params = {**(params or {}), "format": "json"}
         last_exc: httpx.HTTPStatusError | None = None
         for attempt in range(_MAX_RETRIES):
-            response = self.client.get(url, params=merged_params)
+            try:
+                response = self.client.get(url, params=merged_params)
+            except httpx.TimeoutException:
+                raise
+            except httpx.TransportError as exc:
+                if attempt + 1 >= _MAX_CONNECTION_ATTEMPTS:
+                    raise
+                delay = _RETRY_BACKOFF_BASE ** attempt
+                log_message(
+                    message_type="pgs_catalog:retry",
+                    url=url,
+                    error=f"{type(exc).__name__}: {exc}",
+                    attempt=attempt + 1,
+                    retry_in_seconds=delay,
+                )
+                time.sleep(delay)
+                continue
             if response.status_code not in _RETRY_STATUSES:
                 response.raise_for_status()
                 return response.json()

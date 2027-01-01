@@ -552,7 +552,8 @@ def download_scoring_file(
 
     Uses a unique temp file per caller so parallel downloads of the same
     score don't corrupt each other.  The final rename is atomic.
-    Retries with exponential backoff on 429 / 5xx.
+    Retries with exponential backoff on 429 / 5xx, a refused connection, a timeout and a
+    transfer cut before its end.
 
     Args:
         pgs_id: PGS Catalog score ID (e.g. "PGS000001")
@@ -602,7 +603,7 @@ def download_scoring_file(
                     raise RuntimeError(f"Downloaded scoring file for {pgs_id} is empty (0 bytes)")
                 os.replace(tmp, output_path)
                 return output_path
-            except (httpx.HTTPStatusError, httpx.TimeoutException, httpx.ConnectError) as exc:
+            except (httpx.HTTPStatusError, httpx.TransportError) as exc:
                 last_exc = exc
                 try:
                     os.unlink(tmp)

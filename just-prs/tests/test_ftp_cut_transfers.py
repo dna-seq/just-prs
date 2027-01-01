@@ -1,4 +1,4 @@
-"""EBI at times refuses a connection or cuts a transfer: the sheet and list readers retry it.
+"""EBI at times refuses a connection or cuts a transfer: every reader of it retries.
 
 A real HTTP server on localhost announces the full length and closes the connection halfway,
 which is what EBI did on 2026-12-29 (1,575,707 of 2,723,037 bytes of a metadata sheet).
@@ -7,26 +7,30 @@ which is what EBI did on 2026-12-29 (1,575,707 of 2,723,037 bytes of a metadata 
 from __future__ import annotations
 
 import gzip
+import json
 import threading
 from collections import Counter
 from collections.abc import Iterator
+from functools import partial
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
+import httpx
 import polars as pl
 import pytest
 
-from just_prs import ftp
+from just_prs import catalog, ftp, scoring
 
 ROWS = 5000
 SHEET = "Polygenic Score (PGS) ID,Trait\n" + "".join(f'PGS{i:06d},"trait, {i}"\n' for i in range(ROWS))
 SCORING = "#pgs_id=PGS000001\nrsID\teffect_allele\teffect_weight\n" + "".join(
     f"rs{i}\tA\t{i / 7}\n" for i in range(ROWS)
 )
+SCORING_PATH = "/scores/PGS000001/ScoringFiles/Harmonized/PGS000001_hmPOS_GRCh38.txt.gz"
 BODIES = {
     "/metadata/pgs_all_metadata_scores.csv": SHEET.encode(),
     "/pgs_scores_list.txt": "".join(f"PGS{i:06d}\n" for i in range(ROWS)).encode(),
-    "/scores/PGS000001/ScoringFiles/Harmonized/PGS000001_hmPOS_GRCh38.txt.gz": gzip.compress(SCORING.encode()),
+    SCORING_PATH: gzip.compress(SCORING.encode()),
 }
 
 
@@ -44,7 +48,12 @@ def ebi(monkeypatch: pytest.MonkeyPatch) -> Iterator[_Ebi]:
 
     class Handler(BaseHTTPRequestHandler):
         def _head(self) -> bytes:
-            body = BODIES[self.path]
+            if self.path.startswith("/rest/score/PGS000001"):
+                # The catalogue's record of a score, naming where its file is.
+                files = {"GRCh38": {"positions": f"http://{self.headers['Host']}{SCORING_PATH}"}}
+                body = json.dumps({"id": "PGS000001", "ftp_harmonized_scoring_files": files}).encode()
+            else:
+                body = BODIES[self.path]
             self.send_response(200)
             self.send_header("Content-Length", str(len(body)))
             self.end_headers()
@@ -69,6 +78,7 @@ def ebi(monkeypatch: pytest.MonkeyPatch) -> Iterator[_Ebi]:
     monkeypatch.setattr(ftp, "PGS_FTP_BASE", base)
     monkeypatch.setattr(ftp, "PGS_METADATA_BASE", f"{base}/metadata")
     monkeypatch.setattr(ftp, "PGS_SCORES_LIST_URL", f"{base}/pgs_scores_list.txt")
+    monkeypatch.setattr(scoring, "PGSCatalogClient", partial(catalog.PGSCatalogClient, base_url=f"{base}/rest"))
     yield state
     server.shutdown()
     server.server_close()
@@ -93,3 +103,23 @@ def test_a_transfer_always_cut_raises_an_ordinary_exception_and_caches_nothing(e
     assert isinstance(raised.value, Exception)
     assert set(ebi.gets.values()) == {ftp._FETCH_ATTEMPTS}
     assert list(tmp_path.iterdir()) == []
+
+
+def test_a_score_whose_lookup_and_file_are_each_cut_once_is_fetched_whole(ebi: _Ebi, tmp_path: Path) -> None:
+    """The file a user's score is computed from: one cut used to fail the score after one request."""
+    ebi.cuts = 1
+    path = scoring.ensure_scoring_file("PGS000001", tmp_path / "scores")
+    assert pl.read_parquet(path)["rsID"].to_list() == [f"rs{i}" for i in range(ROWS)]
+    assert sorted(ebi.gets.values()) == [2, 2]
+    assert [p.name for p in path.parent.iterdir()] == [path.name]
+
+
+def test_a_score_always_cut_fails_and_leaves_nothing(
+    ebi: _Ebi, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(catalog.time, "sleep", lambda _seconds: None)
+    ebi.cuts = 99
+    with pytest.raises(httpx.TransportError):
+        scoring.ensure_scoring_file("PGS000001", tmp_path / "scores")
+    assert list(ebi.gets.values()) == [catalog._MAX_CONNECTION_ATTEMPTS]
+    assert list((tmp_path / "scores").iterdir()) == []

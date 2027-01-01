@@ -81,17 +81,22 @@ def _scoring_fingerprint(
 _KARYOTYPES: dict[tuple[str, str], str] = {}
 
 
-def _published_karyotype(genotype_sha256: str, genotypes: pl.LazyFrame | None, source: Path | None, build: str) -> str:
-    """The karyotype the sample was scored with. The table does not carry it, and the
-    per-sex curve and a prevalence for one sex (#22) both need it."""
-    from just_prs.karyotype import resolve_karyotype
+def _published_karyotype(genotype_sha256: str, genotypes: pl.LazyFrame | None, build: str) -> str | None:
+    """The karyotype of the sample a published row belongs to. The table does not carry it, and
+    the per-sex curve and a prevalence for one sex (#22) both need it.
 
+    Read from the genotypes the caller already has. None (not known) without them or without
+    their GT: a lookup neither parses a whole VCF for this nor fails over it.
+    """
+    from just_prs.karyotype import infer_karyotype
+
+    if genotypes is None:
+        return None
     key = (genotype_sha256, build)
     if key not in _KARYOTYPES:
-        call = resolve_karyotype(
-            None, genotypes_lf=genotypes, genotypes_parquet=source if genotypes is None else None, genome_build=build,
-        )
-        _KARYOTYPES[key] = call.karyotype.value
+        if "GT" not in genotypes.collect_schema().names():
+            return None
+        _KARYOTYPES[key] = infer_karyotype(genotypes, build).karyotype.value
     return _KARYOTYPES[key]
 
 
@@ -214,11 +219,7 @@ def lookup_precomputed_prs(
         if fingerprint is None or row.scoring_fingerprint != fingerprint:
             return None
         result = row.to_prs_result(repo_id=repo_id)
-        readable_source = source if source is not None and source.exists() else None
-        if genotypes is not None or readable_source is not None:
-            result.karyotype = _published_karyotype(
-                sample.genotype_sha256_v1, genotypes, readable_source, genome_build,
-            )
+        result.karyotype = _published_karyotype(sample.genotype_sha256_v1, genotypes, genome_build)
         return result
 
 

@@ -683,3 +683,28 @@ def test_fingerprint_of_a_formula_score_moves_and_no_other(tmp_path: Path, monke
     monkeypatch.setattr(fingerprints, "_models_formula", lambda _path: False)
     assert scoring_file_fingerprint(formula) != with_formula[0]
     assert scoring_file_fingerprint(flagged_false) == with_formula[1]
+
+
+def test_a_published_result_carries_the_sex_its_genotypes_show(tmp_path: Path) -> None:
+    """A prevalence for one sex needs it (#22); without genotypes that show it, it is not guessed."""
+    from just_prs.karyotype import Karyotype, infer_karyotype
+
+    def rows(chrom: str, n: int, het_every: int) -> dict[str, list]:
+        het = [het_every > 0 and i % het_every == 0 for i in range(n)]
+        return {
+            "chrom": [chrom] * n, "pos": [20_000_000 + 1000 * i for i in range(n)], "ref": ["A"] * n, "alt": ["G"] * n,
+            "GT": ["0/1" if h else "1/1" for h in het], "genotype": [["A", "G"] if h else ["G", "G"] for h in het],
+        }
+
+    man = pl.concat([pl.DataFrame(rows("1", 20_000, 2)), pl.DataFrame(rows("X", 5_000, 0)), pl.DataFrame(rows("Y", 300, 0))])
+    expected = infer_karyotype(man.lazy(), "GRCh38").karyotype
+    assert expected == Karyotype.XY
+    no_gt = man.drop("GT")
+    sample = _sample("e" * 64, genotype_sha256_v1(man))
+    assert genotype_sha256_v1(no_gt) == sample.genotype_sha256_v1
+    write_samples([sample], tmp_path)
+    write_runtime_results([_runtime_row(sample, _local_scoring_file(tmp_path))], tmp_path)
+
+    for frame, karyotype in ((no_gt, None), (man, expected.value)):
+        hit = lookup_precomputed_prs(pgs_id="PGS000001", genotypes_lf=frame.lazy(), cache_dir=tmp_path, pull=False)
+        assert hit is not None and hit.karyotype == karyotype

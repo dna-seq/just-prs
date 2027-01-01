@@ -41,6 +41,7 @@ from just_prs.scoring import (
     mirror_scoring_file,
     parquet_cache_is_readable,
     resolve_cache_dir,
+    scoring_mirror_dir,
     scoring_parquet_path,
 )
 
@@ -447,14 +448,18 @@ def _scoring_parquet_for_lookup(pgs_id: str, cache_dir: Path, genome_build: str)
     ``scores/``, which holds EBI's files only.
     """
     scores_dir = cache_dir / "scores"
-    parquet = scoring_parquet_path(pgs_id, scores_dir, genome_build)
-    if parquet_cache_is_readable(parquet):
-        return parquet
+    places = [scoring_parquet_path(pgs_id, d, genome_build) for d in (scores_dir, scoring_mirror_dir(scores_dir))]
+
+    def cached() -> Path | None:
+        return next((path for path in places if parquet_cache_is_readable(path)), None)
+
+    if (hit := cached()) is not None:
+        return hit
     lock_path = cache_dir / SCORING_FETCH_LOCK
     lock_path.parent.mkdir(parents=True, exist_ok=True)
     with FileLock(lock_path):
-        if parquet_cache_is_readable(parquet):  # another agent fetched it while we waited
-            return parquet
+        if (hit := cached()) is not None:  # another agent fetched it while we waited
+            return hit
         return mirror_scoring_file(pgs_id, scores_dir, genome_build) or ensure_scoring_file(pgs_id, scores_dir, genome_build)
 
 

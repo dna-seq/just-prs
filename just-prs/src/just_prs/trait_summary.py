@@ -20,7 +20,7 @@ from collections.abc import Iterable
 from dataclasses import dataclass, field
 from typing import Any, Literal
 
-from just_prs.absolute_risk import NO_POPULATION_PREVALENCE
+from just_prs.absolute_risk import NO_POPULATION_PREVALENCE, absolute_risk_text, is_population_prevalence
 from just_prs.models import AbsoluteRiskStatus
 from just_prs.score_direction import (
     CurationStatus,
@@ -40,7 +40,10 @@ USABLE_MATCH_RATE_PERCENT = 50.0
 NO_RISK_DATA_USABLE = "N/A (no usable model with risk data)"
 # Shown where every in-scope row's absolute risk was withheld for want of a population
 # prevalence (#19); takes precedence over NO_RISK_DATA_USABLE, since such rows had data.
-_WITHHELD_STATUS = AbsoluteRiskStatus.WITHHELD_NO_POPULATION_PREVALENCE.value
+_WITHHELD_STATUSES = frozenset({
+    AbsoluteRiskStatus.WITHHELD_NO_POPULATION_PREVALENCE.value,
+    AbsoluteRiskStatus.WITHHELD_SEX_SPECIFIC.value,
+})
 NO_MAPPED_H2 = "No mapped h²"
 COMBINED_POPULATION_LABEL = "Combined population"
 
@@ -239,9 +242,11 @@ def prefer_prevalence_row(
     rows: list[dict[str, Any]],
     selected_ancestry: str | None,
 ) -> dict[str, Any] | None:
-    """Return the prevalence row matching *selected_ancestry*, else the first row."""
+    """The prevalence row to use: a population figure before a study's case share (#22),
+    then the one matching *selected_ancestry*, then the first."""
     if not rows:
         return None
+    rows = [row for row in rows if is_population_prevalence(row.get("prevalence_type"))] or rows
     if selected_ancestry:
         for row in rows:
             if matches_ancestry(row.get("ancestry"), selected_ancestry):
@@ -353,8 +358,8 @@ def row_has_absolute_risk(row: dict[str, Any]) -> bool:
 
 
 def row_risk_withheld(row: dict[str, Any]) -> bool:
-    """True when the row's absolute risk was withheld: its prevalence is a study's case share (#19)."""
-    if str(row.get("absolute_risk_status") or "") == _WITHHELD_STATUS:
+    """True when the row's absolute risk was withheld: its prevalence is a study's case share (#19) or another sex's (#22)."""
+    if str(row.get("absolute_risk_status") or "") in _WITHHELD_STATUSES:
         return True
     text = str(row.get("absolute_risk") or row.get("absolute_risk_text") or "").strip()
     return text == NO_POPULATION_PREVALENCE
@@ -586,6 +591,8 @@ class TraitSummaryStats:
     absolute_risk: str = NO_RISK_DATA_USABLE
     population_average: str = "N/A"
     risk_vs_average: str = "N/A"
+    prevalence_basis: str = ""
+    """What the population average counts, e.g. ``lifetime risk, women`` (#22)."""
     odds_vs_average: float | None = None
     """Median odds ratio against the average person over rows whose absolute risk was
     withheld for want of a population prevalence (#19); never a risk ratio."""
@@ -798,7 +805,12 @@ def summarize_trait_rows(
         risk_phenotype = Counter(str(row.get("phenotype") or "") for row in scoped_rows).most_common(1)[0][0]
         risk_candidates = [row for row in scoped_rows if str(row.get("phenotype") or "") == risk_phenotype]
     risk_rows = [row for row in risk_candidates if row_has_absolute_risk(row)]
-    best_risk_row = pick_median_risk_row(risk_candidates)
+    # A lifetime risk and a current share do not compare either (#22): keep the most common basis.
+    prevalence_basis = ""
+    if risk_rows:
+        prevalence_basis = Counter(str(row.get("prevalence_basis") or "") for row in risk_rows).most_common(1)[0][0]
+        risk_rows = [row for row in risk_rows if str(row.get("prevalence_basis") or "") == prevalence_basis]
+    best_risk_row = pick_median_risk_row(risk_rows)
     best_model_pctl: float | None = None
     best_model_panel = ""
     if best_row is not None:
@@ -816,7 +828,9 @@ def summarize_trait_rows(
     if not risk_rows:
         withheld_rows = [row for row in risk_candidates if row_risk_withheld(row)]
         if withheld_rows:
-            absolute_risk = NO_POPULATION_PREVALENCE
+            absolute_risk = Counter(
+                str(row.get("absolute_risk_text") or NO_POPULATION_PREVALENCE) for row in withheld_rows
+            ).most_common(1)[0][0]
             odds = [
                 value for row in withheld_rows
                 if (value := _finite_number(row.get("odds_ratio_vs_average"))) is not None
@@ -895,6 +909,7 @@ def summarize_trait_rows(
         population_average=population_average,
         risk_vs_average=risk_vs_average,
         odds_vs_average=odds_vs_average,
+        prevalence_basis=prevalence_basis,
         risk_agreement=risk_agreement,
         user_risk_pct=user_risk,
         pop_avg_pct=pop_avg,
@@ -1161,7 +1176,7 @@ def _absolute_risk_fields(
 
     if not risk_text or risk_text.upper() == "N/A":
         if user_pct is not None and pop_pct is not None:
-            risk_text = f"{user_pct:.1f}% (pop. avg: {pop_pct:.1f}%)"
+            risk_text = absolute_risk_text(user_pct, pop_pct, str(risk_row.get("prevalence_basis") or ""))
         elif user_pct is not None:
             risk_text = f"{user_pct:.1f}%"
         else:
@@ -1209,7 +1224,9 @@ def _aggregate_risk_fields(
         med_ratio = med_user / med_pop
 
     if med_user is not None and med_pop is not None:
-        risk_text = f"{med_user:.1f}% (pop. avg: {med_pop:.1f}%)"
+        risk_text = absolute_risk_text(
+            med_user, med_pop, str((representative or {}).get("prevalence_basis") or ""),
+        )
     elif med_user is not None:
         risk_text = f"{med_user:.1f}%"
     else:

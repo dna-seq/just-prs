@@ -598,9 +598,10 @@ def _prs_disclaimers(state: type[rx.State]) -> rx.Component:
                 rx.text(
                     "Absolute Risk estimates translate PRS percentile into an approximate "
                     "probability of the condition, measured against a population prevalence "
-                    "(lifetime or point). Where the only prevalence is a study's share of "
-                    "cases, no absolute figure is given and the odds against a person at the "
-                    "population average are shown instead. Multiple methods may be available "
+                    "(lifetime risk, or the share of people who have or had it; the text beside the figure "
+                    "says which, and for which sex and ages). Where the only prevalence is a study's share of "
+                    "cases, or is for the other sex, no absolute figure is given and the odds against a person "
+                    "at the population average are shown instead. Multiple methods may be available "
                     "(OR per SD, AUROC model, h²-liability). The Agreement column "
                     "shows how well different methods converge.",
                     size="1",

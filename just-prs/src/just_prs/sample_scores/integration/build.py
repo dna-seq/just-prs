@@ -9,7 +9,7 @@ from pathlib import Path
 import numpy as np
 import polars as pl
 
-from just_prs.absolute_risk import estimate_absolute_risk, is_population_prevalence
+from just_prs.absolute_risk import POPULATION_PREVALENCE_TYPES, estimate_absolute_risk, is_population_prevalence
 from just_prs.canary_audit import excluded_pgs_ids
 from just_prs.ontology import normalize_trait_id
 from just_prs.quality import classify_model_quality, resolve_quality_key
@@ -65,7 +65,11 @@ def _normalize_ids(series: pl.Series) -> list[str | None]:
 
 
 def _ontology_lookup(table: pl.DataFrame, *, value_cols: list[str]) -> pl.DataFrame:
-    """Stack canonical/mapped/raw IDs so trait joins never use labels."""
+    """Stack canonical/mapped/raw IDs so trait joins never use labels.
+
+    One row per ID; where a table has ``prevalence_type``, a population figure
+    comes before a study's case share (#22).
+    """
     frames: list[pl.DataFrame] = []
     for column in ("canonical_efo_id", "mapped_from_id", "efo_id"):
         if column not in table.columns:
@@ -84,7 +88,12 @@ def _ontology_lookup(table: pl.DataFrame, *, value_cols: list[str]) -> pl.DataFr
     stacked = stacked.with_columns(
         pl.Series("join_id", _normalize_ids(stacked["join_id"]))
     ).filter(pl.col("join_id").is_not_null())
-    return stacked.unique(subset=["join_id"], keep="first")
+    if "prevalence_type" in stacked.columns:
+        stacked = stacked.sort(
+            pl.col("prevalence_type").str.to_lowercase().is_in(list(POPULATION_PREVALENCE_TYPES)).fill_null(False),
+            descending=True, maintain_order=True,
+        )
+    return stacked.unique(subset=["join_id"], keep="first", maintain_order=True)
 
 
 def pgs_without_trustworthy_distribution(
@@ -504,15 +513,16 @@ def _nest_traits(
     )
     prev_lookup = _ontology_lookup(
         prevalence,
-        value_cols=["prevalence", "prevalence_type", "source", "confidence", "ancestry"],
+        value_cols=["prevalence", "prevalence_type", "sex", "source", "confidence", "ancestry"],
     )
     if prev_lookup.height and "prevalence" in prev_lookup.columns:
         prev_lookup = prev_lookup.rename({
             "prevalence": "trait_prevalence",
             "source": "prevalence_source",
-        })
+            "sex": "prevalence_sex",
+        }, strict=False)
         keep_prev = [
-            col for col in ("join_id", "trait_prevalence", "prevalence_source", "prevalence_type")
+            col for col in ("join_id", "trait_prevalence", "prevalence_source", "prevalence_type", "prevalence_sex")
             if col in prev_lookup.columns
         ]
         prev_lookup = prev_lookup.select(keep_prev)
@@ -600,6 +610,13 @@ def _estimate_risk_table(keys: pl.DataFrame, *, log: ProgressLog | None, progres
             ratios.append(None)
             methods.append(None)
             reasons.append("no_population_prevalence")
+        elif row.get("prevalence_sex"):
+            # #22: the published samples table does not say a sample's sex, so a figure
+            # for women or men only is given to nobody.
+            abs_risk.append(None)
+            ratios.append(None)
+            methods.append(None)
+            reasons.append("prevalence_for_one_sex")
         else:
             estimate = estimate_absolute_risk(
                 z_score=float(z),
@@ -641,6 +658,7 @@ def _compute_trait_population_risks(
         ("trait_prevalence", pl.Float64),
         ("prevalence_source", pl.Utf8),
         ("prevalence_type", pl.Utf8),
+        ("prevalence_sex", pl.Utf8),
         ("h2_liability", pl.Float64),
         ("h2_observed", pl.Float64),
         ("h2_source", pl.Utf8),
@@ -680,6 +698,7 @@ def _compute_trait_population_risks(
                 pl.col("auroc").round(10).cast(pl.Utf8).fill_null("na"),
                 pl.col("prevalence_source").fill_null(""),
                 pl.col("prevalence_type").fill_null(""),
+                pl.col("prevalence_sex").fill_null(""),
             ],
             separator="|",
         ).alias("_risk_key"),
@@ -693,6 +712,7 @@ def _compute_trait_population_risks(
         "auroc",
         "prevalence_source",
         "prevalence_type",
+        "prevalence_sex",
     ).unique(subset=["_risk_key"], keep="first")
     estimated = _estimate_risk_table(risk_keys, log=log, progress_every=progress_every)
     long = long.join(

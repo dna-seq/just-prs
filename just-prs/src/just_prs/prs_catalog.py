@@ -51,6 +51,7 @@ from just_prs.models import (
     AncestryConsensus, AncestryInference, SampleAncestry,
     AbsoluteRisk,
     AbsoluteRiskBundle,
+    AbsoluteRiskStatus,
     PercentileMethod,
     PercentileResult,
     PerformanceInfo,
@@ -2799,10 +2800,14 @@ class PRSCatalog:
     def _prevalence_rows(
         table: TraitMetadataIndex, ids: list[str], sex: str | None,
     ) -> list[dict[str, Any]]:
-        rows = table.rows(ids)
-        if sex is None:
-            return rows
-        return [row for row in rows if row.get("sex") in (sex, None)] or rows
+        """Prevalence rows of these traits that apply to a person of *sex*.
+
+        A row for one sex never stands in for the other or for an unknown sex
+        (#22); up to 0.12.20 it did, when it was the only one.
+        """
+        from just_prs.absolute_risk import prevalence_applies_to_sex
+
+        return [row for row in table.rows(ids) if prevalence_applies_to_sex(row.get("sex"), sex)]
 
     def absolute_risk_bundle(
         self,
@@ -2825,7 +2830,8 @@ class PRSCatalog:
         Args:
             pgs_id: PGS Catalog Score ID.
             z_score: PRS z-score (SDs from population mean).
-            sex: Optional sex filter for sex-specific prevalence.
+            sex: ``male`` or ``female``. Without it, a trait whose population prevalence is
+                for one sex only gets no absolute figure (status ``withheld_sex_specific``).
             allow_network: False for local-only dashboard reads, including ontology aliases.
             selected_ancestry: Preferred 1000G superpopulation (e.g. ``EUR``)
                 for prevalence-row choice and h² estimate order.
@@ -2833,7 +2839,13 @@ class PRSCatalog:
         Returns:
             AbsoluteRiskBundle with all available estimates.
         """
-        from just_prs.absolute_risk import WITHHELD_CAVEAT, estimate_all_absolute_risks, is_population_prevalence
+        from just_prs.absolute_risk import (
+            WITHHELD_CAVEAT,
+            estimate_all_absolute_risks,
+            is_population_prevalence,
+            odds_ratio_vs_average,
+            prevalence_basis_text,
+        )
         from just_prs.trait_summary import prefer_prevalence_row, sort_by_selected_ancestry
 
         efo_ids = self._risk_trait_ids(pgs_id, allow_network=allow_network)
@@ -2849,6 +2861,15 @@ class PRSCatalog:
             )
 
         prev_rows = self._prevalence_rows(prev, expanded_efo_ids, sex)
+        # Another sex's population figure, where nothing better applies to this person (#22).
+        other_sex_row: dict[str, Any] | None = None
+        if not any(is_population_prevalence(row.get("prevalence_type")) for row in prev_rows):
+            other_sex_row = next(
+                (row for row in prev.rows(expanded_efo_ids) if row.get("sex")
+                 and is_population_prevalence(row.get("prevalence_type"))), None,
+            )
+            if other_sex_row is not None:
+                prev_rows = [other_sex_row]
         if not prev_rows:
             return AbsoluteRiskBundle(
                 heritability_status="not_checked",
@@ -2912,22 +2933,39 @@ class PRSCatalog:
             base_caveats.append(WITHHELD_CAVEAT)
         base_caveats.append("This is an estimate, not a clinical diagnosis")
 
-        bundle = estimate_all_absolute_risks(
-            z_score=z_score,
-            prevalence=prevalence,
-            or_estimate=or_estimate,
-            auroc_estimate=auroc_estimate,
-            h2_estimates=h2_estimates if h2_estimates else None,
-            prevalence_source=prevalence_source,
-            prevalence_type=prevalence_type,
-            confidence=prev_confidence,
-            effect_size_citation=effect_citation,
-            caveats=base_caveats,
-        )
+        if other_sex_row is not None:
+            odds = odds_ratio_vs_average(z_score, or_per_sd=or_estimate, auroc=auroc_estimate)
+            bundle = AbsoluteRiskBundle(
+                status=AbsoluteRiskStatus.WITHHELD_SEX_SPECIFIC,
+                odds_ratio_vs_average=round(odds[0], 6) if odds is not None else None,
+                odds_ratio_method=odds[1] if odds is not None else None,
+                prevalence_type=prevalence_type,
+                prevalence_source=prevalence_source,
+            )
+        else:
+            bundle = estimate_all_absolute_risks(
+                z_score=z_score,
+                prevalence=prevalence,
+                or_estimate=or_estimate,
+                auroc_estimate=auroc_estimate,
+                h2_estimates=h2_estimates if h2_estimates else None,
+                prevalence_source=prevalence_source,
+                prevalence_type=prevalence_type,
+                confidence=prev_confidence,
+                effect_size_citation=effect_citation,
+                caveats=base_caveats,
+            )
         bundle.heritability_status = heritability_status
         bundle.heritability_detail = heritability_detail
         bundle.heritability_trait_ids = expanded_h2_ids
         bundle.heritability_values = h2_estimates
+        bundle.prevalence_source_detail = prev_row.get("source_detail")
+        bundle.prevalence_sex = prev_row.get("sex")
+        bundle.prevalence_age_range = prev_row.get("age_range")
+        if bundle.estimates:
+            bundle.prevalence_basis = prevalence_basis_text(
+                prevalence_type, bundle.prevalence_sex, bundle.prevalence_age_range,
+            )
         return bundle
 
     def absolute_risk(
@@ -2948,13 +2986,14 @@ class PRSCatalog:
         Args:
             pgs_id: PGS Catalog Score ID.
             z_score: PRS z-score (SDs from population mean).
-            sex: Optional sex filter for sex-specific prevalence ('male'/'female').
+            sex: 'male' or 'female'. Without it a prevalence for one sex only gives None.
             allow_network: False to consult only local metadata.
 
         Returns:
             AbsoluteRisk model or None if estimation is not possible.
         """
         from just_prs.absolute_risk import estimate_absolute_risk
+        from just_prs.trait_summary import prefer_prevalence_row
 
         efo_ids = self._risk_trait_ids(pgs_id, allow_network=allow_network)
         if not efo_ids:
@@ -2965,7 +3004,7 @@ class PRSCatalog:
         prev_rows = self._prevalence_rows(table, efo_ids, sex)
         if not prev_rows:
             return None
-        prev_row = prev_rows[0]
+        prev_row = prefer_prevalence_row(prev_rows, None) or prev_rows[0]
         prevalence = prev_row.get("prevalence")
         if prevalence is None or prevalence <= 0 or prevalence >= 1.0:
             return None

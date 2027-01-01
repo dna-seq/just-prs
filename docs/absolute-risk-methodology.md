@@ -30,7 +30,7 @@ An absolute risk is measured only against a **population** prevalence: `prevalen
 
 The risk ratio (absolute risk / prevalence) is not kept, since it rests on the same prevalence: with a 35 % case share it can never exceed 2.9x. The odds ratio needs none. Under OR-per-SD it is `OR^z`; under the AUC model below the log odds are linear in the score with slope `d`, so it is `exp(d * z)` at any prevalence. h²-liability gives none (its threshold needs the prevalence). For a rare trait the odds ratio approaches the risk ratio a population prevalence would give.
 
-As of 2026-12-25 every row of the published `trait_prevalence.parquet` (3,087: 2,768 Tier 2, 319 Tier 3) is a cohort share, and the Tier 1 seed file is not in the repository, so no absolute figure is shown for any trait until a curated table of population prevalences (with source, age and sex) is published.
+As of 2027-01-01 every row of the published `trait_prevalence.parquet` (3,087: 2,768 Tier 2, 319 Tier 3) is a cohort share. The population figures of Tier 1 are in the repository since [#22](https://github.com/dna-seq/just-prs/issues/22); absolute figures appear for their traits once a table rebuilt with them is published.
 
 ## Mathematical Models
 
@@ -137,17 +137,23 @@ Accurate prevalence data is the key bottleneck for absolute risk estimation. The
 
 ### Tier 1: Hand-Curated Seed Data (confidence: high)
 
-A manually curated CSV (`data/trait_prevalence_seed.csv`) with ~50 common traits, sourced from WHO, CDC, and peer-reviewed epidemiological literature.
+A curated CSV shipped inside the package (`just_prs/trait_prevalence_seed.csv`) with population figures for 29 common diseases, drafted by antonkulaga ([#22](https://github.com/dna-seq/just-prs/issues/22)) from SEER, CDC, the Alzheimer's Association and peer-reviewed papers. By their trait IDs they cover 1,272 of 5,337 scores. Only a value a source states is entered; nothing is estimated.
+
+- **Lifetime or point.** `lifetime` is a risk over a life (some from a stated age); `point` is the share of people who have the disease or have had it so far. The two do not compare, so every shown figure says which it is, with the sex and ages (`prevalence_basis`, e.g. "lifetime risk, women"), and a trait summary aggregates rows of one kind only.
+- **One sex.** Breast and ovarian cancer have a figure for women, prostate and testicular cancer one for men. Such a figure is given to that sex only. For the other sex, or where the sex is not known, the bundle's `status` is `withheld_sex_specific`: no absolute figure, and the odds ratio against the average person stays. Result rows take the sex from the sample's karyotype (XX or XY; any other gives none). The pipeline's `abs_risk_at_mean` leaves these traits empty, since its rows describe both sexes, and the sample-score integration gives `unavailable_reason` `prevalence_for_one_sex`.
+- **Mostly one country.** Nearly all figures are for the United States (atrial fibrillation: Denmark), whatever the ancestry of the sample.
 
 | Column | Description |
 |--------|-------------|
 | `efo_id` | Experimental Factor Ontology identifier (e.g. `EFO_0001645`) |
 | `trait_label` | Human-readable trait name |
 | `prevalence` | Prevalence as a fraction (0-1) |
-| `prevalence_type` | `lifetime`, `point`, or `period` |
-| `sex` | Sex-specific prevalence (if applicable) |
+| `prevalence_lower`, `prevalence_upper` | 95% interval, where the source gives one |
+| `prevalence_type` | `lifetime` or `point` |
+| `sex` | `male` or `female` where the figure is for one sex; empty for everyone |
+| `age_range` | Ages covered, e.g. `65+` or `all ages` |
 | `source` | Source identifier (e.g. `WHO`, `CDC`, `PMID:12345678`) |
-| `source_detail` | Full citation or URL |
+| `source_detail` | Country, years, method, and the link last |
 
 **Why this tier exists:** Epidemiological prevalence from population-based studies is fundamentally different from case-control study fractions. No automated source reliably provides true population prevalence. For the most impactful traits (Type 2 Diabetes, Coronary Artery Disease, Breast Cancer, etc.), hand-curated values from authoritative sources are the gold standard.
 
@@ -183,7 +189,7 @@ For each EFO trait ID, only one prevalence row is kept, selected by confidence p
 high (Tier 1)  >  moderate  >  low (Tiers 2, 3)
 ```
 
-Within the same confidence level, the first row encountered (Tier 2 before Tier 3) takes priority. The merged result is saved as `trait_prevalence.parquet` and synced to HuggingFace.
+Within the same confidence level, the first row encountered (Tier 2 before Tier 3) takes priority. A trait can still reach several rows, through an ontology alias or an older table: `trait_summary.prefer_prevalence_row` then takes a population figure before any case share. The merged result is saved as `trait_prevalence.parquet` and synced to HuggingFace.
 
 ## Cross-References via EBI OLS4
 

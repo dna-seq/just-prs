@@ -32,7 +32,7 @@ from reflex_mui_datagrid.lazyframe_grid import (
 from just_prs.contributions import extract_prs_contributions
 from just_prs.enrich import enrich_prs_result, refresh_row_absolute_risk
 from just_prs.ftp import METADATA_FILES
-from just_prs.models import PercentileBasis
+from just_prs.models import AbsoluteRiskStatus, PercentileBasis
 from just_prs.prs import PRSEngine, compute_prs, compute_prs_duckdb
 from just_prs.prs_catalog import PRSCatalog
 from just_prs.reference import SUPERPOPULATIONS
@@ -738,6 +738,8 @@ def _enriched_to_row_dict(enriched: Any) -> dict[str, Any]:
         "absolute_risk_detail": enriched.absolute_risk_detail,
         "absolute_risk_status": enriched.absolute_risk_status,
         "odds_ratio_vs_average": enriched.odds_ratio_vs_average,
+        "prevalence_basis": enriched.prevalence_basis,
+        "karyotype": enriched.karyotype,
         "heritability": enriched.heritability,
         "heritability_detail": enriched.heritability_detail,
         "heritability_metrics": enriched.heritability_metrics,
@@ -1244,6 +1246,18 @@ NO_POPULATION_PREVALENCE_HINT = (
     "No population prevalence for this trait, only a study's share of cases, "
     "so no absolute figure is given"
 )
+SEX_SPECIFIC_PREVALENCE_HINT = (
+    "The population figure for this trait is for one sex only, and this sample is of the other "
+    "or its sex could not be determined, so no absolute figure is given"
+)
+
+
+def _withheld_risk_hint(row: dict[str, Any]) -> str:
+    """Why a row has no absolute figure."""
+    sex_specific = row.get("absolute_risk_status") == AbsoluteRiskStatus.WITHHELD_SEX_SPECIFIC.value
+    return SEX_SPECIFIC_PREVALENCE_HINT if sex_specific else NO_POPULATION_PREVALENCE_HINT
+
+
 ODDS_VS_AVERAGE_HINT = (
     "Your odds of the trait divided by the odds of a person at the population average; "
     "it needs no prevalence. 1.00x = average"
@@ -1302,6 +1316,12 @@ def _absolute_risk_takeaway(
         f"Your estimated absolute risk for {trait_label} is {user_pct:.1f}% "
         f"compared with a population average of {pop_pct:.1f}%."
     )
+
+
+def _basis_note(row: dict[str, Any]) -> str:
+    """What the population figure counts, appended to a risk card's label (#22)."""
+    basis = str(row.get("prevalence_basis") or "")
+    return f" · {basis}" if basis and row.get("absolute_risk_percent") is not None else ""
 
 
 def _absolute_risk_label(
@@ -2816,7 +2836,9 @@ def build_trait_summary_rows(
                 "value": best_risk.split("(")[0].strip(),
                 "tone": risk_tone,
                 "subtext": (
-                    f"pop. avg: {pop_avg_pct:.1f}% · {risk_basis}"
+                    f"pop. avg: {pop_avg_pct:.1f}%"
+                    + (f" ({stats.prevalence_basis})" if stats.prevalence_basis else "")
+                    + f" · {risk_basis}"
                     if pop_avg_pct is not None else risk_basis
                 ),
             })
@@ -3559,11 +3581,11 @@ def build_results_grid(
                 ),
                 "tone": _absolute_risk_tone(absolute_risk_value, risk_ratio),
                 "subtext": (
-                    NO_POPULATION_PREVALENCE_HINT if risk_withheld else _absolute_risk_label(
+                    _withheld_risk_hint(r) if risk_withheld else _absolute_risk_label(
                         absolute_risk_value,
                         percentile_value,
                         risk_ratio,
-                    )
+                    ) + _basis_note(r)
                 ),
             },
             {
@@ -3674,11 +3696,11 @@ def build_results_grid(
                 ),
                 "tone": _absolute_risk_tone(absolute_risk_value, risk_ratio),
                 "subtext": (
-                    NO_POPULATION_PREVALENCE_HINT if risk_withheld else _absolute_risk_label(
+                    _withheld_risk_hint(r) if risk_withheld else _absolute_risk_label(
                         absolute_risk_value,
                         pct_num if isinstance(pct_num, float) else None,
                         risk_ratio,
-                    )
+                    ) + _basis_note(r)
                 ),
             },
             {
@@ -4635,8 +4657,8 @@ class PRSComputeStateMixin(rx.State, mixin=True):
         if best_risk and not best_risk.startswith("N/A"):
             parts.append(
                 f"ABSOLUTE RISK ESTIMATE: The median across the selected models estimates your "
-                f"approximate absolute risk as {best_risk}, measured against a population prevalence "
-                "(lifetime or point). "
+                f"approximate absolute risk as {best_risk}. The population average in brackets says what is counted: "
+                "the risk over a whole life, or the share of people who have or had the condition. "
                 "This is a statistical estimate based on population data, not a personal diagnosis."
             )
 

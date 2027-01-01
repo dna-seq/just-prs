@@ -11,7 +11,14 @@ from typing import TYPE_CHECKING, Any
 
 import polars as pl
 
-from just_prs.absolute_risk import NO_POPULATION_PREVALENCE, WITHHELD_CAVEAT, _norm_ppf
+from just_prs.absolute_risk import (
+    NO_POPULATION_PREVALENCE,
+    WITHHELD_CAVEAT,
+    _norm_ppf,
+    absolute_risk_text,
+    sex_from_karyotype,
+    sex_specific_text,
+)
 from just_prs.models import AbsoluteRiskStatus, EnrichedPRSResult, PercentileBasis, PercentileMethod, PRSResult
 from just_prs.prs import (
     MATCHED_TERMS_PERCENTILE_METHOD,
@@ -383,6 +390,7 @@ def enrich_prs_result(
     z_score = z_val if z_val is not None else _compute_z_score(pct_value)
     abs_risk = _enrich_absolute_risk(
         catalog, result.pgs_id, z_score, selected_ancestry=selected_ancestry,
+        sex=sex_from_karyotype(result.karyotype),
     )
 
     return EnrichedPRSResult(
@@ -463,6 +471,8 @@ def enrich_prs_result(
         risk_estimate_methods=abs_risk["risk_estimate_methods"],
         absolute_risk_status=abs_risk["absolute_risk_status"],
         odds_ratio_vs_average=abs_risk["odds_ratio_vs_average"],
+        prevalence_basis=abs_risk["prevalence_basis"],
+        karyotype=result.karyotype,
         **curated,
     )
 
@@ -616,6 +626,7 @@ def _enrich_absolute_risk(
     z_score: float | None,
     selected_ancestry: str = "EUR",
     *, allow_network: bool = True,
+    sex: str | None = None,
 ) -> dict[str, Any]:
     out: dict[str, Any] = {
         "absolute_risk_text": "",
@@ -632,19 +643,23 @@ def _enrich_absolute_risk(
         "risk_estimate_methods": [],
         "absolute_risk_status": AbsoluteRiskStatus.UNAVAILABLE.value,
         "odds_ratio_vs_average": None,
+        "prevalence_basis": "",
     }
     if z_score is None:
         return out
 
     bundle = catalog.absolute_risk_bundle(
-        pgs_id, z_score, selected_ancestry=selected_ancestry, allow_network=allow_network,
+        pgs_id, z_score, sex=sex, selected_ancestry=selected_ancestry, allow_network=allow_network,
     )
+    sex_specific = bundle.status == AbsoluteRiskStatus.WITHHELD_SEX_SPECIFIC
+    withheld_text = sex_specific_text(bundle.prevalence_sex) if sex_specific else NO_POPULATION_PREVALENCE
 
     # --- Heritability ---
     from just_prs.trait_summary import sort_by_selected_ancestry
 
     out["absolute_risk_status"] = str(bundle.status)
     out["odds_ratio_vs_average"] = bundle.odds_ratio_vs_average
+    out["prevalence_basis"] = bundle.prevalence_basis
     h2_estimates = [est for est in bundle.estimates if est.h2_value is not None]
     heritability_metrics: list[dict[str, str]] = []
     if not h2_estimates and bundle.heritability_values:
@@ -662,12 +677,13 @@ def _enrich_absolute_risk(
                 "population": SUPERPOPULATION_LABELS.get(ancestry, ancestry) if ancestry else "Combined population",
                 "h2": f"{h2_val:.3f}",
                 "source": source_label,
-                "risk": NO_POPULATION_PREVALENCE,
+                "risk": withheld_text,
                 "ratio": "N/A",
                 "confidence": str(value.get("confidence") or ""),
             })
             h_parts_withheld.append(f"{(ancestry + ' ') if ancestry else ''}h²={h2_val:.3f} ({source_label})")
-        h_parts_withheld.append("No h²-liability risk: the trait has no population prevalence.")
+        h_parts_withheld.append("No h²-liability risk: the population prevalence is for one sex only and does not apply here."
+            if sex_specific else "No h²-liability risk: the trait has no population prevalence.")
         out["heritability_detail"] = " | ".join(h_parts_withheld)
     elif h2_estimates:
         h_parts: list[str] = []
@@ -730,13 +746,15 @@ def _enrich_absolute_risk(
         out["population_average_percent"] = pop_pct
         out["risk_ratio_value"] = best.risk_ratio
         out["absolute_risk_method"] = best.method_label
-        out["absolute_risk_text"] = f"{user_pct:.1f}% (pop. avg: {pop_pct:.1f}%)"
+        out["absolute_risk_text"] = absolute_risk_text(user_pct, pop_pct, bundle.prevalence_basis)
 
         detail_parts = [
             f"Best estimate: {user_pct:.1f}% via {best.method_label}",
             f"Population average: {pop_pct:.1f}%",
             f"Risk ratio: {best.risk_ratio:.2f}x",
-            f"Prevalence source: {best.prevalence_source}",
+            f"Population figure: {bundle.prevalence_basis}",
+            f"Prevalence source: {best.prevalence_source}"
+            + (f" ({bundle.prevalence_source_detail})" if bundle.prevalence_source_detail else ""),
             f"Confidence: {best.confidence}",
         ]
         if best.effect_size_citation:
@@ -775,11 +793,18 @@ def _enrich_absolute_risk(
         out["risk_estimates_by_method"] = estimates_by_method
         out["risk_estimate_methods"] = methods
 
-    elif bundle.status == AbsoluteRiskStatus.WITHHELD_NO_POPULATION_PREVALENCE:
-        # #19: the only prevalence is a study's share of cases. No absolute figure,
-        # no risk ratio against it; the odds ratio against the average person stays.
-        out["absolute_risk_text"] = NO_POPULATION_PREVALENCE
-        detail_parts = [WITHHELD_CAVEAT + f" (source: {bundle.prevalence_source or 'unknown'})"]
+    elif bundle.status in (
+        AbsoluteRiskStatus.WITHHELD_NO_POPULATION_PREVALENCE, AbsoluteRiskStatus.WITHHELD_SEX_SPECIFIC,
+    ):
+        # The only prevalence is a study's share of cases (#19) or another sex's (#22). No absolute
+        # figure, no risk ratio against it; the odds ratio against the average person stays.
+        out["absolute_risk_text"] = withheld_text
+        why = (
+            "Absolute risk withheld: the population prevalence is for one sex, and this sample is of "
+            "the other or its sex could not be determined"
+            if sex_specific else WITHHELD_CAVEAT
+        )
+        detail_parts = [why + f" (source: {bundle.prevalence_source or 'unknown'})"]
         if bundle.odds_ratio_vs_average is not None:
             method_label = _ODDS_METHOD_LABELS.get(bundle.odds_ratio_method or "", bundle.odds_ratio_method or "")
             out["absolute_risk_method"] = method_label
@@ -790,7 +815,7 @@ def _enrich_absolute_risk(
         out["absolute_risk_detail"] = " | ".join(detail_parts)
 
     elif bundle.estimates:
-        abs_risk_legacy = catalog.absolute_risk(pgs_id, z_score)
+        abs_risk_legacy = catalog.absolute_risk(pgs_id, z_score, sex=sex)
         if abs_risk_legacy is not None:
             user_pct = abs_risk_legacy.absolute_risk * 100
             pop_pct = abs_risk_legacy.population_prevalence * 100
@@ -832,8 +857,9 @@ def apply_absolute_risk_to_row(
     out["heritability_metrics"] = list(risk.get("heritability_metrics") or [])
     out["absolute_risk_status"] = risk.get("absolute_risk_status") or AbsoluteRiskStatus.UNAVAILABLE.value
     out["odds_ratio_vs_average"] = risk.get("odds_ratio_vs_average")
+    out["prevalence_basis"] = risk.get("prevalence_basis") or ""
     if user_pct is not None and pop_pct is not None:
-        out["absolute_risk"] = text or f"{user_pct:.1f}% (pop. avg: {pop_pct:.1f}%)"
+        out["absolute_risk"] = text or absolute_risk_text(user_pct, pop_pct, out["prevalence_basis"])
         out["population_prevalence"] = float(pop_pct) / 100.0
     else:
         out["absolute_risk"] = text
@@ -847,15 +873,19 @@ def refresh_absolute_risk_for_percentile(
     percentile: float | None,
     selected_ancestry: str = "EUR",
     *, allow_network: bool = True,
+    sex: str | None = None,
 ) -> dict[str, Any]:
-    """Recompute absolute-risk fields for a dashboard percentile and ancestry."""
+    """Recompute absolute-risk fields for a dashboard percentile and ancestry.
+
+    Without *sex* a trait whose prevalence is for one sex gets no absolute figure.
+    """
     if not pgs_id:
         return _enrich_absolute_risk(catalog, "", None, selected_ancestry)
     return _enrich_absolute_risk(
         catalog,
         pgs_id,
         _compute_z_score(percentile),
-        selected_ancestry=selected_ancestry, allow_network=allow_network,
+        selected_ancestry=selected_ancestry, allow_network=allow_network, sex=sex,
     )
 
 
@@ -869,7 +899,7 @@ def refresh_row_absolute_risk(
     """Recompute one result row's risk from its dashboard percentile / population.
 
     Ignores the compute-time ``z_score`` so Quality / Population dropdowns
-    cannot keep a frozen ``1.00x`` snapshot.
+    cannot keep a frozen ``1.00x`` snapshot. The row's ``karyotype`` gives the sex.
     """
     from just_prs.trait_summary import resolve_row_percentile
 
@@ -881,5 +911,6 @@ def refresh_row_absolute_risk(
     )
     risk = refresh_absolute_risk_for_percentile(
         catalog, pgs_id, percentile, selected_ancestry=selected_ancestry, allow_network=allow_network,
+        sex=sex_from_karyotype(row.get("karyotype")),
     )
     return apply_absolute_risk_to_row(row, risk)

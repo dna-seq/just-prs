@@ -3499,9 +3499,26 @@ def _compute_trait_results(
         n = scores_df.filter(pl.col("trait_reported") == t).height
         console.print(f"  - {t} ({n} scores)")
 
+    from just_prs.absolute_risk import NO_POPULATION_PREVALENCE, sex_from_karyotype, sex_specific_text
+    from just_prs.karyotype import infer_karyotype_from_file
+    from just_prs.models import AbsoluteRiskStatus
     from just_prs.prs import compute_prs_duckdb
 
+    sample_sex: list[str | None] = []
+
+    def sex_of_sample(rd: dict) -> str | None:
+        """The sex whose prevalence applies; a row cached before #22 carries no karyotype."""
+        if rd.get("karyotype"):
+            return sex_from_karyotype(rd["karyotype"])
+        if not sample_sex:
+            sample_sex.append(sex_from_karyotype(infer_karyotype_from_file(vcf_path, build).karyotype))
+        return sample_sex[0]
+
     def attach_risk_context(rd: dict) -> None:
+        # Cached rows may hold figures of an older prevalence table.
+        for stale in ("absolute_risk", "risk_ratio", "population_prevalence", "risk_method", "prevalence_basis",
+                      "odds_ratio_vs_average", "absolute_risk_status", "absolute_risk_text"):
+            rd.pop(stale, None)
         z_score = rd.get("z_score")
         if z_score is None:
             percentile = rd.get("percentile")
@@ -3517,7 +3534,7 @@ def _compute_trait_results(
                 return
         try:
             bundle = catalog.absolute_risk_bundle(
-                str(rd["pgs_id"]), float(z_score), selected_ancestry=ancestry,
+                str(rd["pgs_id"]), float(z_score), sex=sex_of_sample(rd), selected_ancestry=ancestry,
             )
         except Exception:
             return
@@ -3528,6 +3545,9 @@ def _compute_trait_results(
             rd["risk_ratio"] = be.risk_ratio
             rd["population_prevalence"] = be.population_prevalence
             rd["risk_method"] = be.method_label
+            rd["prevalence_basis"] = bundle.prevalence_basis
+        elif bundle.status == AbsoluteRiskStatus.WITHHELD_SEX_SPECIFIC:
+            rd["absolute_risk_text"] = sex_specific_text(bundle.prevalence_sex)
         rd["absolute_risk_status"] = str(bundle.status)
         if bundle.odds_ratio_vs_average is not None:
             rd["odds_ratio_vs_average"] = bundle.odds_ratio_vs_average
@@ -3627,6 +3647,7 @@ def _compute_trait_results(
                 "trait_reported": trait_name,
                 "trait_efo_id": pgs_to_efo.get(r.pgs_id, ""),
                 "reliable": pctl_result.reliable,
+                "karyotype": r.karyotype,
             }
 
             q = pgs_to_quality.get(r.pgs_id, {})
@@ -3657,8 +3678,10 @@ def _compute_trait_results(
                 line += f"  risk={rd['risk_ratio']:.2f}x"
             if "absolute_risk" in rd:
                 line += f"  abs_risk={rd['absolute_risk']:.1%}"
-            elif rd.get("absolute_risk_status") == "withheld_no_population_prevalence":
-                line += "  abs_risk=N/A (no population prevalence)"
+                if rd.get("prevalence_basis"):
+                    line += f" ({rd['prevalence_basis']})"
+            elif str(rd.get("absolute_risk_status") or "").startswith("withheld"):
+                line += f"  abs_risk={rd.get('absolute_risk_text') or NO_POPULATION_PREVALENCE}"
                 if "odds_ratio_vs_average" in rd:
                     line += f"  odds_vs_avg={rd['odds_ratio_vs_average']:.2f}x"
             console.print(line)

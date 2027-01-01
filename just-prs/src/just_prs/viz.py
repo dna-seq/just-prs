@@ -3339,7 +3339,8 @@ def trait_report_html(
                 if ar is not None:
                     ar_s = _format_absolute_risk(ar)
                     if prev is not None:
-                        ar_s += f" (avg {_format_percent_like(prev)})"
+                        basis = str(r.get("prevalence_basis") or "")
+                        ar_s += f" (avg {_format_percent_like(prev)}{f'; {basis}' if basis else ''})"
                     cells.append(f"<td>{ar_s}</td>")
                 else:
                     cells.append("<td>—</td>")

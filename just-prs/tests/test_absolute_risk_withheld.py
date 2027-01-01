@@ -188,3 +188,24 @@ def test_integration_risk_table_withholds_case_share() -> None:
     assert out["unavailable_reason"].to_list() == ["no_population_prevalence", "no_population_prevalence", None]
     assert out["absolute_risk"].to_list()[:2] == [None, None]
     assert out["absolute_risk"][2] == pytest.approx(0.4468, abs=1e-3)
+
+
+def test_integration_gives_nobody_a_figure_for_one_sex() -> None:
+    """The published samples table does not say a sample's sex (#22)."""
+    from just_prs.sample_scores.integration.build import _estimate_risk_table, _ontology_lookup
+
+    keys = pl.DataFrame({
+        "analysis_eligible": [True, True], "z_score": [1.0, 1.0], "trait_prevalence": [0.13, 0.13],
+        "or_per_sd": [OR_PER_SD] * 2, "auroc": [None, None], "prevalence_source": ["seed"] * 2,
+        "prevalence_type": ["lifetime"] * 2, "prevalence_sex": ["female", None],
+    }, schema_overrides={"auroc": pl.Float64})
+    out = _estimate_risk_table(keys, log=None, progress_every=0)
+    assert out["unavailable_reason"].to_list() == ["prevalence_for_one_sex", None]
+    assert out["absolute_risk"][0] is None and out["absolute_risk"][1] is not None
+
+    table = pl.DataFrame({
+        "efo_id": ["EFO_0000001", "MONDO_0000001"], "canonical_efo_id": ["MONDO_0000001"] * 2,
+        "prevalence": [0.5, 0.1], "prevalence_type": ["cohort", "lifetime"],
+    })
+    lookup = _ontology_lookup(table, value_cols=["prevalence", "prevalence_type"])
+    assert lookup.filter(pl.col("join_id") == "MONDO_0000001")["prevalence"].to_list() == [0.1]

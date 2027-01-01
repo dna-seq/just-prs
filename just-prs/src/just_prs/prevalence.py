@@ -5,7 +5,8 @@ fractions and PGS Catalog evaluation sample set fractions into a single
 per-EFO-trait prevalence table.
 
 Three tiers:
-  1. Seed CSV (highest quality, ~50 traits) — hand-curated from WHO/CDC/literature
+  1. Seed CSV (``trait_prevalence_seed.csv``) — population figures (lifetime or point), each
+     copied from one published source named with its link in ``source_detail``; never estimated
   2. GWAS Catalog cohort fractions (automated, broad) — biased but available
   3. PGS eval cohort fractions (last resort) — from best_performance n_cases/n_controls
 """
@@ -34,7 +35,8 @@ from just_prs.ontology import (
 
 logger = logging.getLogger(__name__)
 
-_SEED_CSV_PATH = Path(__file__).parent.parent.parent / "data" / "trait_prevalence_seed.csv"
+# Shipped inside the package, so an installed library builds the same table.
+_SEED_CSV_PATH = Path(__file__).parent / "trait_prevalence_seed.csv"
 
 _PREVALENCE_SCHEMA = {
     "efo_id": pl.Utf8,
@@ -259,8 +261,8 @@ def build_prevalence_table(
         )
         result = (
             all_rows
-            .sort("_conf_rank")
-            .group_by("efo_id")
+            .sort("_conf_rank", maintain_order=True)
+            .group_by("efo_id", maintain_order=True)
             .first()
             .drop("_conf_rank")
         )
@@ -277,10 +279,11 @@ def build_prevalence_table(
         )
         return (
             enriched
-            .sort(["_conf_rank", "mapping_source"])
-            .group_by("efo_id")
+            .sort(["_conf_rank", "mapping_source"], maintain_order=True)
+            .group_by("efo_id", maintain_order=True)
             .first()
             .drop("_conf_rank")
+            .sort("efo_id")
         )
 
 

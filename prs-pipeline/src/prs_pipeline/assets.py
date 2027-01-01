@@ -1493,7 +1493,8 @@ def _enrich_with_absolute_risk(
     for row in prevalence_df.iter_rows(named=True):
         efo_id = row.get("efo_id")
         prev = row.get("prevalence")
-        if efo_id and prev and 0 < prev < 1.0:
+        # These columns describe both sexes together, so a figure for one sex has no place in them (#22).
+        if efo_id and prev and 0 < prev < 1.0 and not row.get("sex"):
             prev_map[efo_id] = (
                 float(prev),
                 row.get("source", ""),

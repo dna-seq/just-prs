@@ -48,6 +48,8 @@ class AbsoluteRiskStatus(StrEnum):
     WITHHELD_NO_POPULATION_PREVALENCE = "withheld_no_population_prevalence"
     """The only prevalence is a study's share of cases (``prevalence_type`` cohort, or none given):
     it follows how the study recruited, so no absolute figure is given (#19)."""
+    WITHHELD_SEX_SPECIFIC = "withheld_sex_specific"
+    """The population prevalence is for one sex, and the person is of the other or their sex is not known (#22)."""
     UNAVAILABLE = "unavailable"
     """No prevalence row, or no effect size and no h² to estimate from."""
 
@@ -241,7 +243,9 @@ class AbsoluteRiskBundle(BaseModel):
         description=(
             "AbsoluteRiskStatus: 'estimated' (estimates hold absolute risks), "
             "'withheld_no_population_prevalence' (the only prevalence is a study's share of cases, "
-            "so no absolute figure is given; odds_ratio_vs_average may still be set), or 'unavailable'"
+            "so no absolute figure is given; odds_ratio_vs_average may still be set), "
+            "'withheld_sex_specific' (the prevalence is for one sex and does not apply to this person), "
+            "or 'unavailable'"
         ),
     )
     odds_ratio_vs_average: float | None = Field(
@@ -258,6 +262,12 @@ class AbsoluteRiskBundle(BaseModel):
         default=None, description="Type of the prevalence row looked up: 'lifetime', 'point', 'cohort' or None",
     )
     prevalence_source: str | None = Field(default=None, description="Source of the prevalence row looked up")
+    prevalence_source_detail: str | None = Field(default=None, description="Country, years, method and link of that source")
+    prevalence_sex: str | None = Field(default=None, description="'male' / 'female' where the prevalence is for one sex only")
+    prevalence_age_range: str | None = Field(default=None, description="Ages the prevalence covers, e.g. '65+'")
+    prevalence_basis: str = Field(
+        default="", description="What the population figure counts, e.g. 'lifetime risk, women'; empty when withheld",
+    )
 
 
 class PercentileResult(BaseModel):
@@ -709,6 +719,10 @@ class EnrichedPRSResult(BaseModel):
     absolute_risk_detail: str = ""
     absolute_risk_status: str = "unavailable"
     """``AbsoluteRiskStatus``: a withheld figure shows ``NO_POPULATION_PREVALENCE`` (#19)."""
+    prevalence_basis: str = ""
+    """What the population figure counts: lifetime risk or current share, the sex and the ages (#22)."""
+    karyotype: str | None = None
+    """Karyotype the score used; its sex picks the prevalence."""
     odds_ratio_vs_average: float | None = None
     """Odds at this z-score against the odds at the population mean; needs no prevalence."""
 

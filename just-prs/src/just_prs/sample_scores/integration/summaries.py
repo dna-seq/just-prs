@@ -57,7 +57,8 @@ def _trait_model_row(row: dict[str, object], trait: dict[str, object], pop: str)
     selected_risk = next((item for item in risks if item.get("superpopulation") == pop), None) or {}
     abs_risk = selected_risk.get("absolute_risk")
     prevalence = selected_risk.get("prevalence")
-    withheld = selected_risk.get("unavailable_reason") == "no_population_prevalence"
+    reason = selected_risk.get("unavailable_reason")
+    withheld = reason in ("no_population_prevalence", "prevalence_for_one_sex")
     odds = None
     if withheld:
         # #19: a study's case share is no population average; keep only the odds ratio.
@@ -90,10 +91,12 @@ def _trait_model_row(row: dict[str, object], trait: dict[str, object], pop: str)
         "risk_ratio_value": selected_risk.get("risk_ratio"),
         "heritability_metrics": metrics,
         "absolute_risk_status": (
-            AbsoluteRiskStatus.WITHHELD_NO_POPULATION_PREVALENCE.value if withheld
+            AbsoluteRiskStatus.WITHHELD_SEX_SPECIFIC.value if reason == "prevalence_for_one_sex"
+            else AbsoluteRiskStatus.WITHHELD_NO_POPULATION_PREVALENCE.value if withheld
             else AbsoluteRiskStatus.ESTIMATED.value if abs_risk is not None
             else AbsoluteRiskStatus.UNAVAILABLE.value
         ),
+        "absolute_risk_text": "N/A (prevalence known for one sex only)" if reason == "prevalence_for_one_sex" else None,
         "odds_ratio_vs_average": odds[0] if odds is not None else None,
     }
 

@@ -41,6 +41,63 @@ def is_population_prevalence(prevalence_type: str | None) -> bool:
     return (prevalence_type or "").strip().lower() in POPULATION_PREVALENCE_TYPES
 
 
+_SEX_WORDS = {"female": "women", "male": "men"}
+
+
+def normalize_sex(sex: str | None) -> str | None:
+    """``male`` / ``female`` for a sex given in any case, None for anything else."""
+    value = (sex or "").strip().lower()
+    return value if value in _SEX_WORDS else None
+
+
+def sex_from_karyotype(karyotype: str | None) -> str | None:
+    """The sex whose prevalence applies to a sample: XX female, XY male, any other None.
+
+    XXY, X0 and ``unknown`` have no figure of their own in a table of women and men.
+    """
+    return {"XX": "female", "XY": "male"}.get(str(karyotype or ""))
+
+
+def prevalence_applies_to_sex(row_sex: str | None, sex: str | None) -> bool:
+    """Whether a prevalence row describes a person of this sex (#22).
+
+    A figure for one sex is never used for the other, nor for a person whose
+    sex is not known: a man must not get the women's breast cancer figure.
+    """
+    wanted = (row_sex or "").strip().lower()
+    return not wanted or wanted == normalize_sex(sex)
+
+
+def sex_specific_text(row_sex: str | None) -> str:
+    """What a result shows where the only population prevalence is another sex's."""
+    return f"N/A (prevalence known for {_SEX_WORDS.get((row_sex or '').lower(), 'one sex')} only)"
+
+
+def prevalence_basis_text(
+    prevalence_type: str | None, sex: str | None = None, age_range: str | None = None,
+) -> str:
+    """What the population figure counts, in plain words, e.g. ``lifetime risk, women``.
+
+    A lifetime risk and a share of people who have the condition now are not
+    comparable, and some figures start at an age, so every shown figure says which.
+    """
+    kind = (prevalence_type or "").strip().lower()
+    if kind not in POPULATION_PREVALENCE_TYPES:
+        return ""
+    parts = ["lifetime risk" if kind == "lifetime" else "share who have or had it"]
+    if word := _SEX_WORDS.get((sex or "").strip().lower()):
+        parts.append(word)
+    ages = (age_range or "").strip()
+    if ages and ages.lower() != "all ages":
+        parts.append(f"from age {ages[:-1]}" if ages.endswith("+") else f"ages {ages}")
+    return ", ".join(parts)
+
+
+def absolute_risk_text(user_pct: float, pop_pct: float, basis: str = "") -> str:
+    """``18.2% (pop. avg: 13.0%; lifetime risk, women)``."""
+    return f"{user_pct:.1f}% (pop. avg: {pop_pct:.1f}%{f'; {basis}' if basis else ''})"
+
+
 def odds_ratio_vs_average(
     z_score: float,
     or_per_sd: float | None = None,

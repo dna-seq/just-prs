@@ -141,6 +141,14 @@ CACHE_MANIFEST: dict[str, ManifestEntry] = {
         artifact_class=ArtifactClass.RUNTIME,
         note="Source records: the SHA-256 of each scoring .txt.gz as downloaded, kept when its parquet is parsed (#17)",
     ),
+    "scores.mirror": ManifestEntry(
+        artifact_class=ArtifactClass.RUNTIME,
+        note="Scoring files from the Hugging Face mirror, used while EBI cannot be reached",
+    ),
+    "scores.mirror.fingerprints": ManifestEntry(
+        artifact_class=ArtifactClass.RUNTIME,
+        note="Content hash of each mirror copy, as scores.fingerprints",
+    ),
     "scores.fingerprints": ManifestEntry(
         artifact_class=ArtifactClass.RUNTIME,
         note="Content hash of each scoring parquet, one small JSON per file, so a published result is checked quickly",

@@ -542,6 +542,61 @@ _DOWNLOAD_MAX_RETRIES = 4
 _DOWNLOAD_BACKOFF_BASE = 2.0
 _DOWNLOAD_TIMEOUT = 120.0
 
+#: How long a mirror copy is used before EBI is asked again.
+MIRROR_COPY_MAX_AGE_SECONDS = 3600
+
+
+class ScoringFileUnreachable(RuntimeError):
+    """EBI did not hand over a scoring file: refused, cut, timed out or a 429 / 5xx, every try."""
+
+
+def _ebi_unreachable(exc: BaseException) -> bool:
+    """Whether a failed download says nothing about the file itself, as a 404 does."""
+    if isinstance(exc, httpx.HTTPStatusError):
+        return exc.response.status_code in _DOWNLOAD_RETRY_STATUSES
+    return isinstance(exc, (httpx.TransportError, ScoringFileUnreachable))
+
+
+def scoring_mirror_dir(scores_dir: Path) -> Path:
+    """Where copies from the Hugging Face mirror go: ``<scores>.mirror`` beside the scores directory.
+
+    Never ``scores/`` itself, whose files all came from EBI: the mirror can be older.
+    """
+    return scores_dir.parent / f"{scores_dir.name}.mirror"
+
+
+def mirror_scoring_file(pgs_id: str, cache_dir: Path, genome_build: str = "GRCh38") -> Path | None:
+    """The mirror's copy of a scoring file, pulled when not already here; None when it cannot be had.
+
+    ``cache_dir`` is the scores directory; the copy lands in :func:`scoring_mirror_dir`. The
+    mirror holds GRCh38 files only.
+    """
+    from just_prs.hf import pull_scoring_parquet
+
+    mirror_dir = scoring_mirror_dir(cache_dir)
+    copy = scoring_parquet_path(pgs_id, mirror_dir, genome_build)
+    if not parquet_cache_is_readable(copy):
+        copy.unlink(missing_ok=True)
+        try:
+            pulled = pull_scoring_parquet(pgs_id, mirror_dir, genome_build)
+        except Exception as exc:  # Hugging Face is out of reach too: the caller reports EBI's failure.
+            log_message(message_type="scoring:mirror_unavailable", pgs_id=pgs_id, error=str(exc))
+            return None
+        if pulled is None:
+            return None
+    os.utime(copy)
+    return copy
+
+
+def _mirror_copy_is_recent(copy: Path) -> bool:
+    import time
+
+    try:
+        age = time.time() - copy.stat().st_mtime
+    except OSError:
+        return False
+    return age < MIRROR_COPY_MAX_AGE_SECONDS and parquet_cache_is_readable(copy)
+
 
 def download_scoring_file(
     pgs_id: str,
@@ -626,9 +681,10 @@ def download_scoring_file(
                     pass
                 raise
 
-        raise RuntimeError(
+        failure = ScoringFileUnreachable if last_exc is not None and _ebi_unreachable(last_exc) else RuntimeError
+        raise failure(
             f"Failed to download {pgs_id} after {_DOWNLOAD_MAX_RETRIES} attempts: {last_exc}"
-        )
+        ) from last_exc
 
 
 def ensure_scoring_file(
@@ -636,6 +692,7 @@ def ensure_scoring_file(
     cache_dir: Path = DEFAULT_CACHE_DIR,
     genome_build: str = "GRCh38",
     force: bool = False,
+    mirror: bool = False,
 ) -> Path:
     """Resolve a PGS ID to a readable parquet in the managed cache.
 
@@ -655,6 +712,10 @@ def ensure_scoring_file(
         cache_dir: Managed scores cache directory.
         genome_build: Genome build (``GRCh37`` or ``GRCh38``).
         force: Discard any cached copy and re-download.
+        mirror: When EBI cannot be reached, return the Hugging Face mirror's copy, kept in
+            :func:`scoring_mirror_dir`. It is used for ``MIRROR_COPY_MAX_AGE_SECONDS``, then EBI is
+            asked again, and it goes once EBI's file is here. Off by default: what is published
+            (reference curves, public genomes' scores) is computed from EBI's file only.
 
     Returns:
         Path to the parquet cache.  Falls back to the ``.txt.gz`` path only if
@@ -693,7 +754,24 @@ def ensure_scoring_file(
             )
             parquet.unlink(missing_ok=True)
 
-        downloaded = download_scoring_file(pgs_id, cache_dir, genome_build)
+        mirror_copy = scoring_parquet_path(pgs_id, scoring_mirror_dir(cache_dir), genome_build)
+        if mirror and not force and _mirror_copy_is_recent(mirror_copy):
+            return mirror_copy
+        try:
+            downloaded = download_scoring_file(pgs_id, cache_dir, genome_build)
+        except (httpx.HTTPError, ScoringFileUnreachable) as exc:
+            if not mirror or not _ebi_unreachable(exc):
+                raise
+            copy = mirror_scoring_file(pgs_id, cache_dir, genome_build)
+            if copy is None:
+                raise
+            log_message(
+                message_type="scoring:mirror_copy_used",
+                pgs_id=pgs_id,
+                parquet_path=str(copy),
+                error=str(exc),
+            )
+            return copy
         parse_scoring_file(downloaded)
 
         if parquet_cache_is_readable(parquet):
@@ -702,6 +780,7 @@ def ensure_scoring_file(
                 source_url=harmonized_scoring_url(pgs_id, genome_build),
             )
             downloaded.unlink(missing_ok=True)
+            mirror_copy.unlink(missing_ok=True)
             log_message(
                 message_type="scoring:gz_discarded",
                 pgs_id=pgs_id,
@@ -725,7 +804,8 @@ def load_scoring(
     """Download (if needed) and parse a PGS scoring file, with local caching.
 
     Thin wrapper over :func:`ensure_scoring_file` — see there for the
-    parquet-only cache invariant.
+    parquet-only cache invariant. When EBI cannot be reached it reads the Hugging Face
+    mirror's copy (``mirror=True``).
 
     Args:
         pgs_id: PGS Catalog score ID
@@ -735,4 +815,4 @@ def load_scoring(
     Returns:
         LazyFrame with scoring file data
     """
-    return parse_scoring_file(ensure_scoring_file(pgs_id, cache_dir, genome_build))
+    return parse_scoring_file(ensure_scoring_file(pgs_id, cache_dir, genome_build, mirror=True))

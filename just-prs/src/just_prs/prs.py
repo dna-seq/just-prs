@@ -451,7 +451,7 @@ def _scoring_header(
     if isinstance(scoring_file, pl.LazyFrame):
         return None
     if isinstance(scoring_file, str) and scoring_file.upper().startswith("PGS"):
-        path = ensure_scoring_file(scoring_file, cache_dir=cache_dir, genome_build=genome_build)
+        path = ensure_scoring_file(scoring_file, cache_dir=cache_dir, genome_build=genome_build, mirror=True)
     else:
         path = Path(scoring_file)
     return read_scoring_header(path)
@@ -3013,16 +3013,18 @@ def _remove_scoring_parquet_cache(
     pgs_id: str, cache_dir: Path, genome_build: str,
 ) -> bool:
     """Delete a corrupt scoring parquet cache file. Returns True if deleted."""
-    from just_prs.scoring import scoring_parquet_path
+    from just_prs.scoring import scoring_mirror_dir, scoring_parquet_path
 
-    parquet = scoring_parquet_path(pgs_id, cache_dir, genome_build)
-    if parquet.exists():
-        try:
-            parquet.unlink()
-            return True
-        except OSError:
-            pass
-    return False
+    removed = False
+    for folder in (cache_dir, scoring_mirror_dir(cache_dir)):
+        parquet = scoring_parquet_path(pgs_id, folder, genome_build)
+        if parquet.exists():
+            try:
+                parquet.unlink()
+                removed = True
+            except OSError:
+                pass
+    return removed
 
 
 def compute_prs_batch(

@@ -35,10 +35,10 @@ from pydantic import (
     model_validator,
 )
 
-from just_prs.hf import pull_scoring_parquet
 from just_prs.prs_catalog import PRSCatalog
 from just_prs.scoring import (
     ensure_scoring_file,
+    mirror_scoring_file,
     parquet_cache_is_readable,
     resolve_cache_dir,
     scoring_parquet_path,
@@ -443,7 +443,8 @@ def _scoring_parquet_for_lookup(pgs_id: str, cache_dir: Path, genome_build: str)
     agents fetch one score at a time: ``ensure_scoring_file`` parses a ``.txt.gz`` eagerly, which
     for a multi-million-variant score is several GB, and several at once can exhaust memory.
     Inside the lock the parquet mirror on Hugging Face is tried first (no parse at all); EBI plus
-    the local parse is the fallback for IDs the mirror lacks.
+    the local parse is the fallback for IDs the mirror lacks. A mirror copy stays out of
+    ``scores/``, which holds EBI's files only.
     """
     scores_dir = cache_dir / "scores"
     parquet = scoring_parquet_path(pgs_id, scores_dir, genome_build)
@@ -454,7 +455,7 @@ def _scoring_parquet_for_lookup(pgs_id: str, cache_dir: Path, genome_build: str)
     with FileLock(lock_path):
         if parquet_cache_is_readable(parquet):  # another agent fetched it while we waited
             return parquet
-        return pull_scoring_parquet(pgs_id, scores_dir, genome_build) or ensure_scoring_file(pgs_id, scores_dir, genome_build)
+        return mirror_scoring_file(pgs_id, scores_dir, genome_build) or ensure_scoring_file(pgs_id, scores_dir, genome_build)
 
 
 def _top_weight_variants(lf: pl.LazyFrame, n: int) -> list[dict[str, object]]:

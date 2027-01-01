@@ -67,7 +67,7 @@ def _scoring_fingerprint(
         if not fetch:
             return None
         try:
-            path = ensure_scoring_file(pgs_id, scores_cache, genome_build)
+            path = ensure_scoring_file(pgs_id, scores_cache, genome_build, mirror=True)
         except Exception as exc:
             log_message(message_type="sample_scores:scoring_file_unavailable", pgs_id=pgs_id, error=str(exc))
             return None
